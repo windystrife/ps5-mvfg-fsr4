@@ -1,0 +1,271 @@
+/* pm4_walk_test.cpp - host test of fsr4_f4_pm4.h (F4h): the walk of the game's upscaler words and the rule a
+ * WAIT_REG_MEM has to pass before "Game TAA under FSR4 = SKIP" may patch a frame.
+ *   bash native/m3b3/fsr4/tests/run_pm4_walk_test.sh
+ * The ranges are made here, shaped like the console's census (DMA_DATA first, two DISPATCH_DIRECT, two RELEASE_MEM,
+ * two WAIT_REG_MEM, two ACQUIRE_MEM); what the console's waits really are is only known from its log. */
+#include "../fsr4_f4_pm4.h"
+#include <vector>
+
+static int g_checks = 0, g_failed = 0;
+#define CHECK(c, what)                                                                                                 \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        g_checks++;                                                                                                    \
+        if (!(c))                                                                                                      \
+        {                                                                                                              \
+            g_failed++;                                                                                                \
+            printf("FAILED line %d: %s\n", __LINE__, what);                                                            \
+        }                                                                                                              \
+    } while (0)
+
+typedef std::vector<uint32_t> W;
+static void add(W &w, std::initializer_list<uint32_t> p)
+{
+    w.insert(w.end(), p);
+}
+static const uint64_t LABEL = 0x0000000812345680ull, OTHER = 0x0000000812345700ull;
+static void dma_fill(W &w, uint64_t dst, uint32_t value, uint32_t bytes)
+{
+    add(w, {0xc0055000u, (2u << 29) | (3u << 20), value, 0u, (uint32_t)dst, (uint32_t)(dst >> 32), bytes});
+}
+static void dma_copy(W &w, uint64_t dst, uint64_t src, uint32_t bytes) /* the driver's ps5vk_encode_dma_copy */
+{
+    add(w, {0xc0055000u, 0x60300000u, (uint32_t)src, (uint32_t)(src >> 32), (uint32_t)dst, (uint32_t)(dst >> 32), bytes});
+}
+static void release32(W &w, uint64_t dst, uint32_t value) /* the driver's barrier release (ps5vk_encode_gpu_barrier) */
+{
+    add(w, {0xc0064900u, 0x0000c52du, 0x20000000u, (uint32_t)dst, (uint32_t)(dst >> 32), value, 0u, 0u});
+}
+static void release64(W &w, uint64_t dst, uint64_t value)
+{
+    add(w, {0xc0064900u, 0x0000c52du, 0x40000000u, (uint32_t)dst, (uint32_t)(dst >> 32), (uint32_t)value,
+            (uint32_t)(value >> 32), 0u});
+}
+static void release_ts(W &w, uint64_t dst) /* the driver's timestamp (ps5vk_encode_trace_timestamp) */
+{
+    add(w, {0xc0064900u, 0x0030c528u, 0x63000000u, (uint32_t)dst, (uint32_t)(dst >> 32), 0u, 0u, 0u});
+}
+static void wait(W &w, uint32_t ctl, uint64_t addr, uint32_t ref, uint32_t mask)
+{
+    add(w, {0xc0053c00u, ctl, (uint32_t)addr, (uint32_t)(addr >> 32), ref, mask, 4u});
+}
+static void dispatch(W &w, uint32_t x, uint32_t y)
+{
+    add(w, {0xc0031500u, x, y, 1u, 0x41u});
+}
+static void state(W &w)
+{
+    add(w, {0xc0027600u, 0x240u, 0x11u, 0x22u});                      /* SET_SH_REG, two values */
+    add(w, {0xc0055800u, 0x80000000u, 0xffffffffu, 0xffu, 0u, 0u, 10u}); /* ACQUIRE_MEM, 7 words */
+    add(w, {0xc0004600u, 0x00000407u});                               /* EVENT_WRITE CS_PARTIAL_FLUSH */
+}
+#define MEM_EQ 0x13u      /* function 3 (==), memory, ME */
+#define MEM_EQ_PFP 0x113u /* ... on the PFP */
+#define MEM_GE_PFP 0x115u /* function 5 (>=), memory, PFP */
+
+static f4_taa_rec walk(const W &w)
+{
+    static f4_taa_rec r;
+    f4_taa_walk(w.data(), w.size(), &r);
+    /* the text never runs past its buffer, whatever the packet */
+    uint32_t i = 0, wk = 0;
+    while (i < w.size())
+    {
+        const uint32_t h = w[i], size = ((h >> 30) == 2u || h == F4_NOP1) ? 1u : ((h >> 16) & 0x3fffu) + 2u;
+        if ((h >> 30) == 1u || size > w.size() - i)
+            break;
+        char t[64];
+        memset(t, 0x7f, sizeof(t));
+        const f4_taa_wait *q = nullptr;
+        if ((h >> 30) == 3u && ((h >> 8) & 0xffu) == 0x3cu)
+        {
+            if (wk < r.nwait && wk < F4_TAA_MAX_WAIT)
+                q = &r.wait[wk];
+            wk++;
+        }
+        f4pm_packet_text(w.data() + i, size, i, q, t, sizeof(t) - 8u);
+        g_checks++;
+        if (strlen(t) >= sizeof(t) - 8u || t[sizeof(t) - 8u] != 0x7f)
+            g_failed++, printf("FAILED: the packet text ran past its buffer\n");
+        i += size;
+    }
+    return r;
+}
+
+int main()
+{
+    /* 1. the shape SKIP is for: fill the label, dispatch, release a value, wait for it - twice */
+    {
+        W w;
+        dma_fill(w, LABEL, 0u, 8u);
+        state(w);
+        dispatch(w, 240, 135);
+        release32(w, LABEL, 1u);
+        wait(w, MEM_EQ, LABEL, 1u, 0xffffffffu);
+        state(w);
+        dispatch(w, 320, 180);
+        release32(w, LABEL + 4u, 7u);
+        wait(w, MEM_GE_PFP, LABEL + 4u, 7u, 0xffffffffu);
+        const f4_taa_rec r = walk(w);
+        CHECK(r.verdict == F4W_OK, "fill / dispatch / release / wait: ok");
+        CHECK(r.ndisp == 2u && r.disp_at[0] == 7u + 13u && r.disp_h[0] == 0xc0031500u, "the two dispatches, the first at its word");
+        CHECK(r.nwait == 2u && r.wait[0].why == F4Q_OK && r.wait[1].why == F4Q_OK, "both waits kept");
+        CHECK(r.wait[0].wr_op == 0x49u && r.wait[0].wr_val == 1u && r.wait[0].addr == LABEL, "wait 1: the release's value");
+        CHECK(r.wait[1].wr_val == 7u && r.wait[1].wr_at > r.wait[0].at, "wait 2: its own release");
+        CHECK((r.flags & F4WF_DMA) && (r.flags & F4WF_WAIT), "the flags still say what was seen");
+        /* the patch SKIP makes: one word a dispatch; the range walks the same, minus the dispatches */
+        W p = w;
+        for (uint32_t d = 0; d < r.ndisp; d++)
+            p[r.disp_at[d]] = (r.disp_h[d] & 0x3fff0000u) | 0xc0001000u;
+        const f4_taa_rec r2 = walk(p);
+        CHECK(r2.verdict == F4W_NODISP && r2.packets == r.packets && r2.walked == r.walked && r2.nwait == 2u &&
+                  r2.wait[0].why == F4Q_OK && r2.wait[1].why == F4Q_OK,
+              "patched: the same packets, no dispatch, the waits still satisfied");
+        uint32_t diff = 0;
+        for (size_t i = 0; i < w.size(); i++)
+            diff += w[i] != p[i];
+        CHECK(diff == 2u, "exactly one word a dispatch changed");
+    }
+    /* 2. the wait BEFORE its release: the last writer is the fill (0), == 1 is not satisfied */
+    {
+        W w;
+        dma_fill(w, LABEL, 0u, 8u);
+        dispatch(w, 240, 135);
+        wait(w, MEM_EQ, LABEL, 1u, 0xffffffffu);
+        release32(w, LABEL, 1u);
+        const f4_taa_rec r = walk(w);
+        CHECK(r.verdict == F4W_REFUSED && r.wait[0].why == F4Q_NOTSAT && r.wait[0].wr_op == 0x50u, "a wait a shader has to satisfy");
+        CHECK(r.why_at == 7u + 5u && ((r.why_h >> 8) & 0xffu) == 0x3cu, "the refusal names the wait");
+    }
+    /* 3. nobody in the range writes the address */
+    {
+        W w;
+        dispatch(w, 240, 135);
+        release32(w, OTHER, 1u);
+        wait(w, MEM_EQ, LABEL, 1u, 0xffffffffu);
+        const f4_taa_rec r = walk(w);
+        CHECK(r.verdict == F4W_REFUSED && r.wait[0].why == F4Q_NOWRITER && r.wait[0].wr_op == 0u, "no writer in the range");
+    }
+    /* 4. a register wait; an unknown control bit; write-wait-write; function 7; an unaligned address; another size */
+    {
+        /* register; an unnamed bit; OPERATION; function 7; unaligned; the 0x93 wait's cache policy; functions 0 1 2 6 */
+        const uint32_t ctl[10] = {0x03u, MEM_EQ | 0x800u, MEM_EQ | 0x40u, 0x17u, MEM_EQ, 0x06000115u, 0x10u, 0x11u, 0x12u, 0x16u};
+        const uint32_t want[10] = {F4Q_REG, F4Q_CTL, F4Q_CTL, F4Q_CTL, F4Q_ADDR, F4Q_CTL, F4Q_CTL, F4Q_CTL, F4Q_CTL, F4Q_CTL};
+        for (int k = 0; k < 10; k++)
+        {
+            W w;
+            dispatch(w, 240, 135);
+            release32(w, LABEL, 1u);
+            wait(w, ctl[k], k == 4 ? LABEL + 1u : LABEL, 1u, 0xffffffffu);
+            const f4_taa_rec r = walk(w);
+            CHECK(r.verdict == F4W_REFUSED && r.wait[0].why == want[k], "a wait outside the rule is refused");
+        }
+        W w;
+        dispatch(w, 240, 135);
+        release32(w, LABEL, 1u);
+        add(w, {0xc0043c00u, MEM_EQ, (uint32_t)LABEL, (uint32_t)(LABEL >> 32), 1u, 0xffffffffu}); /* six words */
+        const f4_taa_rec r = walk(w);
+        CHECK(r.verdict == F4W_REFUSED && r.wait[0].why == F4Q_SIZE, "a WAIT_REG_MEM of another length");
+    }
+    /* 5. the value is not known: a copy from memory over the label after the release; a timestamp; a 7-word release */
+    {
+        W w;
+        dispatch(w, 240, 135);
+        release32(w, LABEL, 1u);
+        dma_copy(w, LABEL - 16u, OTHER, 64u);
+        wait(w, MEM_EQ, LABEL, 1u, 0xffffffffu);
+        f4_taa_rec r = walk(w);
+        CHECK(r.verdict == F4W_REFUSED && r.wait[0].why == F4Q_UNKVAL && r.wait[0].wr_op == 0x50u, "a copy over the label");
+        w.clear();
+        dispatch(w, 240, 135);
+        release_ts(w, LABEL);
+        wait(w, 0x14u, LABEL, 0u, 0xffffffffu); /* != 0 */
+        r = walk(w);
+        CHECK(r.verdict == F4W_REFUSED && r.wait[0].why == F4Q_UNKVAL, "a timestamp's value is not known");
+        w.clear();
+        dispatch(w, 240, 135);
+        add(w, {0xc0054900u, 0x0000c52du, 0x20000000u, (uint32_t)LABEL, (uint32_t)(LABEL >> 32), 1u, 0u}); /* seven */
+        wait(w, MEM_EQ, LABEL, 1u, 0xffffffffu);
+        r = walk(w);
+        CHECK(r.verdict == F4W_REFUSED && r.wait[0].why == F4Q_UNKVAL, "a RELEASE_MEM of another length may write anywhere");
+        w.clear();
+        dispatch(w, 240, 135);
+        add(w, {0xc0055000u, (2u << 29) | (3u << 20), 1u, 0u, (uint32_t)LABEL, (uint32_t)(LABEL >> 32), 0x00200008u});
+        wait(w, MEM_EQ, LABEL, 1u, 0xffffffffu);
+        r = walk(w);
+        CHECK(r.verdict == F4W_REFUSED && r.wait[0].why == F4Q_UNKVAL, "a byte count the two layouts read differently");
+    }
+    /* 6. the 64-bit value's halves; the mask; each function */
+    {
+        W w;
+        dispatch(w, 240, 135);
+        release64(w, LABEL, 0x0000000500000009ull);
+        wait(w, MEM_EQ, LABEL + 4u, 5u, 0xffffffffu);
+        wait(w, MEM_EQ_PFP, LABEL, 1u, 0x1u);
+        const f4_taa_rec r = walk(w);
+        CHECK(r.verdict == F4W_OK && r.wait[0].wr_val == 5u && r.wait[1].wr_val == 9u, "the high and the low half, masked");
+        CHECK(f4pm_wait_passes(0, 0, 0, 1) && f4pm_wait_passes(1, 1, ~0u, 2) && !f4pm_wait_passes(1, 2, ~0u, 2) &&
+                  f4pm_wait_passes(2, 2, ~0u, 2) && f4pm_wait_passes(3, 0x12, 0xf, 2) && f4pm_wait_passes(4, 3, ~0u, 2) &&
+                  !f4pm_wait_passes(4, 2, ~0u, 2) && f4pm_wait_passes(5, 2, ~0u, 2) && !f4pm_wait_passes(5, 1, ~0u, 2) &&
+                  f4pm_wait_passes(6, 3, ~0u, 2) && !f4pm_wait_passes(6, 2, ~0u, 2) && !f4pm_wait_passes(7, 2, ~0u, 2),
+              "the functions");
+    }
+    /* 7. what F4f refused stays refused: the console's 64-bit wait (the driver's own barrier), WRITE_DATA, an IB */
+    {
+        W w;
+        dispatch(w, 240, 135);
+        release32(w, LABEL, 1u);
+        add(w, {0xc0079300u, 0x06000115u, (uint32_t)LABEL, (uint32_t)(LABEL >> 32), 1u, 0u, 0xffffffffu, 0xffffffffu, 0x40u});
+        f4_taa_rec r = walk(w);
+        CHECK(r.verdict == F4W_REFUSED && r.nwait == 0u && ((r.why_h >> 8) & 0xffu) == 0x93u, "0x93 is refused by name");
+        w.clear();
+        dispatch(w, 240, 135);
+        add(w, {0xc0023700u, 0u, 0u, 0u});
+        r = walk(w);
+        CHECK(r.verdict == F4W_REFUSED, "WRITE_DATA");
+        w.clear();
+        dispatch(w, 240, 135);
+        add(w, {0xc0023f00u, 0u, 0u, 0u});
+        r = walk(w);
+        CHECK(r.verdict == F4W_REFUSED && r.nib == 1u, "INDIRECT_BUFFER");
+        w.clear();
+        add(w, {0xc0054100u, 0u, 0u, 0u, 0u, 0u, 0u}); /* CP_DMA, and a DMA_DATA of another length */
+        dispatch(w, 240, 135);
+        r = walk(w);
+        CHECK(r.verdict == F4W_REFUSED, "CP_DMA");
+        w.clear();
+        add(w, {0xc0045000u, 0u, 0u, 0u, 0u, 0u});
+        dispatch(w, 240, 135);
+        r = walk(w);
+        CHECK(r.verdict == F4W_REFUSED, "a DMA_DATA of six words");
+    }
+    /* 8. more waits than the list; more writers than are remembered (the old one falls out: no writer) */
+    {
+        W w;
+        dispatch(w, 240, 135);
+        release32(w, LABEL, 1u);
+        for (int k = 0; k < 5; k++)
+            wait(w, MEM_EQ, LABEL, 1u, 0xffffffffu);
+        f4_taa_rec r = walk(w);
+        CHECK(r.verdict == F4W_REFUSED && r.nwait == 5u, "a fifth wait refuses the frame");
+        w.clear();
+        dispatch(w, 240, 135);
+        release32(w, LABEL, 1u);
+        for (uint32_t k = 0; k < F4_TAA_MAX_WR; k++)
+            release32(w, OTHER + 16u * k, 1u);
+        wait(w, MEM_EQ, LABEL, 1u, 0xffffffffu);
+        r = walk(w);
+        CHECK(r.verdict == F4W_REFUSED && r.wait[0].why == F4Q_NOWRITER, "a writer too far back counts as none");
+    }
+    /* 9. no wait at all: as F4f (and a DMA_DATA alone no longer refuses) */
+    {
+        W w;
+        dma_copy(w, OTHER, LABEL, 64u);
+        state(w);
+        dispatch(w, 240, 135);
+        const f4_taa_rec r = walk(w);
+        CHECK(r.verdict == F4W_OK && r.nwait == 0u && r.ndisp == 1u, "DMA_DATA is kept");
+    }
+    printf("pm4_walk_test: %d checks, %d failed\n", g_checks, g_failed);
+    return g_failed != 0;
+}

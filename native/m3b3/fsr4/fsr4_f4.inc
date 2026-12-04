@@ -264,6 +264,12 @@ static struct
     volatile uint32_t set;
     uint32_t verdict, why_h, why_at, words, flags;
     uint64_t call;
+    uint32_t nwait; /* F4h: the range's waits and their verdicts */
+    struct
+    {
+        uint32_t at, ctl, ref, mask, why, wr_at, wr_op, wr_val;
+        uint64_t addr;
+    } wait[4];
 } g_f4_skip_why;
 /* the live sizes and descriptors, for the worker and the status file (a sequence lock: odd while written) */
 static struct
@@ -346,215 +352,40 @@ static bool f4_pub_read(f4_key *k, uint64_t *call, uint64_t *t)
 
 static const uint32_t k_f4_ts_packet[3] = {0xc0064900u, 0x0030c528u, 0x63000000u}; /* ps5vk_encode_trace_timestamp */
 
-/* ================================================================ F4f: what the game's upscaler recorded
- * The words between the command buffer's write pointer before the game's apply (g_f4_up0) and the point our block is
- * inserted at are the TAA's own commands. f4_taa_walk splits them into packets the way the rest of this module does
- * (dcbprobe.inc's dcbp_follow, the driver's ps5vk_hang_note_step: a type-2 packet and 0xffff1000 are one word, the
- * others COUNT + 2 words, only type 3 has an opcode, in bits 8..15) and sorts every type-3 packet:
- *   kept      state and events - NOP 0x10, SET_BASE 0x11, the SET_*_REG family 0x68 0x69 0x76 0x77 0x79 0x7a 0x9b, the
- *             register-table loads 0x63 0x64 0x9f (dcbprobe.inc), EVENT_WRITE 0x46 / _EOP 0x47 / _EOS 0x48,
- *             RELEASE_MEM 0x49, ACQUIRE_MEM 0x58
- *   dispatch  DISPATCH_DIRECT 0x15 (5 words), DISPATCH_INDIRECT 0x16 (3 words)
- *   refused   by name: INDIRECT_BUFFER 0x3f / 0x33 (a call into words this walk does not see), WAIT_REG_MEM 0x3c and
- *             the wait the driver's barrier uses, 0x93 (a wait on something a dispatch may be the one to produce),
- *             WRITE_DATA 0x37, COPY_DATA 0x40, DMA_DATA 0x50 / CP_DMA 0x41, COND_EXEC 0x22 / PRED_EXEC 0x23 (they
- *             make the packets after them conditional), the draws; and everything else, as unknown. A type-0 packet
- *             and a dispatch of another length are unknown too.
+/* ================================================================ F4f / F4h: what the game's upscaler recorded
+ * fsr4_f4_pm4.h: the words between the command buffer's write pointer before the game's apply (g_f4_up0) and the
+ * point our block is inserted at, read as PM4 packets - f4_taa_walk, the list of packets SKIP lives with, the rule a
+ * WAIT_REG_MEM has to pass (F4h), and the census' text. Plain C++ over the words, so a host test runs it
+ * (fsr4/tests/pm4_walk_test.cpp).
  * The census (a log only): for the first F4_CEN_FRAMES inserted frames after a chain became READY the render thread
- * keeps the walk's result in a ring, the status thread writes it. Memory only on the render thread: it reads the
+ * keeps the walk's result in a ring, the status thread writes it; F4h: the first of those frames' words are kept
+ * whole too (g_f4_dump) and written in hex with every packet decoded. Memory only on the render thread: it reads the
  * words it has just recorded itself. */
-enum { F4W_OK = 0, F4W_LONG, F4W_BROKEN, F4W_REFUSED, F4W_NODISP, F4W_MANYDISP };
-static const char *const k_f4w_name[6] = {"ok: every packet is on the list",
-                                          "empty, or longer than this walk goes",
-                                          "not packets: a type-1 header, or a packet running past the end",
-                                          "a packet that is not on the list",
-                                          "no dispatch packet in it",
-                                          "more dispatch packets than this code lists"};
-enum
-{
-    F4WF_IB = 1u << 0,
-    F4WF_WAIT = 1u << 1,
-    F4WF_WRITE = 1u << 2,
-    F4WF_COPY = 1u << 3,
-    F4WF_DMA = 1u << 4,
-    F4WF_EVENT = 1u << 5,
-    F4WF_RELEASE = 1u << 6,
-    F4WF_ACQUIRE = 1u << 7,
-    F4WF_DRAW = 1u << 8,
-    F4WF_COND = 1u << 9,
-    F4WF_UNKNOWN = 1u << 10,
-    F4WF_TYPE0 = 1u << 11
-};
-static const char *const k_f4wf_name[12] = {"INDIRECT_BUFFER", "WAIT_REG_MEM / WAIT_MEM", "WRITE_DATA", "COPY_DATA",
-                                            "DMA_DATA",        "EVENT_WRITE*",            "RELEASE_MEM", "ACQUIRE_MEM",
-                                            "a draw",          "COND_EXEC / PRED_EXEC",   "unknown",     "type-0"};
-#define F4_TAA_MAX_WORDS 16384u
-#define F4_TAA_MAX_DISP 16u
-struct f4_taa_rec
-{
-    uint64_t call;
-    uint32_t words, walked, packets, type0, type2, nop1;
-    uint32_t verdict, why_h, why_at, flags; /* why: the first packet that is not kept and not a dispatch */
-    uint32_t ndisp;                         /* every dispatch packet found; the first F4_TAA_MAX_DISP are listed */
-    uint32_t disp_at[F4_TAA_MAX_DISP], disp_h[F4_TAA_MAX_DISP], disp_w[F4_TAA_MAX_DISP][4];
-    uint32_t nib, ib[4][3]; /* the first INDIRECT_BUFFER packets' three words */
-    uint16_t hist[256];     /* type-3 packets by opcode (saturating) */
-};
-/* 0 kept as it is, 1 a compute dispatch, 2 refused by name, 3 unknown */
-static inline uint32_t f4_pm4_class(uint32_t op, uint32_t size, uint32_t *flags)
-{
-    switch (op)
-    {
-    case 0x15u: /* DISPATCH_DIRECT: x, y, z, the initiator */
-        if (size == 5u)
-            return 1u;
-        break;
-    case 0x16u: /* DISPATCH_INDIRECT: the offset, the initiator */
-        if (size == 3u)
-            return 1u;
-        break;
-    case 0x10u: /* NOP */
-    case 0x11u: /* SET_BASE */
-    case 0x68u: /* SET_CONFIG_REG */
-    case 0x69u: /* SET_CONTEXT_REG */
-    case 0x76u: /* SET_SH_REG */
-    case 0x77u: /* SET_SH_REG_OFFSET */
-    case 0x79u: /* SET_UCONFIG_REG */
-    case 0x7au: /* SET_UCONFIG_REG_INDEX */
-    case 0x9bu: /* SET_SH_REG_INDEX */
-    case 0x63u: /* the register-table loads (dcbprobe.inc) */
-    case 0x64u:
-    case 0x9fu:
-        return 0u;
-    case 0x46u: /* EVENT_WRITE */
-    case 0x47u: /* EVENT_WRITE_EOP */
-    case 0x48u: /* EVENT_WRITE_EOS */
-        *flags |= F4WF_EVENT;
-        return 0u;
-    case 0x49u:
-        *flags |= F4WF_RELEASE;
-        return 0u;
-    case 0x58u:
-        *flags |= F4WF_ACQUIRE;
-        return 0u;
-    case 0x3fu:
-    case 0x33u:
-        *flags |= F4WF_IB;
-        return 2u;
-    case 0x3cu:
-    case 0x93u:
-        *flags |= F4WF_WAIT;
-        return 2u;
-    case 0x37u:
-        *flags |= F4WF_WRITE;
-        return 2u;
-    case 0x40u:
-        *flags |= F4WF_COPY;
-        return 2u;
-    case 0x50u:
-    case 0x41u:
-        *flags |= F4WF_DMA;
-        return 2u;
-    case 0x22u:
-    case 0x23u:
-        *flags |= F4WF_COND;
-        return 2u;
-    case 0x24u: /* DRAW_INDIRECT */
-    case 0x25u: /* DRAW_INDEX_INDIRECT */
-    case 0x27u: /* DRAW_INDEX_2 */
-    case 0x2cu: /* DRAW_INDIRECT_MULTI */
-    case 0x2du: /* DRAW_INDEX_AUTO */
-    case 0x2eu: /* DRAW_INDEX_IMMD */
-    case 0x30u: /* DRAW_INDEX_MULTI_AUTO */
-    case 0x35u: /* DRAW_INDEX_OFFSET_2 */
-    case 0x38u: /* DRAW_INDEX_INDIRECT_MULTI */
-        *flags |= F4WF_DRAW;
-        return 2u;
-    default:
-        break;
-    }
-    *flags |= F4WF_UNKNOWN;
-    return 3u;
-}
-static void f4_taa_walk(const uint32_t *w, uint64_t n64, f4_taa_rec *r)
-{
-    memset(r, 0, sizeof(*r));
-    r->words = n64 > 0xffffffffull ? 0xffffffffu : (uint32_t)n64;
-    if (n64 == 0u || n64 > F4_TAA_MAX_WORDS)
-    {
-        r->verdict = F4W_LONG;
-        return;
-    }
-    const uint32_t n = (uint32_t)n64;
-    uint32_t i = 0;
-    bool refused = false;
-    while (i < n)
-    {
-        const uint32_t h = w[i];
-        const uint32_t type = h >> 30;
-        const uint32_t size = (type == 2u || h == F4_NOP1) ? 1u : ((h >> 16) & 0x3fffu) + 2u;
-        if (type == 1u || size > n - i)
-        {
-            r->verdict = F4W_BROKEN;
-            r->why_h = h;
-            r->why_at = i;
-            r->walked = i;
-            return;
-        }
-        r->packets++;
-        uint32_t cls = 0u;
-        if (h == F4_NOP1)
-            r->nop1++;
-        else if (type == 2u)
-            r->type2++;
-        else if (type == 0u)
-        {
-            r->type0++;
-            r->flags |= F4WF_TYPE0;
-            cls = 3u;
-        }
-        else
-        {
-            const uint32_t op = (h >> 8) & 0xffu;
-            if (r->hist[op] != 0xffffu)
-                r->hist[op]++;
-            cls = f4_pm4_class(op, size, &r->flags);
-            if (cls == 1u)
-            {
-                if (r->ndisp < F4_TAA_MAX_DISP)
-                {
-                    r->disp_at[r->ndisp] = i;
-                    r->disp_h[r->ndisp] = h;
-                    for (uint32_t j = 0; j + 1u < size && j < 4u; j++)
-                        r->disp_w[r->ndisp][j] = w[i + 1u + j];
-                }
-                r->ndisp++;
-            }
-            else if ((op == 0x3fu || op == 0x33u) && size >= 4u && r->nib < 4u)
-            {
-                r->ib[r->nib][0] = w[i + 1u];
-                r->ib[r->nib][1] = w[i + 2u];
-                r->ib[r->nib][2] = w[i + 3u];
-                r->nib++;
-            }
-        }
-        if (cls >= 2u && !refused)
-        {
-            refused = true;
-            r->why_h = h;
-            r->why_at = i;
-        }
-        i += size;
-    }
-    r->walked = n;
-    r->verdict = refused ? F4W_REFUSED : r->ndisp == 0u ? F4W_NODISP : r->ndisp > F4_TAA_MAX_DISP ? F4W_MANYDISP : F4W_OK;
-}
+#include "fsr4_f4_pm4.h"
 #define F4_CEN 16u       /* the ring: two requests' worth, so the status thread (once a second) is never lapped */
 #define F4_CEN_FRAMES 8u /* inserted frames noted after each READY */
 static f4_taa_rec g_f4_cen[F4_CEN];
 static volatile uint64_t g_f4_cen_w = 0;   /* records in the ring so far (the render thread alone writes) */
 static volatile uint32_t g_f4_cen_req = 0; /* the worker: a new value asks for F4_CEN_FRAMES more */
 static f4_taa_rec g_f4_walk;               /* the render thread's: this call's walk */
+/* F4h: the whole range of the first census frame after a READY, as the game recorded it (before any patch). The
+ * render thread writes the fields, then seq (odd while it writes); the status thread copies and checks seq */
+#define F4_DUMP_WORDS 512u
+static struct
+{
+    volatile uint32_t seq;
+    uint32_t n, total;
+    uint64_t call;
+    uint32_t w[F4_DUMP_WORDS];
+} g_f4_dump;
+/* F4h: the first frame SKIP patched - its waits, for the log (the render thread writes, then `set`) */
+static struct
+{
+    volatile uint32_t set;
+    uint32_t nwait, ndisp, words;
+    uint64_t call;
+    f4_taa_wait wait[F4_TAA_MAX_WAIT];
+} g_f4_skip_ok;
 static uint32_t g_f4_cen_seen = 0, g_f4_cen_left = 0;
 
 /* ================================================================ the game's render thread: memory only */
@@ -843,6 +674,18 @@ static void f4_apply_after(uint64_t a, uint64_t b, bool inputs_ok, bool cut)
                 g_f4_walk.call = call;
                 if (g_f4_cen_left != 0) /* as the game recorded it: before anything is patched */
                 {
+                    if (g_f4_cen_left == F4_CEN_FRAMES) /* F4h: the first one's words, whole */
+                    {
+                        const uint32_t total = g_f4_walk.words;
+                        const uint32_t nd = total < F4_DUMP_WORDS ? total : F4_DUMP_WORDS;
+                        const uint32_t sq = g_f4_dump.seq;
+                        __atomic_store_n(&g_f4_dump.seq, sq + 1u, __ATOMIC_RELEASE);
+                        memcpy(g_f4_dump.w, (const void *)(uintptr_t)g_f4_up0, (size_t)nd * 4u);
+                        g_f4_dump.n = nd;
+                        g_f4_dump.total = total;
+                        g_f4_dump.call = call;
+                        __atomic_store_n(&g_f4_dump.seq, sq + 2u, __ATOMIC_RELEASE);
+                    }
                     const uint64_t cw = g_f4_cen_w;
                     g_f4_cen[cw % F4_CEN] = g_f4_walk;
                     __atomic_store_n(&g_f4_cen_w, cw + 1u, __ATOMIC_RELEASE);
@@ -855,7 +698,9 @@ static void f4_apply_after(uint64_t a, uint64_t b, bool inputs_ok, bool cut)
                  * lie in the buffer whose head we hold, and the upscaler's words landed between them) - the same
                  * ground the block's own insertion stands on. Only when the whole range passed the list (F4W_OK:
                  * every packet known, no call into other words, no wait, no CPU-visible write, no draw, 1..16
-                 * dispatches of the known lengths). The patch is ONE word a packet: the header becomes a type-3 NOP
+                 * dispatches of the known lengths; F4h: a DMA_DATA stays as it is, and a WAIT_REG_MEM only when a
+                 * kept packet before it in this range writes a value that satisfies it - fsr4_f4_pm4.h; each frame
+                 * is judged on its own words). The patch is ONE word a packet: the header becomes a type-3 NOP
                  * with the same count, so the packet keeps its length and its body is skipped as a NOP's payload;
                  * every other packet (state, events, releases) stays as the game wrote it. Memory writes only. */
                 if (skip && g_f4_walk.verdict == F4W_OK)
@@ -865,6 +710,16 @@ static void f4_apply_after(uint64_t a, uint64_t b, bool inputs_ok, bool cut)
                         w0[g_f4_walk.disp_at[d]] = (g_f4_walk.disp_h[d] & 0x3fff0000u) | 0xc0001000u;
                     __atomic_store_n(&g_f4c.skip_disp, g_f4c.skip_disp + g_f4_walk.ndisp, __ATOMIC_RELEASE);
                     __atomic_store_n(&g_f4c.skip_frames, g_f4c.skip_frames + 1u, __ATOMIC_RELEASE);
+                    if (!g_f4_skip_ok.set) /* F4h: what the first patched frame stood on, for the log */
+                    {
+                        g_f4_skip_ok.nwait = g_f4_walk.nwait;
+                        g_f4_skip_ok.ndisp = g_f4_walk.ndisp;
+                        g_f4_skip_ok.words = g_f4_walk.words;
+                        g_f4_skip_ok.call = call;
+                        for (uint32_t k = 0; k < F4_TAA_MAX_WAIT; k++)
+                            g_f4_skip_ok.wait[k] = g_f4_walk.wait[k];
+                        __atomic_store_n(&g_f4_skip_ok.set, 1u, __ATOMIC_RELEASE);
+                    }
                 }
                 else if (skip)
                 {
@@ -877,6 +732,16 @@ static void f4_apply_after(uint64_t a, uint64_t b, bool inputs_ok, bool cut)
                         g_f4_skip_why.words = g_f4_walk.words;
                         g_f4_skip_why.flags = g_f4_walk.flags;
                         g_f4_skip_why.call = call;
+                        g_f4_skip_why.nwait = g_f4_walk.nwait;
+                        for (uint32_t k = 0; k < 4u && k < F4_TAA_MAX_WAIT; k++)
+                        {
+                            const f4_taa_wait &q = g_f4_walk.wait[k];
+                            g_f4_skip_why.wait[k].at = q.at, g_f4_skip_why.wait[k].ctl = q.ctl;
+                            g_f4_skip_why.wait[k].ref = q.ref, g_f4_skip_why.wait[k].mask = q.mask;
+                            g_f4_skip_why.wait[k].why = q.why, g_f4_skip_why.wait[k].wr_at = q.wr_at;
+                            g_f4_skip_why.wait[k].wr_op = q.wr_op, g_f4_skip_why.wait[k].wr_val = q.wr_val;
+                            g_f4_skip_why.wait[k].addr = q.addr;
+                        }
                         __atomic_store_n(&g_f4_skip_why.set, 1u, __ATOMIC_RELEASE);
                     }
                 }
@@ -1796,7 +1661,7 @@ static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
         if (fd >= 0)
             close(fd);
     }
-    F4L("F4b (FSR4 fork) F4g: module start; student weights: %s; teacher: %s\n", F4_WEIGHTS, F4_TEACHER);
+    F4L("F4b (FSR4 fork) F4h: module start; student weights: %s; teacher: %s\n", F4_WEIGHTS, F4_TEACHER);
     f4_mem_report("module start, before FSR4's reservation", 0, true);
     /* F4b: FSR4's memory NOW, while the kernel still has it (on the console every chain failed for memory when it was
      * asked for at the first pick, after the game's resets): one block for the largest chain - both its output-size
@@ -2073,6 +1938,7 @@ static void *f4_status_thread(void *)
     uint64_t c_read = 0;                                 /* F4f: the census records written so far */
     uint64_t w_skip[3] = {0, 0, 0};                      /* F4f: SKIP's counters at the window's start */
     bool said_skip = false, said_skip_why = false;
+    uint32_t dump_seen = 0; /* F4h: g_f4_dump.seq written out */
     for (;;)
     {
         usleep(1000000);
@@ -2174,6 +2040,74 @@ static void *f4_status_thread(void *)
                     f4_cat(t, sizeof(t), &tl, " | INDIRECT_BUFFER words %08x %08x %08x", r.ib[d][0], r.ib[d][1], r.ib[d][2]);
                 F4L("TAA census: apply %llu | %u dispatch packet%s%s\n", (unsigned long long)r.call, r.ndisp,
                     r.ndisp == 1u ? "" : "s", t);
+                /* F4h: every wait and what SKIP makes of it on this frame's words */
+                for (uint32_t k = 0; k < r.nwait && k < F4_TAA_MAX_WAIT; k++)
+                {
+                    const f4_taa_wait &q = r.wait[k];
+                    F4L("TAA census: apply %llu | wait %u of %u at word %u: control %08x (function %s, %s, engine %s), "
+                        "address %#llx, reference %08x, mask %08x, poll %u | for SKIP: %s | writer: %s at word %u, value "
+                        "%08x\n",
+                        (unsigned long long)r.call, k + 1u, r.nwait, q.at, q.ctl, k_f4pm_func[f4pm_wait_func(q.ctl)],
+                        f4pm_wait_space(q.ctl) == 1u ? "memory" : f4pm_wait_space(q.ctl) == 0u ? "REGISTER" : "space ?",
+                        f4pm_wait_engine(q.ctl) ? "PFP" : "ME", (unsigned long long)q.addr, q.ref, q.mask, q.poll,
+                        k_f4q_name[q.why < 9u ? q.why : 2u], q.wr_op ? f4pm_op_name(q.wr_op) : "none", q.wr_at, q.wr_val);
+                }
+            }
+        }
+        /* F4h: the first census frame's words, whole: hex, then every packet decoded (fsr4_f4_pm4.h) */
+        {
+            const uint32_t s0 = __atomic_load_n(&g_f4_dump.seq, __ATOMIC_ACQUIRE);
+            if (s0 != dump_seen && !(s0 & 1u))
+            {
+                static uint32_t dw[F4_DUMP_WORDS]; /* this thread's alone */
+                static f4_taa_rec dr;
+                const uint32_t dn = g_f4_dump.n <= F4_DUMP_WORDS ? g_f4_dump.n : F4_DUMP_WORDS, dtotal = g_f4_dump.total;
+                const uint64_t dcall = g_f4_dump.call;
+                memcpy(dw, g_f4_dump.w, (size_t)dn * 4u);
+                if (__atomic_load_n(&g_f4_dump.seq, __ATOMIC_ACQUIRE) == s0) /* else: written meanwhile, next second */
+                {
+                    dump_seen = s0;
+                    F4L("TAA words: apply %llu | the game's upscaler recorded %u words; %u of them follow (hex, 8 a "
+                        "line), then each packet\n",
+                        (unsigned long long)dcall, dtotal, dn);
+                    for (uint32_t i = 0; i < dn; i += 8u)
+                    {
+                        char t[160];
+                        size_t tl = 0;
+                        t[0] = 0;
+                        for (uint32_t j = i; j < dn && j < i + 8u; j++)
+                            f4_cat(t, sizeof(t), &tl, " %08x", dw[j]);
+                        F4L("TAA words: %4u:%s\n", i, t);
+                    }
+                    f4_taa_walk(dw, dn, &dr); /* the waits' verdicts for the text (the same code SKIP runs) */
+                    uint32_t i = 0, wk = 0;
+                    while (i < dn)
+                    {
+                        const uint32_t h = dw[i];
+                        const uint32_t size = ((h >> 30) == 2u || h == F4_NOP1) ? 1u : ((h >> 16) & 0x3fffu) + 2u;
+                        if ((h >> 30) == 1u || size > dn - i)
+                        {
+                            F4L("TAA packet: word %u: %08x - not a packet this walk follows (or cut by the %u-word "
+                                "limit): stopped\n",
+                                i, h, F4_DUMP_WORDS);
+                            break;
+                        }
+                        const f4_taa_wait *q = nullptr;
+                        if ((h >> 30) == 3u && h != F4_NOP1 && ((h >> 8) & 0xffu) == 0x3cu)
+                        {
+                            if (wk < dr.nwait && wk < F4_TAA_MAX_WAIT && dr.wait[wk].at == i)
+                                q = &dr.wait[wk];
+                            wk++;
+                        }
+                        char t[700];
+                        f4pm_packet_text(dw + i, size, i, q, t, sizeof(t));
+                        F4L("TAA packet: %s\n", t);
+                        i += size;
+                    }
+                    F4L("TAA words: apply %llu | for SKIP this frame: %s (%u dispatch packet%s, %u wait%s)\n",
+                        (unsigned long long)dcall, k_f4w_name[dr.verdict < 6u ? dr.verdict : 1u], dr.ndisp,
+                        dr.ndisp == 1u ? "" : "s", dr.nwait, dr.nwait == 1u ? "" : "s");
+                }
             }
         }
         /* F4f, SKIP: the first frame it patched, and the first it refused with the reason - once each */
@@ -2184,6 +2118,22 @@ static void *f4_status_thread(void *)
                 "of the same length (%llu packets on %llu frames so far); the output's alpha and the TAA's history are "
                 "no longer refreshed by the game\n",
                 (unsigned long long)g_f4c.skip_disp, (unsigned long long)g_f4c.skip_frames);
+            /* F4h: what the first patched frame stood on - every wait it kept, and why */
+            if (__atomic_load_n(&g_f4_skip_ok.set, __ATOMIC_ACQUIRE) != 0)
+            {
+                F4L("Game TAA under FSR4 = SKIP: first patched at apply %llu - %u words, %u dispatch packet(s) made "
+                    "NOPs, %u wait(s) kept%s\n",
+                    (unsigned long long)g_f4_skip_ok.call, g_f4_skip_ok.words, g_f4_skip_ok.ndisp, g_f4_skip_ok.nwait,
+                    g_f4_skip_ok.nwait ? ":" : "");
+                for (uint32_t k = 0; k < g_f4_skip_ok.nwait && k < F4_TAA_MAX_WAIT; k++)
+                {
+                    const f4_taa_wait &q = g_f4_skip_ok.wait[k];
+                    F4L("Game TAA under FSR4 = SKIP: kept wait at word %u: memory %#llx, (value & %08x) %s %08x, engine "
+                        "%s - satisfied by the %s at word %u of the same range, which stays and writes %08x there\n",
+                        q.at, (unsigned long long)q.addr, q.mask, k_f4pm_func[f4pm_wait_func(q.ctl)], q.ref,
+                        f4pm_wait_engine(q.ctl) ? "PFP" : "ME", f4pm_op_name(q.wr_op), q.wr_at, q.wr_val);
+                }
+            }
         }
         if (!said_skip_why && __atomic_load_n(&g_f4_skip_why.set, __ATOMIC_ACQUIRE) != 0)
         {
@@ -2200,6 +2150,14 @@ static void *f4_status_thread(void *)
                 (unsigned long long)g_f4_skip_why.call, k_f4w_name[g_f4_skip_why.verdict < 6u ? g_f4_skip_why.verdict : 1u],
                 g_f4_skip_why.words, g_f4_skip_why.why_h, g_f4_skip_why.why_h >> 30, (g_f4_skip_why.why_h >> 8) & 0xffu,
                 g_f4_skip_why.why_at, tl ? t : "nothing");
+            for (uint32_t k = 0; k < g_f4_skip_why.nwait && k < 4u; k++) /* F4h: the waits, each with its verdict */
+                F4L("Game TAA under FSR4 = SKIP: wait %u of %u at word %u: control %08x, address %#llx, reference %08x, "
+                    "mask %08x - %s | writer: %s at word %u, value %08x\n",
+                    k + 1u, g_f4_skip_why.nwait, g_f4_skip_why.wait[k].at, g_f4_skip_why.wait[k].ctl,
+                    (unsigned long long)g_f4_skip_why.wait[k].addr, g_f4_skip_why.wait[k].ref, g_f4_skip_why.wait[k].mask,
+                    k_f4q_name[g_f4_skip_why.wait[k].why < 9u ? g_f4_skip_why.wait[k].why : 2u],
+                    g_f4_skip_why.wait[k].wr_op ? f4pm_op_name(g_f4_skip_why.wait[k].wr_op) : "none",
+                    g_f4_skip_why.wait[k].wr_at, g_f4_skip_why.wait[k].wr_val);
         }
         /* the counters, every 15 s while FSR4 was ever picked (the log exists from then on) */
         if (++ticks % 15u != 0)
