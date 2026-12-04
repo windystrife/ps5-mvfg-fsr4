@@ -75,6 +75,8 @@ enum
                   * (/data/ps5-fg-fsr4-jit-game, -jit-x, -jit-y) */
     IT_F4EXP,    /* upscaling, F4 builds only (F4e): FSR4's exposure moves smoothly (default) / in steps with a history
                   * reset, as up to F4d (/data/ps5-fg-fsr4-exp-step) */
+    IT_F4TAA,    /* upscaling, F4 builds only (F4f, experimental): the game's TAA runs under FSR4 (default) / its
+                  * dispatches are skipped on frames with FSR4's block (/data/ps5-fg-fsr4-skip-taa; fsr4_f4.inc) */
     IT_COUNT
 };
 /* the rows' values (a row's last name, past the ones a press steps through, is shown only: switches set by hand that
@@ -226,6 +228,8 @@ static const md_item MD_IT[IT_COUNT] = {
      "Test: the jitter’s sign given to FSR4 / FSR4 FULL. BOTH\nFLIPPED is the default. GAME: the game’s. At once."},
     {"☀", "FSR4 exposure", 2, {"SMOOTH", "STEP"},
      "SMOOTH: FSR4’s exposure follows the scene, no history\nreset. STEP: resets at each stop (as before). At once."},
+    {"⚡", "Game TAA under FSR4", 2, {"RUN", "SKIP"},
+     "Test. SKIP: the game’s TAA is not computed under FSR4.\nAlpha stays old; TAA ghosts briefly after. At once."},
 };
 /* the Render resolution row's values, the highest first: the row starts at the one the game launched with */
 static const char *const MD_RENDER_VALS[3] = {"1440P", "1080P", "720P"};
@@ -384,13 +388,13 @@ static void md_build_pages(const md_state &s)
     md_page_set(2, PATCHES, (int)(sizeof(PATCHES) / sizeof(PATCHES[0])), s);
     /* no Render resolution row without the live render resolution in this session (another upscaler, or the hook
      * could not go in) */
-    int up[5], m = 0;
+    int up[6], m = 0;
     up[m++] = IT_UPSCALER;
     up[m++] = IT_OUTPUT;
     if (s.render_top >= 0)
         up[m++] = IT_RENDER;
-    if (G6_FSR4_F4) /* F4c: the jitter-sign test row; F4e: the exposure's */
-        up[m++] = IT_F4JIT, up[m++] = IT_F4EXP;
+    if (G6_FSR4_F4) /* F4c: the jitter-sign test row; F4e: the exposure's; F4f: the game's TAA under FSR4 */
+        up[m++] = IT_F4JIT, up[m++] = IT_F4EXP, up[m++] = IT_F4TAA;
     md_page_set(4, up, m, s);
 }
 /* the row an item is on (-1: not on that page now) */

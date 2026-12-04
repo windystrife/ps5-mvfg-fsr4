@@ -72,6 +72,17 @@
 /* F4e: the exposure moves in steps of a stop and resets the chain's history (F4c / F4d); no switch: smoothly */
 #define F4_FLAG_EXP_STEP "/data/ps5-fg-fsr4-exp-step"
 #define F4_FLAG_NOTS "/data/ps5-fsr4-nots"   /* no GPU timestamps around the block */
+/* F4f, EXPERIMENTAL, off unless the switch is there (menu: Game TAA under FSR4 = SKIP): the game's TAA is recorded
+ * by the game as always, but on a frame where OUR block went into the stream its DISPATCH packets are turned into NOP
+ * packets of the same length, so its compute does not run - the chain overwrites its output anyway. See the insertion
+ * in f4_apply_after for when it patches and when it does not. Known side effects:
+ *   - the output image's alpha is no longer written by the game: the chain's last kernel keeps the alpha it finds
+ *     (F4e), which is then whatever an earlier frame left there;
+ *   - the TAA's own history is not updated while frames are skipped: after SKIP -> RUN, after FSR4 -> GAME TAA, and on
+ *     any single frame our block misses (not ready, other images, no room), the TAA runs on a stale history and its
+ *     picture may ghost for a few frames;
+ *   - anything else the upscaler's compute passes write besides the output image is not written either. */
+#define F4_FLAG_SKIP_TAA "/data/ps5-fg-fsr4-skip-taa"
 #define F4L(...) flog(F4_LOG, __VA_ARGS__)
 #define F4_RING 8u
 #define F4_MAX_WORDS 16384u
@@ -213,6 +224,7 @@ static volatile int g_f4_expmode = 0;   /* F4e: 0 the exposure moves smoothly (d
 static volatile int g_f4_live_var = -1; /* the chain whose blocks the render thread may insert */
 static volatile int g_f4_layout = 0;    /* the game's command buffer: 0 not checked yet, 1 as expected, -1 not: off */
 static volatile int g_f4_nots = 0;
+static volatile int g_f4_skiptaa = 0;   /* F4f: 1 the game's TAA dispatches are skipped under our block (the switch) */
 static volatile uint64_t g_f4_use = 1;  /* the next block the render thread takes (it alone writes this) */
 /* F4e: render threads between "may I insert" and "inserted" (f4_apply_after). The worker frees a chain only while
  * this is 0, read after it took g_f4_live_var away: a thread held up for longer than the drain's 200 ms between taking
@@ -235,7 +247,17 @@ static struct
     volatile uint64_t builds, build_fails, key_bad, rebuilds;
     volatile uint64_t gpu_resets; /* F4e: resets f4_exp_b.comp raised (read back from the UBO), not the CPU's */
     volatile uint64_t taa_ts;     /* F4f: timestamps put in front of the game's upscaler */
+    /* F4f, SKIP: frames whose TAA dispatches were turned into NOPs, how many packets that was, and frames on which
+     * the block went in but the TAA's words did not pass the list (nothing patched, the TAA ran) */
+    volatile uint64_t skip_frames, skip_disp, skip_refused;
 } g_f4c;
+/* F4f: why SKIP did not patch, the first time (the render thread writes the fields, then `set`; said once) */
+static struct
+{
+    volatile uint32_t set;
+    uint32_t verdict, why_h, why_at, words, flags;
+    uint64_t call;
+} g_f4_skip_why;
 /* the live sizes and descriptors, for the worker and the status file (a sequence lock: odd while written) */
 static struct
 {
@@ -806,15 +828,51 @@ static void f4_apply_after(uint64_t a, uint64_t b, bool inputs_ok, bool cut)
             __atomic_store_n(&g_f4c.inserted, g_f4c.inserted + 1u, __ATOMIC_RELEASE);
             done = true;
             /* F4f: the TAA's own words, [g_f4_up0, up) - `here` above: in this buffer, before our block, written by
-             * this thread during this call. Walked only when the census asks for it. */
-            if (g_f4_cen_left != 0)
+             * this thread during this call. Walked only when the census or SKIP asks for it. */
+            const bool skip = __atomic_load_n(&g_f4_skiptaa, __ATOMIC_ACQUIRE) != 0;
+            if (g_f4_cen_left != 0 || skip)
             {
                 f4_taa_walk((const uint32_t *)(uintptr_t)g_f4_up0, (up - g_f4_up0) / 4u, &g_f4_walk);
                 g_f4_walk.call = call;
-                const uint64_t cw = g_f4_cen_w;
-                g_f4_cen[cw % F4_CEN] = g_f4_walk;
-                __atomic_store_n(&g_f4_cen_w, cw + 1u, __ATOMIC_RELEASE);
-                g_f4_cen_left--;
+                if (g_f4_cen_left != 0) /* as the game recorded it: before anything is patched */
+                {
+                    const uint64_t cw = g_f4_cen_w;
+                    g_f4_cen[cw % F4_CEN] = g_f4_walk;
+                    __atomic_store_n(&g_f4_cen_w, cw + 1u, __ATOMIC_RELEASE);
+                    g_f4_cen_left--;
+                }
+                /* SKIP (F4_FLAG_SKIP_TAA). Reached only here: our block is in the stream, right behind these words
+                 * (the memcpy above), so this frame's picture is the chain's whether the TAA runs or not; on every
+                 * way out before this point nothing is patched and the TAA runs as recorded. Nothing can run these
+                 * words yet: they are in the buffer this thread is still recording into (`here`: g_f4_up0 and `up`
+                 * lie in the buffer whose head we hold, and the upscaler's words landed between them) - the same
+                 * ground the block's own insertion stands on. Only when the whole range passed the list (F4W_OK:
+                 * every packet known, no call into other words, no wait, no CPU-visible write, no draw, 1..16
+                 * dispatches of the known lengths). The patch is ONE word a packet: the header becomes a type-3 NOP
+                 * with the same count, so the packet keeps its length and its body is skipped as a NOP's payload;
+                 * every other packet (state, events, releases) stays as the game wrote it. Memory writes only. */
+                if (skip && g_f4_walk.verdict == F4W_OK)
+                {
+                    uint32_t *const w0 = (uint32_t *)(uintptr_t)g_f4_up0;
+                    for (uint32_t d = 0; d < g_f4_walk.ndisp; d++)
+                        w0[g_f4_walk.disp_at[d]] = (g_f4_walk.disp_h[d] & 0x3fff0000u) | 0xc0001000u;
+                    __atomic_store_n(&g_f4c.skip_disp, g_f4c.skip_disp + g_f4_walk.ndisp, __ATOMIC_RELEASE);
+                    __atomic_store_n(&g_f4c.skip_frames, g_f4c.skip_frames + 1u, __ATOMIC_RELEASE);
+                }
+                else if (skip)
+                {
+                    __atomic_store_n(&g_f4c.skip_refused, g_f4c.skip_refused + 1u, __ATOMIC_RELEASE);
+                    if (!g_f4_skip_why.set)
+                    {
+                        g_f4_skip_why.verdict = g_f4_walk.verdict;
+                        g_f4_skip_why.why_h = g_f4_walk.why_h;
+                        g_f4_skip_why.why_at = g_f4_walk.why_at;
+                        g_f4_skip_why.words = g_f4_walk.words;
+                        g_f4_skip_why.flags = g_f4_walk.flags;
+                        g_f4_skip_why.call = call;
+                        __atomic_store_n(&g_f4_skip_why.set, 1u, __ATOMIC_RELEASE);
+                    }
+                }
             }
         }
     }
@@ -1852,6 +1910,7 @@ static void f4_poll(void)
     __atomic_store_n(&g_f4_jitmode, jm, __ATOMIC_RELEASE);
     __atomic_store_n(&g_f4_expmode, sw_on(F4_FLAG_EXP_STEP) ? 1 : 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_f4_nots, sw_on(F4_FLAG_NOTS) ? 1 : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_f4_skiptaa, sw_on(F4_FLAG_SKIP_TAA) ? 1 : 0, __ATOMIC_RELEASE); /* F4f, experimental */
 }
 /* every loop of the frame worker: one slow step at the most, then this frame's blocks */
 static void f4_tick(void)
@@ -2026,6 +2085,8 @@ static void *f4_status_thread(void *)
     uint64_t j_read = 0;                                 /* F4e: the jitter-phase notes written so far */
     uint64_t w_taa_ts = 0;                               /* F4f: the TAA timestamps at the window's start */
     uint64_t c_read = 0;                                 /* F4f: the census records written so far */
+    uint64_t w_skip[3] = {0, 0, 0};                      /* F4f: SKIP's counters at the window's start */
+    bool said_skip = false, said_skip_why = false;
     for (;;)
     {
         usleep(1000000);
@@ -2129,6 +2190,31 @@ static void *f4_status_thread(void *)
                     r.ndisp == 1u ? "" : "s", t);
             }
         }
+        /* F4f, SKIP: the first frame it patched, and the first it refused with the reason - once each */
+        if (!said_skip && __atomic_load_n(&g_f4c.skip_frames, __ATOMIC_ACQUIRE) != 0)
+        {
+            said_skip = true;
+            F4L("Game TAA under FSR4 = SKIP: patching - on frames with our block the TAA's dispatch packets become NOPs "
+                "of the same length (%llu packets on %llu frames so far); the output's alpha and the TAA's history are "
+                "no longer refreshed by the game\n",
+                (unsigned long long)g_f4c.skip_disp, (unsigned long long)g_f4c.skip_frames);
+        }
+        if (!said_skip_why && __atomic_load_n(&g_f4_skip_why.set, __ATOMIC_ACQUIRE) != 0)
+        {
+            said_skip_why = true;
+            char t[400];
+            size_t tl = 0;
+            t[0] = 0;
+            for (uint32_t f = 0; f < 12u; f++)
+                if (g_f4_skip_why.flags & (1u << f))
+                    f4_cat(t, sizeof(t), &tl, "%s%s", tl ? ", " : "", k_f4wf_name[f]);
+            F4L("Game TAA under FSR4 = SKIP: NOT patched at apply %llu, the TAA ran (said once; counted in the 15 s TAA "
+                "line) - %s | %u words, the first packet not on the list: header %08x (type %u, opcode %02x) at word "
+                "%u | flagged: %s\n",
+                (unsigned long long)g_f4_skip_why.call, k_f4w_name[g_f4_skip_why.verdict < 6u ? g_f4_skip_why.verdict : 1u],
+                g_f4_skip_why.words, g_f4_skip_why.why_h, g_f4_skip_why.why_h >> 30, (g_f4_skip_why.why_h >> 8) & 0xffu,
+                g_f4_skip_why.why_at, tl ? t : "nothing");
+        }
         /* the counters, every 15 s while FSR4 was ever picked (the log exists from then on) */
         if (++ticks % 15u != 0)
             continue;
@@ -2210,6 +2296,17 @@ static void *f4_status_thread(void *)
                 taa_n ? all_sum / taa_n : 0.0, (unsigned long long)(tt - w_taa_ts), (unsigned long long)tt,
                 __atomic_load_n(&g_f4_nots, __ATOMIC_ACQUIRE) ? " (timestamps are off: " F4_FLAG_NOTS ")" : "");
             w_taa_ts = tt;
+            const uint64_t sk[3] = {__atomic_load_n(&g_f4c.skip_frames, __ATOMIC_RELAXED),
+                                    __atomic_load_n(&g_f4c.skip_disp, __ATOMIC_RELAXED),
+                                    __atomic_load_n(&g_f4c.skip_refused, __ATOMIC_RELAXED)};
+            F4L("15 s TAA skip: Game TAA under FSR4 = %s | frames with the TAA's dispatches skipped %llu (%llu "
+                "dispatch packets), frames with our block where the TAA still ran because its words did not pass the "
+                "list %llu | in all: %llu frames, %llu packets, %llu not passed\n",
+                __atomic_load_n(&g_f4_skiptaa, __ATOMIC_ACQUIRE) ? "SKIP (experimental)" : "RUN (the default)",
+                (unsigned long long)(sk[0] - w_skip[0]), (unsigned long long)(sk[1] - w_skip[1]),
+                (unsigned long long)(sk[2] - w_skip[2]), (unsigned long long)sk[0], (unsigned long long)sk[1],
+                (unsigned long long)sk[2]);
+            memcpy(w_skip, sk, sizeof(w_skip));
         }
         /* F4d: the real frame rate and what paces it. A line of its own (flog cuts at 1024 bytes). The limiter's
          * figures are the worker's plain globals, read here as write_counters reads them from the housekeeping thread;

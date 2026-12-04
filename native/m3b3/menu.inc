@@ -988,6 +988,7 @@ static void menu_read_switches(void)
     /* F4d: both negated unless a switch says otherwise; F4c's fsr4-jitflip is not read any more */
     g_ival[IT_F4JIT] = flag_on("fsr4-jit-game") ? 1 : flag_on("fsr4-jit-x") ? 2 : flag_on("fsr4-jit-y") ? 3 : 0;
     g_ival[IT_F4EXP] = flag_on("fsr4-exp-step") ? 1 : 0; /* F4e: smooth unless the switch is there */
+    g_ival[IT_F4TAA] = flag_on("fsr4-skip-taa") ? 1 : 0; /* F4f: the game's TAA runs unless the switch is there */
 #endif
     g_out_pick = flag_on("output-4k") ? OUT_4K : OUT_1440;
     g_render_size = flag_on("render-720") ? 2 : flag_on("render-1080") ? 1 : 0; /* MD_RENDER_VALS */
@@ -1065,6 +1066,7 @@ static void menu_write_switches(void)
         flag_set("fsr4-jit-x", g_ival[IT_F4JIT] == 2);
         flag_set("fsr4-jit-y", g_ival[IT_F4JIT] == 3);
         flag_set("fsr4-exp-step", g_ival[IT_F4EXP] == 1); /* F4e test: read twice a second (f4_poll) */
+        flag_set("fsr4-skip-taa", g_ival[IT_F4TAA] == 1); /* F4f test: read twice a second (f4_poll) */
 #endif
     }
     menu_render_write(); /* live: upscale_live.inc asks for the game's reset */
