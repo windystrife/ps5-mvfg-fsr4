@@ -13,14 +13,23 @@ the UBO's width / height, so a grid rounded up to whole tiles writes nothing out
 Nothing is run and no frame inputs are made: gen_f4_h.py reads jobs.txt, spv/ and in/w_*.bin only. make_ps5_bench.py
 is imported, not changed; its kern() / pre_kernel() / post_kernel() / wts() choose the files.
 
-usage (WSL): python3 make_teacher_chain.py <out dir> [<ps5-fsr4-lite root>]
+--keep-alpha (F4e): the post kernel keeps the alpha the output image holds - the chain overwrites the game's own TAA
+output, whose alpha the game filled this frame. The kernel is generated again by p2/gen_convnext_fp16.py with the
+arguments p2/run_2160.sh made post2160_g0Ld with, plus --keep-alpha, and compiled here (glslangValidator, spirv-val;
+it keeps its file name, so the job lines stay the same). Checked on the way: the generator without the flag still
+writes the bench's post2160_g0Ld.comp and weights byte for byte. Every other kernel and all weights are copied as before.
+
+usage (WSL): python3 make_teacher_chain.py <out dir> [<ps5-fsr4-lite root>] [--keep-alpha]
 """
 import hashlib
 import os
 import shutil
+import subprocess
 import sys
 
-ROOT = sys.argv[2] if len(sys.argv) > 2 else '/mnt/d/Claude/portable-setup/ps5-fsr4-lite'
+KEEP_ALPHA = '--keep-alpha' in sys.argv[1:]
+ARGS = [x for x in sys.argv[1:] if not x.startswith('--')]
+ROOT = ARGS[1] if len(ARGS) > 1 else '/mnt/d/Claude/portable-setup/ps5-fsr4-lite'
 BASE = 'fp16P5h'
 # name, output, render, the share of the 4K grid the passes run over
 PAIRS = (('P5h_q', 2560, 1440, 1920, 1080, 2.0 / 3.0),
@@ -34,10 +43,37 @@ PAIRS = (('P5h_q', 2560, 1440, 1920, 1080, 2.0 / 3.0),
          ('P5h_52', 2560, 1440, 1984, 1116, 2.0 / 3.0))
 
 
+def post_keep_alpha(post, out):
+    """the bench's post kernel `post` (spv/post2160_g0Ld.spv, relative to p2/) with --keep-alpha -> out/spv/, same name"""
+    name = os.path.basename(post)[:-4]
+    q = os.path.join(ROOT, 'ext/fsr4-leak/Kits/FidelityFX/upscalers/fsr4/internal/shaders/fsr4_model_v07_i8_quality')
+    tmp = os.path.join(out, 'tmp_post')
+    os.makedirs(tmp, exist_ok=True)
+    gen = [sys.executable, 'gen_convnext_fp16.py', os.path.join(q, 'passes_2160.hlsl'), '13']
+    # 1. without the flag: the bench's own source and weights, byte for byte (the generator's default is unchanged)
+    subprocess.run(gen + [f'{tmp}/base.comp', f'{tmp}/base.json', '--post', '--loop', f'{tmp}/base_w.bin', '--direct'],
+                   check=True, stdout=subprocess.DEVNULL)
+    for a, b in ((f'{tmp}/base.comp', f'spv/{name}.comp'), (f'{tmp}/base_w.bin', f'data/w_{name}.bin')):
+        if open(a, 'rb').read() != open(b, 'rb').read():
+            sys.exit(f'make_teacher_chain: the generator no longer reproduces {b}')
+    # 2. with it
+    comp, spv = f'{tmp}/{name}.comp', os.path.join(out, 'spv', name + '.spv')
+    subprocess.run(gen + [comp, f'{tmp}/ka.json', '--post', '--loop', f'{tmp}/ka_w.bin', '--direct', '--keep-alpha'],
+                   check=True, stdout=subprocess.DEVNULL)
+    if open(f'{tmp}/ka_w.bin', 'rb').read() != open(f'data/w_{name}.bin', 'rb').read():
+        sys.exit('make_teacher_chain: --keep-alpha changed the weights')
+    subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', '-o', spv, comp], check=True,
+                   stdout=subprocess.DEVNULL)
+    subprocess.run(['spirv-val', '--target-env', 'vulkan1.3', spv], check=True)
+    shutil.copy(comp, os.path.join(out, 'spv', name + '.keep-alpha.comp'))   # the source, to read (not a kernel)
+    shutil.rmtree(tmp)
+    return spv
+
+
 def main():
-    if len(sys.argv) < 2:
+    if len(ARGS) < 1:
         sys.exit(__doc__)
-    out = os.path.abspath(sys.argv[1])
+    out = os.path.abspath(ARGS[0])
     os.chdir(os.path.join(ROOT, 'p2'))   # make_ps5_bench.py's paths (data/, spv/) are relative to p2/
     sys.path.insert(0, os.path.join(ROOT, 'p2', 'ps5'))
     import make_ps5_bench as B
@@ -77,8 +113,12 @@ def main():
             f'34:I:{OW}:{OH}:rgba16f:-:{S}_out.bin 38:I:{OW}:{OH}:rgba8:-:{S}_recurrent.bin 64:U:{IN}/seq_ubo.bin')
     h = hashlib.sha256()
     for k in sorted(kernels):
-        shutil.copy(k, os.path.join(out, 'spv', os.path.basename(k)))
-        h.update(open(k, 'rb').read())
+        dst = os.path.join(out, 'spv', os.path.basename(k))
+        if KEEP_ALPHA and os.path.basename(k).startswith('post'):
+            assert post_keep_alpha(k, out) == dst
+        else:
+            shutil.copy(k, dst)
+        h.update(open(dst, 'rb').read())
     wbytes = 0
     for dst, src in sorted(weights):
         shutil.copy(src, os.path.join(out, dst))
@@ -86,9 +126,10 @@ def main():
         wbytes += os.path.getsize(src)
     head = ['# fsr4bench-style jobs: the FSR4-Lite FP16 teacher for F4c, chains %s (native/m3b3/fsr4/make_teacher_chain.py)'
             % ','.join(p[0] for p in PAIRS),
-            '# FULL: FSR4-Lite FP16 teacher %s (make_ps5_bench.py: %s; FSR4 v07 i8 quality model, passes_2160 kernels), '
+            '# FULL: FSR4-Lite FP16 teacher %s (make_ps5_bench.py: %s; FSR4 v07 i8 quality model, passes_2160 kernels%s), '
             '%d kernels + %d weight buffers of %d bytes, sha256 %s, from %s/p2'
-            % (BASE, ' / '.join(B.CHAINS[BASE][:5]), len(kernels), len(weights), wbytes, h.hexdigest()[:8], ROOT)]
+            % (BASE, ' / '.join(B.CHAINS[BASE][:5]), '; post keeps the output alpha' if KEEP_ALPHA else '', len(kernels),
+               len(weights), wbytes, h.hexdigest()[:8], ROOT)]
     open(os.path.join(out, 'jobs.txt'), 'w').write('\n'.join(head + lines) + '\n')
     print(head[1][2:])
     print(f'{out}: {len(lines)} job lines, {len(kernels)} kernels, {len(weights)} weight buffers ({wbytes} bytes)')

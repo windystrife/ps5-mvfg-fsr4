@@ -9,8 +9,10 @@ and the descriptors), and identical SPIR-V is embedded once. Plus the two exposu
 
 usage: python3 -I gen_f4_h.py <student dir> <teacher dir> <exposure spv dir> <out .h>
   <student dir>: m3/make_student_chain.py <dir> runs/s3_t7/best.pt --res stuq,stu4,stu4q,stu60,stu55,stu52 --nf 1
-                 (jobs.txt, spv/, in/w_*.bin)
-  <teacher dir>: fsr4/make_teacher_chain.py <dir>                                                 (the same three)
+                 --keep-alpha                                                       (jobs.txt, spv/, in/w_*.bin)
+  <teacher dir>: fsr4/make_teacher_chain.py <dir> --keep-alpha                                    (the same three)
+  --keep-alpha (F4e): each chain's last kernel keeps the alpha the game's TAA wrote into its output this frame (it
+  stored 0 up to F4d); nothing here depends on it - the output image was a storage image before and still is.
 
 Embedded: the SPIR-V kernels and the weight buffers of both families. NOT embedded: the frame inputs, the UBO and the
 exposure - in F4 they are the game's own images, a UBO written per frame and a texture the exposure kernels write.

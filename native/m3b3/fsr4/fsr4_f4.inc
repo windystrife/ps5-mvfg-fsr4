@@ -10,6 +10,8 @@
  * the kernels of the chain (13: the student; 14: the teacher), reading the game's colour / depth / motion through the game's own descriptors and
  * storing the result over the TAA's output, through its descriptor too. What the game does after its upscaler
  * (post-processing, UI) then runs on FSR4's picture. A frame without a block shows the TAA's picture: never a hole.
+ * F4e: only rgb is replaced - the last kernel loads each texel's alpha and stores it back (up to F4d it stored 0; the
+ * game's TAA writes real data there, F2b's dumps: mean ~4.7k, correlated with luminance, so something may read it).
  *
  * F4c: a second family, the TEACHER - FSR4-Lite FP16, chain fp16P5h, 14 kernels (Upscaler > FSR4 FULL,
  * /data/ps5-fg-upscaler-fsr4full) - for the same three pairs (P5h_q, P5h_4, P5h_4q), through the same insertion, the
