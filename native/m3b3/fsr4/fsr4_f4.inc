@@ -144,6 +144,12 @@ struct f4_variant
 };
 #include "fsr4_f4_data.h"
 static_assert(F4_MAXK <= F4_KMAX, "fsr4_f4_data.h: a chain with more kernels than F4_KMAX");
+/* F4g: the student (FSR4) was trained for 1.333x-2.0x; a chain of it above 2.0x (720p into 4K, 3.0x) runs, outside
+ * that range - the logs and the menu's pairs line say so. FSR4 FULL is FSR4's own model: 3.0x is its Ultra Performance */
+static inline bool f4_untrained(const f4_variant &V)
+{
+    return V.family == 0 && V.oh > 2u * V.lh;
+}
 
 /* the four game images a block is built for, and the sizes the upscaler runs at */
 struct f4_key
@@ -1697,12 +1703,6 @@ static void f4_fill(uint64_t call, const f4_key &K0)
     }
 }
 
-/* F4g: the student (FSR4) was trained for 1.333x-2.0x; a chain of it above 2.0x (720p into 4K, 3.0x) runs, outside
- * that range - the logs and the menu's pairs line say so. FSR4 FULL is FSR4's own model: 3.0x is its Ultra Performance */
-static inline bool f4_untrained(const f4_variant &V)
-{
-    return V.family == 0 && V.oh > 2u * V.lh;
-}
 /* F4d, for the menu (menu.inc, any thread; the table is constant): is there a chain of `family` (0 FSR4, 1 FSR4 FULL,
  * -1 either) for this size pair */
 static bool f4_has_pair(int family, uint32_t lw, uint32_t lh, uint32_t ow, uint32_t oh)
