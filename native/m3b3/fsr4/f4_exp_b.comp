@@ -1,0 +1,53 @@
+#version 460
+// F4 (FSR4 fork): the exposure, step 2 of 2 - F2b's formula on the GPU, held steady.
+//   F2b (CPU, one frame): ev = 1 when the mean luminance is in 0.02..2.0, else 0.18 / mean.
+// The chain stores its history multiplied by the exposure (mu-law), so an exposure that moved every frame would make
+// the history disagree with the frame. Here the mean is smoothed (1/8 a frame), the exposure is derived from an
+// anchor mean, and the anchor only moves when the smoothed mean leaves anchor / 2 .. anchor * 2 (one stop). When the
+// exposure does change, this kernel raises the UBO's reset word itself, so the chain starts its history over in the
+// new exposure instead of blending two.
+//   state (4 x 1, r32f): [0] the exposure the chain reads (its binding 6, texel 0) [1] the smoothed mean [2] the
+//   anchor [3] the build tag - UBO word 26 (byte 104, past what the chain's kernels read). A state that does not
+//   carry this build's tag is new or left over memory: start over, and reset the chain too.
+// One invocation does the work (32 x 32 loads).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, r32f) uniform readonly image2D part;
+layout(set = 0, binding = 1, r32f) uniform image2D state;
+layout(set = 0, binding = 2, std430) buffer U
+{
+    uint w[28];
+} ubo;
+void main()
+{
+    if (gl_GlobalInvocationID.x != 0u || gl_GlobalInvocationID.y != 0u)
+        return;
+    float sum = 0.0;
+    for (int y = 0; y < 32; y++)
+        for (int x = 0; x < 32; x++)
+            sum += imageLoad(part, ivec2(x, y)).r;
+    float mean = sum * (1.0 / 1024.0);
+    float ev = imageLoad(state, ivec2(0, 0)).r;
+    float sm = imageLoad(state, ivec2(1, 0)).r;
+    float anchor = imageLoad(state, ivec2(2, 0)).r;
+    const float tag = imageLoad(state, ivec2(3, 0)).r;
+    const float build = float(ubo.w[26]);
+    const bool fresh = tag != build || !(ev > 0.0) || isinf(ev);
+    const bool reset = fresh || ubo.w[18] != 0u || !(sm > 0.0) || !(anchor > 0.0) || isinf(sm) || isinf(anchor);
+    if (!(mean >= 0.0) || isinf(mean))
+        mean = reset ? 0.0 : sm;
+    sm = reset ? mean : mix(sm, mean, 0.125);
+    if (reset || sm > anchor * 2.0 || sm < anchor * 0.5)
+    {
+        anchor = sm;
+        const float e = (sm > 0.02 && sm < 2.0) ? 1.0 : (sm > 0.0 ? 0.18 / sm : 1.0);
+        if (e != ev || fresh)
+        {
+            ev = e;
+            ubo.w[18] = 1u; // the chain's reset: history in the new exposure
+        }
+    }
+    imageStore(state, ivec2(0, 0), vec4(ev));
+    imageStore(state, ivec2(1, 0), vec4(sm));
+    imageStore(state, ivec2(2, 0), vec4(anchor));
+    imageStore(state, ivec2(3, 0), vec4(build));
+}

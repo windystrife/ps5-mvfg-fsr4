@@ -119,6 +119,21 @@ echo "#define G6_PROF ${G6_PROF:-0}" >> /tmp/g6_build_config.h
 echo "#define G6_FSR4_F1 ${G6_FSR4_F1:-0}" >> /tmp/g6_build_config.h
 # F2/F3 (fsr4/fsr4_f2.inc, with G6_FSR4_F1=1): the chain on the game's own frames + the TAA log
 echo "#define G6_FSR4_F2 ${G6_FSR4_F2:-0}" >> /tmp/g6_build_config.h
+# F4 (fsr4/fsr4_f4.inc, the FULL module, never with G6_FSR4_F1): the student chain over the game's TAA output, picked in
+# the menu; its data header (fsr4/fsr4_f4_data.h, gitignored) comes from fsr4/gen_f4_h.py
+echo "#define G6_FSR4_F4 ${G6_FSR4_F4:-0}" >> /tmp/g6_build_config.h
+if [ "${G6_FSR4_F4:-0}" = 1 ]; then
+  if [ "${G6_FSR4_F1:-0}" = 1 ] || [ "$G6_MVVIEW" != 1 ] || [ "$G6_MVFG" != 1 ]; then
+    echo "setup.sh: G6_FSR4_F4=1 is the full module (G6_MVFG=1, the inline loop), without G6_FSR4_F1" >&2
+    exit 1
+  fi
+  if [ ! -f "$M3/fsr4/fsr4_f4_data.h" ]; then
+    echo "setup.sh: G6_FSR4_F4=1 needs $M3/fsr4/fsr4_f4_data.h (python3 -I fsr4/gen_f4_h.py)" >&2
+    exit 1
+  fi
+  cp "$M3/fsr4/fsr4_f4.inc" /tmp/fsr4_f4.inc
+  cp "$M3/fsr4/fsr4_f4_data.h" /tmp/fsr4_f4_data.h
+fi
 cp "$M3/fsr4/fsr4_wavefix.inc" /tmp/fsr4_wavefix.inc  # the PS5 compute wave-ID fix (every build)
 if [ "${G6_FSR4_F1:-0}" = 1 ]; then
   if [ ! -f "$M3/fsr4/fsr4_f1_data.h" ]; then

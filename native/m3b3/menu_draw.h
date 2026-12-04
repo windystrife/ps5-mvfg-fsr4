@@ -138,14 +138,20 @@ enum
 {
     UPS_OFF,  /* the game's upscaler as shipped: no hook in it (the default) */
     UPS_TAA,  /* the game's own TAA upscaler, with the live render resolution (/data/ps5-fg-upscaler-taa) */
+    UPS_FSR4, /* FSR4 fork, F4: GAME TAA's machinery + the student chain over its output (/data/ps5-fg-upscaler-fsr4,
+               * fsr4/fsr4_f4.inc); a press reaches it only in a G6_FSR4_F4 build */
     UPS_PSSR, /* PSSR, kept on a PS5 Pro (/data/ps5-fg-keep-pssr): shown only */
     UPS_COUNT
 };
-#define MD_UPS_PICK 2
-static const char *const MD_UPS_NAMES[UPS_COUNT] = {"OFF", "GAME TAA", "PSSR"};
+#ifndef G6_FSR4_F4
+#define G6_FSR4_F4 0 /* PC menu_preview.cpp, and every build but the F4 one */
+#endif
+#define MD_UPS_PICK (G6_FSR4_F4 ? 3 : 2)
+static const char *const MD_UPS_NAMES[UPS_COUNT] = {"OFF", "GAME TAA", "FSR4", "PSSR"};
 static const char *const MD_UPS_HELP[UPS_COUNT] = {
     "The game’s upscaler as shipped, nothing changed in it.\nEvery launch starts here (native 1440p).",
     "The game’s own TAA upscales from the render resolution\nbelow, until the game closes. OFF: native at once.",
+    "FSR4 (student) over GAME TAA. Pairs: 1080p → 1440p,\n1080p → 4K, 1440p → 4K. Any other: GAME TAA shows.",
     "PSSR, kept on this PS5 Pro (/data/ps5-fg-keep-pssr).\nShown only: it cannot be changed here."};
 /* OFF picked while a lower render runs and the game's reset did not take the launch render back */
 static const char *const MD_UPS_STUCK_HELP =

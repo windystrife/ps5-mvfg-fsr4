@@ -6,6 +6,11 @@
 #   glslangValidator + spirv-val (apt: glslang-tools spirv-tools) for the three toy kernels.
 # Output: native/one/$F1_OUT (SF_POOL_BYTES=0, DLL embedded). The F0 payload (ps5-fg.elf) is kept as
 # native/one/ps5-fg-f0.elf the first time and restored after the build.
+#
+# G6_FSR4_F4=1: F4 instead - the FULL module (menu, live upscaler, frame generation forced off) with the student chain
+#   over the game's TAA output (native/m3b3/fsr4/fsr4_f4.inc) -> native/one/ps5-fg-f4.elf. Its three chains come from
+#   $RUN14/f4 (m3/make_student_chain.py <dir> runs/s3_t5/best.pt --res stuq,stu4,stu4q --nf 1) through fsr4/gen_f4_h.py
+#   -> fsr4_f4_data.h (gitignored). Log: toolchain/module-build-f4.log.
 set -euo pipefail
 export PATH=/usr/lib/llvm-18/bin:$PATH
 R="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"; TC=$R/toolchain; M3=$R/native/m3b3; F=$M3/fsr4
@@ -16,6 +21,36 @@ cd "$R"
 [ -f "$R/Lossless.dll" ] || { echo "put your Lossless.dll (3.2.2.0) at the repo root"; exit 1; }
 [ -f "$RUN14/jobs.txt" ] || { echo "no student run at $RUN14 (m3/run14_build.sh)"; exit 1; }
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+if [ "${G6_FSR4_F4:-0}" = 1 ]; then
+  F4_OUT=${F4_OUT:-ps5-fg-f4.elf}
+  [ -f "$RUN14/f4/jobs.txt" ] || { echo "no F4 chains at $RUN14/f4 (see this script's header)"; exit 1; }
+  for n in f4_exp_a f4_exp_b; do
+    glslangValidator -V --target-env vulkan1.1 -o "$T/$n.spv" "$F/$n.comp" > /dev/null
+    spirv-val --target-env vulkan1.1 "$T/$n.spv"
+  done
+  python3 -I "$F/gen_f4_h.py" "$RUN14/f4" "$T" "$F/fsr4_f4_data.h"
+  [ -f native/one/ps5-fg.elf ] && [ ! -f native/one/ps5-fg-f0.elf ] && cp native/one/ps5-fg.elf native/one/ps5-fg-f0.elf
+  (
+    . "$TC/env.sh"
+    export G6_MULTIGEN=1 G6_INLINE=1 G6_MVFG=1 G6_FSR4_F1=0 G6_FSR4_F2=0 G6_FSR4_F4=1
+    bash "$M3/gen_mvfg_spv_h.sh"
+    bash "$M3/setup.sh" > /dev/null
+    bash "$M3/build-lsfg.sh" > "$TC/module-build-f4.log" 2>&1 || { tail -60 "$TC/module-build-f4.log"; exit 1; }
+    if grep -n "error:" "$TC/module-build-f4.log"; then exit 1; fi
+    grep -n "fsr4_f4\|menu\.inc\|mvview\.inc" "$TC/module-build-f4.log" | head -30 || true
+    cp /tmp/g6mod/lsfg/mod-native.elf "$M3/vk.bin"
+    (cd "$M3" && "$LLD" -m elf_x86_64 -r -b binary -o vk_blob.o vk.bin)
+    cp "$R/Lossless.dll" "$M3/lossless.bin"
+    (cd "$M3" && "$LLD" -m elf_x86_64 -r -b binary -o lossless_blob.o lossless.bin)
+    grep -aqF 'F4 (FSR4 fork)' "$M3/vk.bin" || { echo "the module does not hold the F4 code"; exit 1; }
+    echo "module F4 $(sha256sum "$M3/vk.bin" | cut -c1-8) ($(stat -c %s "$M3/vk.bin") bytes)"
+  )
+  G6_FSR4_F1=0 SF_POOL_BYTES=0 VARIANT=120 bash native/one/build.sh | tail -1
+  mv native/one/ps5-fg.elf "native/one/$F4_OUT"
+  [ -f native/one/ps5-fg-f0.elf ] && cp native/one/ps5-fg-f0.elf native/one/ps5-fg.elf
+  echo "$F4_OUT $(sha256sum "native/one/$F4_OUT" | cut -c1-8) ($(stat -c %s "native/one/$F4_OUT") bytes)"
+  exit 0
+fi
 for n in f1_num16 f1_tput16 f1_tput32 f1b_fetch f1b_store16 f1b_store8 f1b_sample f1b_quad f1b_lds f1b_ubo f2_copy; do
   glslangValidator -V --target-env vulkan1.1 -o "$T/$n.spv" "$F/$n.comp" > /dev/null
   spirv-val --target-env vulkan1.1 "$T/$n.spv"

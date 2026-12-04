@@ -1,0 +1,1313 @@
+/* fsr4_f4.inc - F4 of the FSR4 fork (THIET-KE-FSR4-MVFG.md): the student chain on screen, in place of the game's TAA
+ * output, switched live from the menu (Upscaling > Upscaler > FSR4, /data/ps5-fg-upscaler-fsr4).
+ *
+ * Built only with G6_FSR4_F4=1 (toolchain/fsr4/build-f1-wsl.sh), in the FULL module (menu, live upscaler switch);
+ * frame generation is forced off in this build (loop_label_inline.inc: gens 0).
+ *
+ * FSR4 rides on GAME TAA's machinery (upscale_live.inc): the game renders small and its TAA upscales to the output,
+ * as with GAME TAA. Then, each frame, right after the game's upscaler recorded its commands (mv_apply_hook), a block
+ * built ahead by the frame worker is copied into the game's own command buffer: the exposure (2 small kernels), then
+ * the 13 kernels of the chain, reading the game's colour / depth / motion through the game's own descriptors and
+ * storing the result over the TAA's output, through its descriptor too. What the game does after its upscaler
+ * (post-processing, UI) then runs on FSR4's picture. A frame without a block shows the TAA's picture: never a hole.
+ *
+ * Three chains, by the live (render, output) pair: 1920x1080 -> 2560x1440 (S3_stuq), 1920x1080 -> 3840x2160
+ * (S3_stu4) and 2560x1440 -> 3840x2160 (S3_stu4q; today's live upscaler switch renders 1080p or 720p at a 4K output,
+ * upscale_live.inc's ul_switch_mode, so this pair only shows up once that offers 1440p). Any other pair: nothing is
+ * inserted (the TAA shows). Only the pair in use holds memory; a change of pair frees the old chain (after the GPU ran
+ * its last block) and builds the other (~2 s, the TAA shows meanwhile). The two 4K chains are the same kernels and
+ * the same output-size images: going from one to the other keeps everything (f4_tick).
+ *
+ * Threads:
+ *   frame worker (f4_poll twice a second, f4_tick every loop): every Vulkan call - compiles (one kernel a tick),
+ *     allocations, and each frame's block: recorded into one of F4_RING command buffers and turned into words
+ *     (ps5vk_ps5_build_inline), at most 2 blocks ahead of the game.
+ *   the game's render thread (f4_apply_before / f4_apply_after, from mv_apply_hook): memory only - it compares the
+ *     live descriptors with the ones the next block was built for, writes the frame's constants into the block's own
+ *     UBO, and copies the words (sceAgcCbNop + memcpy). It never waits, allocates, logs or calls Vulkan.
+ *   status thread: /data/ps5-fg-status.txt once a second (the OnionHEN Mod overlay), the counters every 15 s.
+ *
+ * In-stream order: every dispatch ps5vk records ends with a barrier (a RELEASE_MEM writing a fence value at the end of
+ * the pipe + a wait for it). In a block replayed from the game's stream those must not use the device's fence: the
+ * module's own queue (the menu's blend) writes it too, in another order, and a wait could then never pass. So the
+ * block's barriers are rewritten to a fence of our own (a qword in the frame-label page) with values that rise in
+ * build order = run order, and one more barrier opens the block: everything the game recorded before it (its TAA) has
+ * finished and is in memory before the chain reads and overwrites it.
+ *
+ * Exposure: F2b measured it on the CPU from a readback (mean luminance; 1 inside 0.02..2.0, else 0.18 / mean). Here
+ * the same formula runs on the GPU inside the block (f4_exp_a.comp, f4_exp_b.comp) - no readback, nothing waits - and
+ * is held steady: the chain's history is stored exposed, so the value only moves when the scene changes by a stop,
+ * and the kernel then resets the chain's history itself. The game's own exposure is not used: where it lives in the
+ * upscaler's inputs was never identified. */
+
+#define F4_LOG "/data/ps5-framegen-logs/ps5-fsr4-f4.txt"
+#define F4_STATUS "/data/ps5-fg-status.txt"
+#define F4_FLAG "/data/ps5-fg-upscaler-fsr4" /* the menu's Upscaler row: FSR4 (with /data/ps5-fg-upscaler-taa) */
+#define F4_FLAG_NOTS "/data/ps5-fsr4-nots"   /* no GPU timestamps around the block */
+#define F4L(...) flog(F4_LOG, __VA_ARGS__)
+#define F4_RING 8u
+#define F4_MAX_WORDS 16384u
+#define F4_HEAD 25u /* a timestamp (8) + the opening barrier (17) */
+#define F4_TAIL 8u  /* a timestamp */
+#define F4_KERNELS 13
+#define F4_NDISP (F4_KERNELS + 2) /* + the two exposure kernels */
+#define F4_PIPE_EXPA F4_KERNELS
+#define F4_PIPE_EXPB (F4_KERNELS + 1)
+#define F4_NOP1 0xffff1000u /* a one-word type-3 NOP */
+
+enum { F4K_SSBO, F4K_UBO, F4K_SIMG, F4K_TEX, F4K_SAMP };
+enum
+{
+    F4R_HIST,
+    F4R_VEL,
+    F4R_DEPTH,
+    F4R_COLOR,
+    F4R_RECUR,
+    F4R_EXP,
+    F4R_REPROJ,
+    F4R_SCRATCH,
+    F4R_UBO,
+    F4R_SAMP,
+    F4R_OUT,
+    F4R_W /* + the weight buffer's index */
+};
+struct f4_blob
+{
+    const char *name;
+    const uint8_t *data;
+    uint32_t bytes;
+};
+struct f4_bind
+{
+    uint16_t n;
+    uint8_t kind, role;
+};
+struct f4_kern
+{
+    const char *name;
+    const uint32_t *spv;
+    uint32_t words, gx, gy, nb;
+    f4_bind b[12];
+};
+struct f4_variant
+{
+    const char *name, *what;
+    uint32_t ow, oh, lw, lh, scratch;
+    f4_kern k[F4_KERNELS];
+};
+#include "fsr4_f4_data.h"
+static_assert(F4_NKERN == F4_KERNELS, "fsr4_f4_data.h: not the 13-kernel chain");
+
+/* the four game images a block is built for, and the sizes the upscaler runs at */
+struct f4_key
+{
+    uint32_t w[4][8]; /* colour, depth, motion, the TAA's output */
+    uint32_t lw, lh, ow, oh;
+};
+enum { F4S_NONE = 0, F4S_READY = 1, F4S_CALLED = 2, F4S_MISSED = 3 };
+struct f4_slot
+{
+    volatile int state;
+    uint64_t seq;
+    uint32_t words;
+    int var;
+    uint32_t build;
+    void *ubo; /* this block's own 112-byte UBO, mapped */
+    f4_key key;
+    uint32_t buf[F4_MAX_WORDS];
+};
+enum { F4P_NONE = 0, F4P_BUILDING, F4P_READY, F4P_DRAINING };
+
+static struct
+{
+    VkDevice dev;
+    VmaAllocator va;
+    uint32_t qf;
+    bool deferred, dead;
+    int base, base_step; /* base: 0 not made, 1 made, -1 failed */
+    VkCommandPool cpool;
+    VkCommandBuffer cmd[F4_RING];
+    VkDescriptorPool dpool;
+    VkSampler samp;
+    VkImage dimg[4]; /* 8x8 images whose views carry the game's descriptors: motion, depth, colour, TAA output */
+    VmaAllocation dimg_a[4];
+    VkImageView dview[4];
+    VkImage ximg[2]; /* the exposure: 32x32 partial sums, the 4x1 state */
+    VmaAllocation ximg_a[2];
+    VkImageView xview[2];
+    VkPipeline pipe[F4_NDISP];
+    VkPipelineLayout pl[F4_NDISP];
+    VkDescriptorSetLayout dsl[F4_NDISP];
+    VkShaderModule sm[F4_NDISP];
+    /* the chain in use */
+    int var, phase, step;
+    bool failed[F4_NVAR];
+    VkImage vimg[3]; /* history, reprojected, recurrent */
+    VmaAllocation vimg_a[3];
+    VkImageView vview[3];
+    VkBuffer scratch, wbuf[F4_NW], ubo[F4_RING];
+    VmaAllocation scratch_a, wbuf_a[F4_NW], ubo_a[F4_RING];
+    void *ubo_map[F4_RING];
+    VkDescriptorSet set_mid[F4_KERNELS], set_slot[F4_RING][3], set_expa; /* per block: pre, head, exposure step 2 */
+    uint64_t bytes, drain_t0;
+    uint32_t build_id, fence_val;
+    uint64_t next_call;
+    /* the last descriptors seen, by apply call (the worker's prediction of the next frame's) */
+    f4_key hk[4];
+    uint64_t hk_call[4];
+    bool said_key, said_barriers, said_first;
+} g_f4;
+
+static f4_slot g_f4_slots[F4_RING];
+static volatile int g_f4_flag = 0;      /* FSR4 picked (the worker's poll) */
+static volatile int g_f4_live_var = -1; /* the chain whose blocks the render thread may insert */
+static volatile int g_f4_layout = 0;    /* the game's command buffer: 0 not checked yet, 1 as expected, -1 not: off */
+static volatile int g_f4_nots = 0;
+static volatile uint64_t g_f4_use = 1;  /* the next block the render thread takes (it alone writes this) */
+static volatile uint64_t g_f4_built = 0; /* the last block built (the worker alone writes this) */
+static struct
+{
+    volatile uint64_t calls, inserted, notready, keymiss, noroom, nocb, layout_bad, resets, words;
+    volatile uint64_t last_seq; /* the last block inserted */
+    volatile uint64_t builds, build_fails, key_bad, rebuilds;
+} g_f4c;
+/* the live sizes and descriptors, for the worker and the status file (a sequence lock: odd while written) */
+static struct
+{
+    volatile uint64_t seq;
+    f4_key key;
+    uint64_t call, tsc;
+} g_f4_pub;
+/* the render thread's own */
+static uint64_t g_f4_cb = 0, g_f4_up0 = 0, g_f4_fs_ok = 0, g_f4_ctx_ok = 0, g_f4_last_call = 0;
+
+/* our part of the frame-label page (GPU-visible direct memory, lsfg_test.cpp): the fence, the marker, timestamps */
+static inline volatile uint64_t *f4_fence(void)
+{
+    return (volatile uint64_t *)((volatile uint8_t *)g_label + 0x1000);
+}
+static inline volatile uint32_t *f4_marker(void)
+{
+    return (volatile uint32_t *)((volatile uint8_t *)g_label + 0x1040);
+}
+static inline volatile uint64_t *f4_ts(uint32_t slot, uint32_t which)
+{
+    return (volatile uint64_t *)((volatile uint8_t *)g_label + 0x1100 + slot * 16u + which * 8u);
+}
+
+static inline void f4_desc(uint64_t obj, uint32_t w[8])
+{
+    const uint64_t desc = mv_ld(mv_ld(mv_ld(obj, 8), 0x28), 0x18);
+    for (int j = 0; j < 4; j++)
+    {
+        const uint64_t q = mv_ld(desc, (uint64_t)j * 8u);
+        w[2 * j] = (uint32_t)q;
+        w[2 * j + 1] = (uint32_t)(q >> 32);
+    }
+}
+static bool f4_pub_read(f4_key *k, uint64_t *call, uint64_t *t)
+{
+    for (int tries = 0; tries < 8; tries++)
+    {
+        const uint64_t s0 = __atomic_load_n(&g_f4_pub.seq, __ATOMIC_ACQUIRE);
+        if (s0 & 1u)
+            continue;
+        *k = g_f4_pub.key;
+        *call = g_f4_pub.call;
+        *t = g_f4_pub.tsc;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&g_f4_pub.seq, __ATOMIC_ACQUIRE) == s0)
+            return *call != 0;
+    }
+    return false;
+}
+
+/* ================================================================ the game's render thread: memory only */
+static void f4_apply_before(void)
+{
+    g_f4_cb = 0;
+    if (__atomic_load_n(&g_f4_live_var, __ATOMIC_ACQUIRE) < 0)
+        return;
+    const uint64_t fs = dcbp_fs();
+    uint64_t ctx = 0;
+    if (fs == g_f4_fs_ok && fs != 0)
+    {
+        ctx = *(const volatile uint64_t *)(uintptr_t)(fs - 0x28);
+        if (ctx != g_f4_ctx_ok)
+            ctx = dcbp_readable(ctx + 0x12610, 0x30) ? ctx : 0;
+    }
+    else if (dcbp_readable(fs - 0x28, 8))
+    {
+        ctx = *(const volatile uint64_t *)(uintptr_t)(fs - 0x28);
+        if (!dcbp_readable(ctx + 0x12610, 0x30))
+            ctx = 0;
+    }
+    if (ctx == 0)
+        return;
+    g_f4_fs_ok = fs;
+    g_f4_ctx_ok = ctx;
+    g_f4_cb = ctx + 0x12610;
+    g_f4_up0 = (uint64_t)(uintptr_t)((const agc_cb_head *)(uintptr_t)g_f4_cb)->up;
+}
+/* after the game's upscaler recorded its commands. inputs_ok: mv_apply_hook read this call's descriptors;
+ * cut: the game's own history reset, a field-of-view jump or a resize */
+static void f4_apply_after(uint64_t a, uint64_t b, bool inputs_ok, bool cut)
+{
+    if (b != MV_OBJ_FALLBACK || !mv_plausible(b) || !inputs_ok)
+        return;
+    const uint64_t call = g_f4c.calls + 1u;
+    f4_key K;
+    for (int j = 0; j < 8; j++)
+    {
+        K.w[0][j] = g_mv_words[2][j]; /* colour */
+        K.w[1][j] = g_mv_words[1][j]; /* depth */
+        K.w[2][j] = g_mv_words[0][j]; /* motion */
+    }
+    f4_desc(mv_ld(a, 0), K.w[3]);
+    K.lw = ul_ld32(b, 0x44);
+    K.lh = ul_ld32(b, 0x48);
+    K.ow = ul_ld32(b, 0x4c);
+    K.oh = ul_ld32(b, 0x50);
+    {
+        const uint64_t ps = g_f4_pub.seq;
+        __atomic_store_n(&g_f4_pub.seq, ps | 1u, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        g_f4_pub.key = K;
+        g_f4_pub.call = call;
+        g_f4_pub.tsc = tsc();
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        __atomic_store_n(&g_f4_pub.seq, (ps | 1u) + 1u, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&g_f4c.calls, call, __ATOMIC_RELEASE);
+    const int var = __atomic_load_n(&g_f4_live_var, __ATOMIC_ACQUIRE);
+    if (var < 0 || __atomic_load_n(&g_f4_layout, __ATOMIC_ACQUIRE) < 0)
+        return;
+    if (g_f4_cb == 0)
+    {
+        /* f4_apply_before did not see the render thread's command buffer (FSR4 came on between the two, or the
+         * context is not readable): no block is taken, nothing is judged */
+        g_f4c.nocb++;
+        return;
+    }
+    /* the next block, if it was built for exactly these images and sizes; one built for others is dropped */
+    f4_slot *s = nullptr;
+    uint64_t use = 0;
+    for (int tries = 0; tries < 3; tries++)
+    {
+        use = g_f4_use;
+        f4_slot &c = g_f4_slots[use % F4_RING];
+        if (__atomic_load_n(&c.state, __ATOMIC_ACQUIRE) != F4S_READY || c.seq != use)
+            break;
+        int ready = F4S_READY;
+        if (c.var == var && memcmp(&c.key, &K, sizeof(K)) == 0)
+        {
+            if (__atomic_compare_exchange_n(&c.state, &ready, F4S_CALLED, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                s = &c;
+            break;
+        }
+        if (!__atomic_compare_exchange_n(&c.state, &ready, F4S_MISSED, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            break;
+        g_f4c.keymiss++;
+        __atomic_store_n(&g_f4_use, use + 1u, __ATOMIC_RELEASE);
+    }
+    if (s == nullptr)
+    {
+        g_f4c.notready++;
+        return;
+    }
+    /* from here the block is ours: whatever happens, the next call looks at the next one */
+    bool done = false;
+    agc_cb_head *const c = (agc_cb_head *)(uintptr_t)g_f4_cb;
+    const uint64_t up = c ? (uint64_t)(uintptr_t)c->up : 0;
+    /* the upscaler's own words went into this buffer, just now (else this is not where its commands are) */
+    const bool here = c != nullptr && sceAgcCbNop != nullptr && c->bottom <= c->up && c->up <= c->down &&
+                      (uint64_t)(uintptr_t)c->bottom <= g_f4_up0 && g_f4_up0 < up && up - g_f4_up0 < (64u << 20);
+    if (!here)
+    {
+        g_f4c.nocb++;
+        if (__atomic_load_n(&g_f4_layout, __ATOMIC_ACQUIRE) == 0) /* the first look: not the layout this code knows */
+        {
+            g_f4c.layout_bad++;
+            __atomic_store_n(&g_f4_layout, -1, __ATOMIC_RELEASE);
+        }
+    }
+    else if ((uint64_t)(c->down - c->up) < (uint64_t)s->words + 64u)
+        g_f4c.noroom++; /* never past the end: no call into the game's out-of-space handler from here */
+    else
+    {
+        /* the frame's constants (fsr4_f2.inc's layout, make_student_chain.py's ue_frame): motion in render pixels,
+         * the jitter in render pixels as the upscaler holds it after its apply (b + 0xf8), only when it looks like
+         * one; the exposure comes from the block's own kernels (the texture), so both pre-exposures are 1 */
+        const bool reset = cut || call != g_f4_last_call + 1u;
+        const uint32_t jb[2] = {ul_ld32(b, 0xf8), ul_ld32(b, 0xfc)};
+        float jx, jy;
+        memcpy(&jx, &jb[0], 4);
+        memcpy(&jy, &jb[1], 4);
+        const float jxu = (jx == jx && jx > -1.0f && jx < 1.0f) ? jx : 0.0f;
+        const float jyu = (jy == jy && jy > -1.0f && jy < 1.0f) ? jy : 0.0f;
+        const float OW = (float)K.ow, OH = (float)K.oh, LW = (float)K.lw, LH = (float)K.lh;
+        const float sx = OW / LW, sy = OH / LH;
+        const float u16[16] = {1.0f / OW, 1.0f / OH, sx, sy, 1.0f / sx, 1.0f / sy, jxu, jyu,
+                               1.0f / LW, 1.0f / LH, OW, OH, LW, LH, 0.0f, 0.0f};
+        uint8_t *const u = (uint8_t *)s->ubo;
+        memcpy(u, u16, 64);
+        const uint32_t ui[5] = {K.ow, K.oh, reset ? 1u : 0u, K.lw, K.lh};
+        memcpy(u + 64, ui, 20);
+        const float pe[2] = {1.0f, 1.0f};
+        memcpy(u + 84, pe, 8);
+        memset(u + 92, 0, 12);
+        const uint32_t tail[2] = {s->build, 0u}; /* word 26: the exposure state's tag (f4_exp_b.comp) */
+        memcpy(u + 104, tail, 8);
+        ps5vk_flush_cpu_cache(u, 112);
+        uint32_t *const p = sceAgcCbNop((void *)c, s->words);
+        const int64_t delta = p ? (int64_t)(c->up - p) : -1;
+        if (!p || (delta != (int64_t)s->words && delta != (int64_t)s->words + 1))
+        {
+            /* not what this code expects of sceAgcCbNop: its NOP stays (harmless), FSR4 is off for the session */
+            g_f4c.layout_bad++;
+            __atomic_store_n(&g_f4_layout, -1, __ATOMIC_RELEASE);
+        }
+        else
+        {
+            memcpy(p, s->buf, (size_t)s->words * sizeof(uint32_t));
+            if (delta == (int64_t)s->words + 1)
+                p[s->words] = F4_NOP1;
+            if (__atomic_load_n(&g_f4_layout, __ATOMIC_ACQUIRE) == 0)
+                __atomic_store_n(&g_f4_layout, 1, __ATOMIC_RELEASE);
+            g_f4_last_call = call;
+            g_f4c.resets += reset;
+            g_f4c.words = s->words;
+            __atomic_store_n(&g_f4c.last_seq, use, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_f4c.inserted, g_f4c.inserted + 1u, __ATOMIC_RELEASE);
+            done = true;
+        }
+    }
+    if (!done)
+        __atomic_store_n(&s->state, F4S_MISSED, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_f4_use, use + 1u, __ATOMIC_RELEASE);
+}
+
+/* ================================================================ the frame worker: Vulkan */
+static bool f4_buffer(uint32_t bytes, VkBufferUsageFlags usage, VkBuffer *b, VmaAllocation *a, void **map, const char *what)
+{
+    VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = bytes ? bytes : 16;
+    bci.usage = usage;
+    VmaAllocationCreateInfo aci = {};
+    aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU; /* the driver has one memory type: device-local, host-visible, coherent */
+    aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    VmaAllocationInfo info = {};
+    VkResult r = vmaCreateBuffer(g_f4.va, &bci, &aci, b, a, &info);
+    if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY && bytes >= (1u << 20))
+    {
+        aci.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+        r = vmaCreateBuffer(g_f4.va, &bci, &aci, b, a, &info);
+    }
+    if (r != VK_SUCCESS || !info.pMappedData)
+    {
+        F4L("  alloc %-22s %10u bytes: FAILED %d\n", what, bytes, (int)r);
+        if (r == VK_SUCCESS)
+            vmaDestroyBuffer(g_f4.va, *b, *a);
+        *b = VK_NULL_HANDLE;
+        *a = VK_NULL_HANDLE;
+        return false;
+    }
+    *map = info.pMappedData;
+    if (bytes >= (1u << 20))
+        F4L("  alloc %-22s %10u bytes (%.1f MiB) at %p\n", what, bytes, (double)bytes / 1048576.0, info.pMappedData);
+    g_f4.bytes += bytes;
+    return true;
+}
+static bool f4_image(uint32_t w, uint32_t h, VkFormat fmt, bool storage, bool sampled, VkImage *img, VmaAllocation *a,
+                     VkImageView *view, const char *what)
+{
+    VkImageCreateInfo ici = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = fmt;
+    ici.extent = {w, h, 1};
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                (storage ? VK_IMAGE_USAGE_STORAGE_BIT : 0) | (sampled ? VK_IMAGE_USAGE_SAMPLED_BIT : 0);
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VmaAllocationCreateInfo aci = {};
+    aci.usage = VMA_MEMORY_USAGE_GPU_ONLY;
+    bool dedicated = false;
+    VkResult r = vmaCreateImage(g_f4.va, &ici, &aci, img, a, nullptr);
+    if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY)
+    {
+        aci.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+        r = vmaCreateImage(g_f4.va, &ici, &aci, img, a, nullptr);
+        dedicated = true;
+    }
+    if (r != VK_SUCCESS)
+    {
+        F4L("  alloc %-22s %ux%u fmt %d: FAILED %d\n", what, w, h, (int)fmt, (int)r);
+        *img = VK_NULL_HANDLE;
+        *a = VK_NULL_HANDLE;
+        *view = VK_NULL_HANDLE;
+        return false;
+    }
+    VkImageViewCreateInfo vci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vci.image = *img;
+    vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vci.format = fmt;
+    vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    r = vkCreateImageView(g_f4.dev, &vci, nullptr, view);
+    if (r != VK_SUCCESS)
+    {
+        F4L("  view  %-22s: FAILED %d\n", what, (int)r);
+        vmaDestroyImage(g_f4.va, *img, *a);
+        *img = VK_NULL_HANDLE;
+        *a = VK_NULL_HANDLE;
+        *view = VK_NULL_HANDLE;
+        return false;
+    }
+    VkMemoryRequirements req = {};
+    vkGetImageMemoryRequirements(g_f4.dev, *img, &req);
+    if (req.size >= (1u << 20))
+        F4L("  alloc %-22s %ux%u: %llu bytes (%.1f MiB)%s\n", what, w, h, (unsigned long long)req.size,
+            (double)req.size / 1048576.0, dedicated ? " (its own memory block, after an out-of-memory in the pool)" : "");
+    g_f4.bytes += req.size;
+    return true;
+}
+static bool f4_pipeline(int k, const char *name, const uint32_t *spv, uint32_t words, const f4_bind *b, uint32_t nb)
+{
+    VkDescriptorSetLayoutBinding lb[12] = {};
+    static const VkDescriptorType T[5] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                                          VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                                          VK_DESCRIPTOR_TYPE_SAMPLER};
+    for (uint32_t i = 0; i < nb && i < 12; i++)
+    {
+        lb[i].binding = b[i].n;
+        lb[i].descriptorType = T[b[i].kind];
+        lb[i].descriptorCount = 1;
+        lb[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo lci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    lci.bindingCount = nb;
+    lci.pBindings = lb;
+    VkResult r = vkCreateDescriptorSetLayout(g_f4.dev, &lci, nullptr, &g_f4.dsl[k]);
+    if (r == VK_SUCCESS)
+    {
+        VkPipelineLayoutCreateInfo pci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        pci.setLayoutCount = 1;
+        pci.pSetLayouts = &g_f4.dsl[k];
+        r = vkCreatePipelineLayout(g_f4.dev, &pci, nullptr, &g_f4.pl[k]);
+    }
+    if (r == VK_SUCCESS)
+    {
+        VkShaderModuleCreateInfo smi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        smi.codeSize = (size_t)words * 4u;
+        smi.pCode = spv;
+        r = vkCreateShaderModule(g_f4.dev, &smi, nullptr, &g_f4.sm[k]);
+    }
+    if (r != VK_SUCCESS)
+    {
+        F4L("  %s: layout/module FAILED %d\n", name, (int)r);
+        return false;
+    }
+    F4L("  compile %-10s (%6u bytes SPIR-V) ...\n", name, words * 4u); /* a crash in the compiler names its kernel */
+    VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    ci.stage.module = g_f4.sm[k];
+    ci.stage.pName = "main";
+    ci.layout = g_f4.pl[k];
+    const uint64_t t0 = tsc();
+    lsfg_heap_scope(1); /* the compiler's small blocks from the compile arena (heap.cpp), not the game's heap */
+    r = vkCreateComputePipelines(g_f4.dev, VK_NULL_HANDLE, 1, &ci, nullptr, &g_f4.pipe[k]);
+    lsfg_heap_scope(-1);
+    const uint64_t t1 = tsc();
+    size_t a_size = 0, a_used = 0, a_live = 0, a_peak = 0, a_miss_max = 0;
+    unsigned long long a_allocs = 0, a_full = 0, a_miss_bytes = 0;
+    lsfg_heap_arena_stats(&a_size, &a_used, &a_live, &a_peak, &a_allocs, &a_full);
+    lsfg_heap_arena_misses(&a_miss_bytes, &a_miss_max);
+    F4L("  compile %-10s -> %d in %llu ms | arena cut %zu/%zu KiB, held %zu KiB, %llu requests without room so far "
+        "(%llu KiB)\n",
+        name, (int)r, (unsigned long long)(TSC_NS(t0, t1) / 1000000ull), a_used >> 10, a_size >> 10, a_live >> 10, a_full,
+        a_miss_bytes >> 10);
+    if (r != VK_SUCCESS)
+        g_f4.pipe[k] = VK_NULL_HANDLE;
+    return r == VK_SUCCESS;
+}
+static void f4_pipeline_destroy(int k)
+{
+    if (g_f4.pipe[k])
+        vkDestroyPipeline(g_f4.dev, g_f4.pipe[k], nullptr);
+    if (g_f4.sm[k])
+        vkDestroyShaderModule(g_f4.dev, g_f4.sm[k], nullptr);
+    if (g_f4.pl[k])
+        vkDestroyPipelineLayout(g_f4.dev, g_f4.pl[k], nullptr);
+    if (g_f4.dsl[k])
+        vkDestroyDescriptorSetLayout(g_f4.dev, g_f4.dsl[k], nullptr);
+    g_f4.pipe[k] = VK_NULL_HANDLE;
+    g_f4.sm[k] = VK_NULL_HANDLE;
+    g_f4.pl[k] = VK_NULL_HANDLE;
+    g_f4.dsl[k] = VK_NULL_HANDLE;
+}
+/* a set of pipeline k: each binding's resource by its role (block: whose UBO) */
+static VkDescriptorSet f4_set(int k, const f4_bind *b, uint32_t nb, uint32_t block)
+{
+    VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    ai.descriptorPool = g_f4.dpool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &g_f4.dsl[k];
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    if (vkAllocateDescriptorSets(g_f4.dev, &ai, &set) != VK_SUCCESS)
+        return VK_NULL_HANDLE;
+    VkWriteDescriptorSet w[12] = {};
+    VkDescriptorBufferInfo bi[12] = {};
+    VkDescriptorImageInfo ii[12] = {};
+    const f4_variant &V = f4_var_tab[g_f4.var];
+    for (uint32_t i = 0; i < nb && i < 12; i++)
+    {
+        w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w[i].dstSet = set;
+        w[i].dstBinding = b[i].n;
+        w[i].descriptorCount = 1;
+        const uint32_t role = b[i].role;
+        if (b[i].kind == F4K_SSBO || b[i].kind == F4K_UBO)
+        {
+            w[i].descriptorType =
+                b[i].kind == F4K_UBO ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            if (role == F4R_SCRATCH)
+                bi[i] = {g_f4.scratch, 0, V.scratch};
+            else if (role == F4R_UBO)
+                bi[i] = {g_f4.ubo[block], 0, 112};
+            else if (role >= F4R_W && role < F4R_W + F4_NW)
+                bi[i] = {g_f4.wbuf[role - F4R_W], 0, f4_w_tab[role - F4R_W].bytes};
+            else
+                return VK_NULL_HANDLE;
+            w[i].pBufferInfo = &bi[i];
+        }
+        else if (b[i].kind == F4K_SAMP)
+        {
+            w[i].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+            ii[i] = {g_f4.samp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
+            w[i].pImageInfo = &ii[i];
+        }
+        else
+        {
+            VkImageView v = VK_NULL_HANDLE;
+            switch (role)
+            {
+            case F4R_HIST: v = g_f4.vview[0]; break;
+            case F4R_REPROJ: v = g_f4.vview[1]; break;
+            case F4R_RECUR: v = g_f4.vview[2]; break;
+            case F4R_VEL: v = g_f4.dview[0]; break;
+            case F4R_DEPTH: v = g_f4.dview[1]; break;
+            case F4R_COLOR: v = g_f4.dview[2]; break;
+            case F4R_OUT: v = g_f4.dview[3]; break;
+            case F4R_EXP: v = g_f4.xview[1]; break;
+            default: break;
+            }
+            if (v == VK_NULL_HANDLE)
+                return VK_NULL_HANDLE;
+            const bool st = b[i].kind == F4K_SIMG;
+            w[i].descriptorType = st ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+            ii[i] = {VK_NULL_HANDLE, v, st ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            w[i].pImageInfo = &ii[i];
+        }
+    }
+    vkUpdateDescriptorSets(g_f4.dev, nb, w, 0, nullptr);
+    return set;
+}
+
+/* the sets of one chain: 11 shared + 3 per block (pre, head, exposure step 2) + the exposure's step 1 = 36 */
+static VkResult f4_dpool_make(void)
+{
+    VkDescriptorPoolSize ps[5] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 96}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32},
+                                  {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 96}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 128},
+                                  {VK_DESCRIPTOR_TYPE_SAMPLER, 16}};
+    VkDescriptorPoolCreateInfo dci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    dci.maxSets = 64;
+    dci.poolSizeCount = 5;
+    dci.pPoolSizes = ps;
+    g_f4.dpool = VK_NULL_HANDLE;
+    return vkCreateDescriptorPool(g_f4.dev, &dci, nullptr, &g_f4.dpool);
+}
+/* once a session, when FSR4 is first picked: what the chains share. One step a tick (a compile each) */
+static const f4_bind k_f4_expa_b[2] = {{0, F4K_TEX, F4R_COLOR}, {1, F4K_SIMG, 0}};
+static const f4_bind k_f4_expb_b[3] = {{0, F4K_SIMG, 0}, {1, F4K_SIMG, 0}, {2, F4K_SSBO, F4R_UBO}};
+static void f4_base_step(void)
+{
+    bool ok = true;
+    if (g_f4.base_step == 0)
+    {
+        {
+            const int fd = open(F4_LOG, O_WRONLY | O_CREAT | O_TRUNC, 0777); /* a new log each session */
+            if (fd >= 0)
+                close(fd);
+        }
+        F4L("F4 (FSR4 fork): FSR4 picked for the first time - the shared part (frame generation is OFF in this build)\n");
+        VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        pci.queueFamilyIndex = g_f4.qf;
+        VkResult r = vkCreateCommandPool(g_f4.dev, &pci, nullptr, &g_f4.cpool);
+        if (r == VK_SUCCESS)
+        {
+            VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+            ai.commandPool = g_f4.cpool;
+            ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            ai.commandBufferCount = F4_RING;
+            r = vkAllocateCommandBuffers(g_f4.dev, &ai, g_f4.cmd);
+        }
+        if (r == VK_SUCCESS)
+            r = f4_dpool_make();
+        if (r == VK_SUCCESS)
+        {
+            VkSamplerCreateInfo sci = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+            sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
+            sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+            sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            sci.maxLod = 0.0f;
+            r = vkCreateSampler(g_f4.dev, &sci, nullptr, &g_f4.samp);
+        }
+        ok = r == VK_SUCCESS;
+        static const VkFormat df[4] = {VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R32_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
+                                       VK_FORMAT_R16G16B16A16_SFLOAT};
+        static const char *const dn[4] = {"view: motion", "view: depth", "view: colour", "view: TAA output"};
+        for (int i = 0; i < 4 && ok; i++)
+            ok = f4_image(8, 8, df[i], i == 3, i != 3, &g_f4.dimg[i], &g_f4.dimg_a[i], &g_f4.dview[i], dn[i]);
+        ok = ok && f4_image(32, 32, VK_FORMAT_R32_SFLOAT, true, true, &g_f4.ximg[0], &g_f4.ximg_a[0], &g_f4.xview[0],
+                            "exposure: sums");
+        ok = ok && f4_image(4, 1, VK_FORMAT_R32_SFLOAT, true, true, &g_f4.ximg[1], &g_f4.ximg_a[1], &g_f4.xview[1],
+                            "exposure: state");
+        F4L("  command pool, %u command buffers, descriptor pool, sampler, 4 raw views, exposure images: %s (%d)\n",
+            F4_RING, ok ? "ok" : "FAILED", (int)r);
+    }
+    else if (g_f4.base_step == 1)
+        ok = f4_pipeline(F4_PIPE_EXPA, "exp_a", f4_spv_exp_a, (uint32_t)(sizeof(f4_spv_exp_a) / 4u), k_f4_expa_b, 2);
+    else
+        ok = f4_pipeline(F4_PIPE_EXPB, "exp_b", f4_spv_exp_b, (uint32_t)(sizeof(f4_spv_exp_b) / 4u), k_f4_expb_b, 3);
+    if (!ok)
+    {
+        g_f4.base = -1;
+        g_f4.dead = true;
+        F4L("F4: the shared part could not be made - FSR4 is off for this session (GAME TAA shows)\n");
+        return;
+    }
+    if (++g_f4.base_step == 3)
+        g_f4.base = 1;
+}
+
+/* the chain's own memory and pipelines back (no block of it is in the game's stream any more) */
+static void f4_variant_destroy(void)
+{
+    if (g_f4.dpool)
+    {
+        /* its sets go with the pool (destroy + create: the calls F1 / F2b used on the console) */
+        vkDestroyDescriptorPool(g_f4.dev, g_f4.dpool, nullptr);
+        if (f4_dpool_make() != VK_SUCCESS)
+        {
+            g_f4.dead = true;
+            F4L("F4: the descriptor pool could not be made again - FSR4 is off for this session\n");
+        }
+    }
+    for (int k = 0; k < F4_KERNELS; k++)
+        f4_pipeline_destroy(k);
+    for (int i = 0; i < 3; i++)
+    {
+        if (g_f4.vview[i])
+            vkDestroyImageView(g_f4.dev, g_f4.vview[i], nullptr);
+        if (g_f4.vimg[i])
+            vmaDestroyImage(g_f4.va, g_f4.vimg[i], g_f4.vimg_a[i]);
+        g_f4.vview[i] = VK_NULL_HANDLE;
+        g_f4.vimg[i] = VK_NULL_HANDLE;
+    }
+    if (g_f4.scratch)
+        vmaDestroyBuffer(g_f4.va, g_f4.scratch, g_f4.scratch_a);
+    g_f4.scratch = VK_NULL_HANDLE;
+    for (int i = 0; i < F4_NW; i++)
+    {
+        if (g_f4.wbuf[i])
+            vmaDestroyBuffer(g_f4.va, g_f4.wbuf[i], g_f4.wbuf_a[i]);
+        g_f4.wbuf[i] = VK_NULL_HANDLE;
+    }
+    for (uint32_t i = 0; i < F4_RING; i++)
+    {
+        if (g_f4.ubo[i])
+            vmaDestroyBuffer(g_f4.va, g_f4.ubo[i], g_f4.ubo_a[i]);
+        g_f4.ubo[i] = VK_NULL_HANDLE;
+        g_f4.ubo_map[i] = nullptr;
+    }
+    if (g_f4.var >= 0)
+        F4L("chain %s: freed (%.1f MiB)\n", f4_var_tab[g_f4.var].name, (double)g_f4.bytes / 1048576.0);
+    g_f4.bytes = 0;
+    g_f4.var = -1;
+    g_f4.phase = F4P_NONE;
+    g_f4.step = 0;
+}
+static void f4_variant_fail(const char *why)
+{
+    const int v = g_f4.var;
+    F4L("chain %s: %s - not tried again this session; this size pair shows GAME TAA\n", f4_var_tab[v].name, why);
+    f4_variant_destroy();
+    g_f4.failed[v] = true;
+}
+/* one step a tick: 13 compiles, the memory, the sets */
+static void f4_build_step(void)
+{
+    const f4_variant &V = f4_var_tab[g_f4.var];
+    if (g_f4.step == 0)
+        F4L("chain %s (%s): building - %d kernels, one a step; GAME TAA shows meanwhile\n", V.name, V.what, F4_KERNELS);
+    if (g_f4.step < F4_KERNELS)
+    {
+        const f4_kern &K = V.k[g_f4.step];
+        if (!f4_pipeline(g_f4.step, K.name, K.spv, K.words, K.b, K.nb))
+        {
+            f4_variant_fail("a kernel did not compile");
+            return;
+        }
+        g_f4.step++;
+        return;
+    }
+    if (g_f4.step == F4_KERNELS)
+    {
+        bool ok = f4_image(V.ow, V.oh, VK_FORMAT_R16G16B16A16_SFLOAT, true, true, &g_f4.vimg[0], &g_f4.vimg_a[0],
+                           &g_f4.vview[0], "history");
+        ok = ok && f4_image(V.ow, V.oh, VK_FORMAT_R16G16B16A16_SFLOAT, true, true, &g_f4.vimg[1], &g_f4.vimg_a[1],
+                            &g_f4.vview[1], "reprojected");
+        ok = ok && f4_image(V.ow, V.oh, VK_FORMAT_R8G8B8A8_UNORM, true, true, &g_f4.vimg[2], &g_f4.vimg_a[2],
+                            &g_f4.vview[2], "recurrent");
+        void *m = nullptr;
+        ok = ok && f4_buffer(V.scratch, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &g_f4.scratch, &g_f4.scratch_a, &m, "scratch");
+        if (ok)
+        {
+            memset(m, 0, V.scratch);
+            ps5vk_flush_cpu_cache(m, V.scratch);
+        }
+        for (int i = 0; i < F4_NW && ok; i++)
+        {
+            ok = f4_buffer(f4_w_tab[i].bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &g_f4.wbuf[i], &g_f4.wbuf_a[i], &m,
+                           f4_w_tab[i].name);
+            if (ok)
+            {
+                memcpy(m, f4_w_tab[i].data, f4_w_tab[i].bytes);
+                ps5vk_flush_cpu_cache(m, f4_w_tab[i].bytes);
+            }
+        }
+        for (uint32_t i = 0; i < F4_RING && ok; i++)
+        {
+            ok = f4_buffer(112, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &g_f4.ubo[i],
+                           &g_f4.ubo_a[i], &g_f4.ubo_map[i], "ubo");
+            if (ok)
+            {
+                memset(g_f4.ubo_map[i], 0, 112);
+                ps5vk_flush_cpu_cache(g_f4.ubo_map[i], 112);
+            }
+        }
+        if (!ok)
+        {
+            f4_variant_fail("its memory could not be allocated");
+            return;
+        }
+        g_f4.step++;
+        return;
+    }
+    /* the sets; the history, the recurrent state and the exposure state start as whatever the memory held: the first
+     * block resets the chain (the render thread's reset on a gap, and f4_exp_b.comp's on a state without this
+     * build's tag), and a reset reads neither */
+    bool ok = true;
+    for (int k = 1; k < F4_KERNELS - 1 && ok; k++)
+        ok = (g_f4.set_mid[k] = f4_set(k, V.k[k].b, V.k[k].nb, 0)) != VK_NULL_HANDLE;
+    for (uint32_t i = 0; i < F4_RING && ok; i++)
+    {
+        g_f4.set_slot[i][0] = f4_set(0, V.k[0].b, V.k[0].nb, i);
+        g_f4.set_slot[i][1] = f4_set(F4_KERNELS - 1, V.k[F4_KERNELS - 1].b, V.k[F4_KERNELS - 1].nb, i);
+        /* the exposure's step 2: the sums, the state, this block's UBO as a storage buffer (written directly) */
+        VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        ai.descriptorPool = g_f4.dpool;
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &g_f4.dsl[F4_PIPE_EXPB];
+        VkDescriptorSet sb = VK_NULL_HANDLE;
+        if (vkAllocateDescriptorSets(g_f4.dev, &ai, &sb) == VK_SUCCESS)
+        {
+            VkDescriptorImageInfo ii[2] = {{VK_NULL_HANDLE, g_f4.xview[0], VK_IMAGE_LAYOUT_GENERAL},
+                                           {VK_NULL_HANDLE, g_f4.xview[1], VK_IMAGE_LAYOUT_GENERAL}};
+            VkDescriptorBufferInfo bi = {g_f4.ubo[i], 0, 112};
+            VkWriteDescriptorSet w[3] = {};
+            for (int j = 0; j < 3; j++)
+            {
+                w[j].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                w[j].dstSet = sb;
+                w[j].dstBinding = (uint32_t)j;
+                w[j].descriptorCount = 1;
+                w[j].descriptorType = j < 2 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                if (j < 2)
+                    w[j].pImageInfo = &ii[j];
+                else
+                    w[j].pBufferInfo = &bi;
+            }
+            vkUpdateDescriptorSets(g_f4.dev, 3, w, 0, nullptr);
+        }
+        g_f4.set_slot[i][2] = sb;
+        ok = g_f4.set_slot[i][0] && g_f4.set_slot[i][1] && sb;
+    }
+    if (ok)
+    {
+        VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        ai.descriptorPool = g_f4.dpool;
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &g_f4.dsl[F4_PIPE_EXPA];
+        g_f4.set_expa = VK_NULL_HANDLE;
+        ok = vkAllocateDescriptorSets(g_f4.dev, &ai, &g_f4.set_expa) == VK_SUCCESS;
+        if (ok)
+        {
+            VkDescriptorImageInfo ii[2] = {{VK_NULL_HANDLE, g_f4.dview[2], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                                           {VK_NULL_HANDLE, g_f4.xview[0], VK_IMAGE_LAYOUT_GENERAL}};
+            VkWriteDescriptorSet w[2] = {};
+            for (int j = 0; j < 2; j++)
+            {
+                w[j].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                w[j].dstSet = g_f4.set_expa;
+                w[j].dstBinding = (uint32_t)j;
+                w[j].descriptorCount = 1;
+                w[j].descriptorType = j == 0 ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+                w[j].pImageInfo = &ii[j];
+            }
+            vkUpdateDescriptorSets(g_f4.dev, 2, w, 0, nullptr);
+        }
+    }
+    if (!ok)
+    {
+        f4_variant_fail("a descriptor set could not be made");
+        return;
+    }
+    /* the render thread inserts nothing now (g_f4_live_var < 0, for a while): start the blocks where it stands */
+    for (uint32_t i = 0; i < F4_RING; i++)
+        __atomic_store_n(&g_f4_slots[i].state, F4S_NONE, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_f4_built, __atomic_load_n(&g_f4_use, __ATOMIC_ACQUIRE) - 1u, __ATOMIC_RELEASE);
+    g_f4.build_id++;
+    g_f4.next_call = 0;
+    g_f4.said_first = false;
+    g_f4.phase = F4P_READY;
+    g_f4c.rebuilds++;
+    F4L("chain %s (%s): READY, build %u - %.1f MiB of its own (history, reprojected, recurrent, scratch, weights, %u "
+        "UBOs); the output goes straight into the game's TAA image\n",
+        V.name, V.what, g_f4.build_id, (double)g_f4.bytes / 1048576.0, F4_RING);
+}
+
+/* the descriptors a block may be built for: what F2b measured (formats 71 / 22 / 29 / 71, the render and output
+ * sizes), and an output image the chain can store into as it is - uncompressed, laid out as the 1440p one */
+static bool f4_key_ok(const f4_key &K, const f4_variant &V)
+{
+    static const uint32_t want_fmt[4] = {71u, 22u, 29u, 71u};
+    bool ok = K.lw == V.lw && K.lh == V.lh && K.ow == V.ow && K.oh == V.oh;
+    for (int i = 0; i < 4 && ok; i++)
+    {
+        const uint32_t *w = K.w[i];
+        uint32_t dw = 0, dh = 0;
+        if (w[0] == 0u || (w[1] | w[2]) == 0u)
+            return false;
+        mv_desc_size(w[1], w[2], &dw, &dh);
+        ok = ((w[1] >> 20) & 0x1ffu) == want_fmt[i] && dw == (i == 3 ? K.ow : K.lw) && dh == (i == 3 ? K.oh : K.lh);
+    }
+    return ok && K.w[3][3] == 0x91b00facu && K.w[3][6] == 0u && K.w[3][7] == 0u;
+}
+/* the descriptors the apply call `target` will most likely bring: the last ones, or - if the game alternates between
+ * two sets of images - the ones of two calls before */
+static void f4_predict(uint64_t call, uint64_t target, f4_key *out)
+{
+    const f4_key &k0 = g_f4.hk[call & 3u];
+    *out = k0;
+    if (call < 3 || g_f4.hk_call[(call - 1u) & 3u] != call - 1u || g_f4.hk_call[(call - 2u) & 3u] != call - 2u)
+        return;
+    const f4_key &k1 = g_f4.hk[(call - 1u) & 3u], &k2 = g_f4.hk[(call - 2u) & 3u];
+    if (memcmp(&k0, &k1, sizeof(k0)) != 0 && memcmp(&k0, &k2, sizeof(k0)) == 0 && ((target - call) & 1u))
+        *out = k1;
+}
+static const uint32_t k_f4_ts_packet[3] = {0xc0064900u, 0x0030c528u, 0x63000000u}; /* ps5vk_encode_trace_timestamp */
+static bool f4_is_barrier(const uint32_t *w)
+{
+    return w[0] == 0xc0064900u && w[1] == 0x0000c52du && w[2] == 0x20000000u && w[8] == 0xc0079300u &&
+           (w[9] | 0x100u) == 0x06000115u && w[10] == w[3] && w[11] == w[4] && w[12] == w[5] && w[13] == 0u;
+}
+/* block `seq` for the images of K: recorded, turned into words, its barriers moved to our own fence */
+static bool f4_build_slot(uint64_t seq, const f4_key &K)
+{
+    const uint32_t i = (uint32_t)(seq % F4_RING);
+    f4_slot &s = g_f4_slots[i];
+    const f4_variant &V = f4_var_tab[g_f4.var];
+    __atomic_store_n(&s.state, F4S_NONE, __ATOMIC_RELEASE);
+    ps5vk_ps5_set_raw_view(g_f4.dview[0], K.w[2]);
+    ps5vk_ps5_set_raw_view(g_f4.dview[1], K.w[1]);
+    ps5vk_ps5_set_raw_view(g_f4.dview[2], K.w[0]);
+    ps5vk_ps5_set_raw_view(g_f4.dview[3], K.w[3]);
+    VkCommandBuffer const cmd = g_f4.cmd[i];
+    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    if (vkResetCommandBuffer(cmd, 0) != VK_SUCCESS || vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS)
+        return false;
+    for (int d = 0; d < F4_NDISP; d++)
+    {
+        /* the exposure first (the chain's pre and head read it), then the chain in order */
+        const int k = d == 0 ? F4_PIPE_EXPA : d == 1 ? F4_PIPE_EXPB : d - 2;
+        const VkDescriptorSet set = d == 0   ? g_f4.set_expa
+                                    : d == 1 ? g_f4.set_slot[i][2]
+                                    : k == 0 ? g_f4.set_slot[i][0]
+                                    : k == F4_KERNELS - 1 ? g_f4.set_slot[i][1]
+                                                          : g_f4.set_mid[k];
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_f4.pipe[k]);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_f4.pl[k], 0, 1, &set, 0, nullptr);
+        if (d == 0)
+            vkCmdDispatch(cmd, 4, 4, 1);
+        else if (d == 1)
+            vkCmdDispatch(cmd, 1, 1, 1);
+        else
+            vkCmdDispatch(cmd, V.k[k].gx, V.k[k].gy, 1);
+    }
+    if (vkEndCommandBuffer(cmd) != VK_SUCCESS)
+        return false;
+    uint32_t *const body = s.buf + F4_HEAD;
+    const uint32_t n = ps5vk_ps5_build_inline(cmd, body, F4_MAX_WORDS - F4_HEAD - F4_TAIL, nullptr, 0,
+                                               (uint32_t *)f4_marker(), (uint32_t)seq);
+    if (n == 0)
+    {
+        if (!g_f4.said_barriers)
+            F4L("block %llu: ps5vk could not turn the recording into words (too long for %u, or it needs CPU steps)\n",
+                (unsigned long long)seq, F4_MAX_WORDS);
+        g_f4.said_barriers = true;
+        return false;
+    }
+    /* every dispatch's barrier: to our fence, with our values (rising in build order, which is the run order) */
+    const uint64_t fence = (uint64_t)(uintptr_t)f4_fence();
+    const uint32_t v0 = ++g_f4.fence_val;
+    uint32_t found = 0, w9 = 0, w16 = 0;
+    for (uint32_t p = 0; p + 17u <= n;)
+    {
+        if (!f4_is_barrier(body + p))
+        {
+            p++;
+            continue;
+        }
+        uint32_t *const b = body + p;
+        if (found == 0)
+        {
+            w9 = b[9];
+            w16 = b[16];
+        }
+        const uint32_t v = ++g_f4.fence_val;
+        b[3] = b[10] = (uint32_t)fence;
+        b[4] = b[11] = (uint32_t)(fence >> 32);
+        b[5] = b[12] = v;
+        found++;
+        p += 17u;
+    }
+    if (found != (uint32_t)F4_NDISP)
+    {
+        /* ps5vk's in-stream barrier is off, or not the packets this code knows: without them the kernels would read
+         * each other's unfinished work */
+        if (!g_f4.said_barriers)
+            F4L("block %llu: %u in-stream barriers found in %u words, %d expected - FSR4 is off for this session\n",
+                (unsigned long long)seq, found, n, F4_NDISP);
+        g_f4.said_barriers = true;
+        g_f4.dead = true;
+        return false;
+    }
+    /* in front: a timestamp, then a barrier - all the game recorded before this (its TAA) is done and in memory */
+    const bool ts = !g_f4_nots;
+    uint32_t *h = s.buf;
+    for (int t = 0; t < 2; t++)
+    {
+        uint32_t *const q = t == 0 ? h : body + n;
+        if (ts)
+        {
+            const uint64_t at = (uint64_t)(uintptr_t)f4_ts(i, (uint32_t)t);
+            q[0] = k_f4_ts_packet[0];
+            q[1] = k_f4_ts_packet[1];
+            q[2] = k_f4_ts_packet[2];
+            q[3] = (uint32_t)at;
+            q[4] = (uint32_t)(at >> 32);
+            q[5] = q[6] = q[7] = 0u;
+        }
+        else
+            for (int j = 0; j < 8; j++)
+                q[j] = F4_NOP1;
+    }
+    h += 8;
+    h[0] = 0xc0064900u;
+    h[1] = 0x0000c52du;
+    h[2] = 0x20000000u;
+    h[3] = h[10] = (uint32_t)fence;
+    h[4] = h[11] = (uint32_t)(fence >> 32);
+    h[5] = h[12] = v0;
+    h[6] = h[7] = 0u;
+    h[8] = 0xc0079300u;
+    h[9] = w9;
+    h[13] = 0u;
+    h[14] = h[15] = UINT32_MAX;
+    h[16] = w16;
+    s.words = F4_HEAD + n + F4_TAIL;
+    s.key = K;
+    s.var = g_f4.var;
+    s.build = g_f4.build_id;
+    s.ubo = g_f4.ubo_map[i];
+    s.seq = seq;
+    __atomic_store_n(&s.state, F4S_READY, __ATOMIC_RELEASE);
+    if (!g_f4.said_first)
+    {
+        g_f4.said_first = true;
+        F4L("block %llu: %u words (%d dispatches, %u barriers on our fence %p from value %u, wait word %08x poll %u, "
+            "timestamps %s)\n",
+            (unsigned long long)seq, s.words, F4_NDISP, found + 1u, (void *)f4_fence(), v0, w9, w16, ts ? "on" : "off");
+    }
+    return true;
+}
+/* keep up to 2 blocks ahead of the game */
+static void f4_fill(uint64_t call, const f4_key &K0)
+{
+    for (int n = 0; n < 2 && !g_f4.dead; n++)
+    {
+        const uint64_t use = __atomic_load_n(&g_f4_use, __ATOMIC_ACQUIRE), built = g_f4_built;
+        if (built + 1u >= use + 2u)
+            return;
+        const uint64_t target = g_f4.next_call > call ? g_f4.next_call : call + 1u;
+        f4_key K;
+        f4_predict(call, target, &K);
+        (void)K0;
+        if (!f4_key_ok(K, f4_var_tab[g_f4.var]))
+        {
+            g_f4c.key_bad++;
+            if (!g_f4.said_key)
+            {
+                g_f4.said_key = true;
+                static const char *const nm[4] = {"colour", "depth", "motion", "TAA out"};
+                F4L("the game's images are not what the chain %s is made for (render %ux%u output %ux%u) - no block "
+                    "(said once):\n",
+                    f4_var_tab[g_f4.var].name, K.lw, K.lh, K.ow, K.oh);
+                for (int i = 0; i < 4; i++)
+                    F4L("    %-7s fmt %u | %08x %08x %08x %08x %08x %08x %08x %08x\n", nm[i], (K.w[i][1] >> 20) & 0x1ffu,
+                        K.w[i][0], K.w[i][1], K.w[i][2], K.w[i][3], K.w[i][4], K.w[i][5], K.w[i][6], K.w[i][7]);
+            }
+            return;
+        }
+        const uint64_t seq = built + 1u;
+        if (!f4_build_slot(seq, K))
+        {
+            g_f4c.build_fails++;
+            return;
+        }
+        g_f4.next_call = target + 1u;
+        g_f4c.builds++;
+        __atomic_store_n(&g_f4_built, seq, __ATOMIC_RELEASE);
+    }
+}
+
+/* module_start: only the device and the allocator are left here; everything is made when FSR4 is first picked */
+static void *f4_status_thread(void *);
+alignas(0x4000) static uint8_t g_f4_status_stack[256u * 1024u];
+static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
+{
+    g_f4.dev = device;
+    g_f4.va = allocator;
+    g_f4.qf = qf;
+    g_f4.var = -1;
+    g_f4.deferred = true;
+    pthread_attr_t attr;
+    pthread_t th = {};
+    int rc = -99;
+    if (pthread_attr_init(&attr) == 0)
+    {
+        rc = pthread_attr_setstack(&attr, g_f4_status_stack, sizeof(g_f4_status_stack));
+        if (rc == 0)
+            rc = pthread_create(&th, &attr, f4_status_thread, nullptr);
+        pthread_attr_destroy(&attr);
+    }
+    flog("/data/ps5-framegen-logs/ps5-worker.txt",
+         "fsr4 F4: Upscaler > FSR4 (%s) builds the student chain when first picked; frame generation is OFF in this "
+         "build; status thread %d\n",
+         F4_FLAG, rc);
+}
+/* twice a second, with the other switches */
+static void f4_poll(void)
+{
+    __atomic_store_n(&g_f4_flag, sw_on(F4_FLAG) && sw_on(UL_FLAG_TAA) ? 1 : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_f4_nots, sw_on(F4_FLAG_NOTS) ? 1 : 0, __ATOMIC_RELEASE);
+}
+/* every loop of the frame worker: one slow step at the most, then this frame's blocks */
+static void f4_tick(void)
+{
+    if (!g_f4.deferred || g_label == nullptr)
+        return;
+    const bool flag = __atomic_load_n(&g_f4_flag, __ATOMIC_ACQUIRE) != 0;
+    f4_key K;
+    uint64_t call = 0, t = 0;
+    const bool have = f4_pub_read(&K, &call, &t) && TSC_NS(t, tsc()) < 1000000000ull;
+    if (have && g_f4.hk_call[call & 3u] != call)
+    {
+        g_f4.hk[call & 3u] = K;
+        g_f4.hk_call[call & 3u] = call;
+    }
+    if (!g_f4.dead && __atomic_load_n(&g_f4_layout, __ATOMIC_ACQUIRE) < 0)
+    {
+        g_f4.dead = true;
+        F4L("F4: the game's command buffer is not laid out as this code expects (the upscaler's words did not land in "
+            "the render thread's buffer, or sceAgcCbNop moved its pointer by another amount) - FSR4 is off for this "
+            "session, GAME TAA shows\n");
+    }
+    /* the chain this moment asks for: the upscaler live, a size pair we have a chain for; built when FSR4 is first
+     * picked there, then kept while the pair stays (GAME TAA <-> FSR4 is then instant) */
+    int want = -1;
+    if (!g_f4.dead && !have)
+        want = g_f4.var; /* no upscaler call for a second (a pause, a loading screen, a reset): keep what is there */
+    else if (!g_f4.dead && __atomic_load_n(&g_ul_on, __ATOMIC_ACQUIRE))
+        for (int v = 0; v < F4_NVAR; v++)
+            if (K.lw == f4_var_tab[v].lw && K.lh == f4_var_tab[v].lh && K.ow == f4_var_tab[v].ow &&
+                K.oh == f4_var_tab[v].oh && !g_f4.failed[v] && (flag || g_f4.var == v))
+                want = v;
+    switch (g_f4.phase)
+    {
+    case F4P_NONE:
+        if (want < 0 || !have)
+            break;
+        if (g_f4.base == 0)
+        {
+            f4_base_step();
+            break;
+        }
+        g_f4.var = want;
+        g_f4.step = 0;
+        g_f4.bytes = 0;
+        g_f4.phase = F4P_BUILDING;
+        break;
+    case F4P_BUILDING:
+        if (want != g_f4.var)
+        {
+            F4L("chain %s: the size pair changed while it was built\n", f4_var_tab[g_f4.var].name);
+            f4_variant_destroy(); /* no block of it was ever built */
+        }
+        else
+            f4_build_step();
+        break;
+    case F4P_READY:
+        if (want >= 0 && want != g_f4.var && f4_var_tab[want].ow == f4_var_tab[g_f4.var].ow &&
+            f4_var_tab[want].oh == f4_var_tab[g_f4.var].oh && f4_var_tab[want].scratch == f4_var_tab[g_f4.var].scratch &&
+            f4_var_tab[want].k[0].spv == f4_var_tab[g_f4.var].k[0].spv &&
+            f4_var_tab[want].k[F4_KERNELS - 1].spv == f4_var_tab[g_f4.var].k[F4_KERNELS - 1].spv)
+        {
+            /* the other 4K chain: the same kernels, images and scratch - only the render size differs, and that is in
+             * each block's key and UBO. Blocks built for the old pair are dropped by their key. */
+            F4L("chain %s -> %s: the same kernels and output-size memory, kept\n", f4_var_tab[g_f4.var].name,
+                f4_var_tab[want].name);
+            __atomic_store_n(&g_f4_live_var, -1, __ATOMIC_RELEASE);
+            g_f4.var = want;
+            break;
+        }
+        if (want != g_f4.var)
+        {
+            /* no new insertions; its memory goes back once the GPU ran the last block that was inserted */
+            __atomic_store_n(&g_f4_live_var, -1, __ATOMIC_RELEASE);
+            for (uint32_t i = 0; i < F4_RING; i++)
+            {
+                int ready = F4S_READY;
+                (void)__atomic_compare_exchange_n(&g_f4_slots[i].state, &ready, F4S_NONE, false, __ATOMIC_ACQ_REL,
+                                                  __ATOMIC_ACQUIRE);
+            }
+            g_f4.drain_t0 = tsc();
+            g_f4.phase = F4P_DRAINING;
+            break;
+        }
+        __atomic_store_n(&g_f4_live_var, flag ? g_f4.var : -1, __ATOMIC_RELEASE);
+        if (flag && have)
+            f4_fill(call, K);
+        break;
+    case F4P_DRAINING:
+    {
+        const uint64_t ns = TSC_NS(g_f4.drain_t0, tsc());
+        ps5vk_flush_cpu_cache((const void *)f4_marker(), 4);
+        const uint64_t last = __atomic_load_n(&g_f4c.last_seq, __ATOMIC_ACQUIRE);
+        const bool ran = last == 0 || (int32_t)(*f4_marker() - (uint32_t)last) >= 0;
+        if (ns > 200000000ull && (ran || ns > 3000000000ull))
+        {
+            if (!ran)
+                F4L("chain %s: the last inserted block (%llu) did not report after 3 s (marker %u) - freed anyway\n",
+                    f4_var_tab[g_f4.var].name, (unsigned long long)last, (unsigned)*f4_marker());
+            f4_variant_destroy();
+        }
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+/* ================================================================ the status file and the counters */
+static void *f4_status_thread(void *)
+{
+    uint64_t seq = 0, last_calls = 0, last_ins = 0, last_tsc = tsc(), ticks = 0;
+    uint64_t c0[6] = {0, 0, 0, 0, 0, 0};
+    for (;;)
+    {
+        usleep(1000000);
+        const uint64_t now = tsc();
+        const uint64_t calls = __atomic_load_n(&g_f4c.calls, __ATOMIC_ACQUIRE);
+        const uint64_t ins = __atomic_load_n(&g_f4c.inserted, __ATOMIC_ACQUIRE);
+        const double s = (double)TSC_NS(last_tsc, now) / 1e9;
+        const uint64_t dc = calls - last_calls, di = ins - last_ins;
+        const double fps = s > 0.0 ? (double)dc / s : 0.0;
+        last_calls = calls;
+        last_ins = ins;
+        last_tsc = now;
+        f4_key K = {};
+        uint64_t call = 0, t = 0;
+        const bool have = f4_pub_read(&K, &call, &t);
+        const bool fsr4 = di != 0 && di * 2u >= dc;
+        const unsigned c100 = (unsigned)(fps * 100.0 + 0.5);
+        char line[256];
+        const int n = snprintf(line, sizeof(line),
+                               "v=1 seq=%llu fg=0 eng=- gens=0 base=%u out=%u hz=- ups=%s rin=%ux%u rout=%ux%u\n",
+                               (unsigned long long)++seq, c100, c100,
+                               fsr4 ? "fsr4" : __atomic_load_n(&g_ul_on, __ATOMIC_ACQUIRE) ? "taa" : "off",
+                               have ? K.lw : 0u, have ? K.lh : 0u, have ? K.ow : 0u, have ? K.oh : 0u);
+        const int fd = open(F4_STATUS ".tmp", O_WRONLY | O_CREAT | O_TRUNC, 0777);
+        if (fd >= 0)
+        {
+            (void)!write(fd, line, (size_t)n);
+            close(fd);
+            (void)rename(F4_STATUS ".tmp", F4_STATUS);
+        }
+        /* the counters, every 15 s while FSR4 was ever picked (the log exists from then on) */
+        if (++ticks % 15u != 0 || g_f4.base == 0 || g_label == nullptr)
+            continue;
+        /* GPU time of the last blocks: the two timestamps around each (10 ns ticks) */
+        double ms_min = 1e30, ms_sum = 0.0;
+        int ms_n = 0;
+        ps5vk_flush_cpu_cache((const void *)f4_ts(0, 0), F4_RING * 16u);
+        ps5vk_flush_cpu_cache((const void *)f4_marker(), 4);
+        ps5vk_flush_cpu_cache((const void *)f4_fence(), 8);
+        for (uint32_t i = 0; i < F4_RING; i++)
+        {
+            const uint64_t a = *f4_ts(i, 0), b = *f4_ts(i, 1);
+            if (a != 0 && b > a && b - a < 100000000ull)
+            {
+                const double ms = (double)(b - a) / 100000.0;
+                ms_min = ms < ms_min ? ms : ms_min;
+                ms_sum += ms;
+                ms_n++;
+            }
+        }
+        const uint64_t c1[6] = {calls, ins, g_f4c.notready, g_f4c.keymiss, g_f4c.noroom, g_f4c.resets};
+        const int var = g_f4.var, phase = g_f4.phase;
+        static const char *const pn[4] = {"none", "building", "ready", "draining"};
+        F4L("15 s: chain %s (%s%s) render %ux%u output %ux%u | applies %llu, inserted %llu, skipped: not ready %llu, "
+            "other images %llu, no room %llu | history resets %llu | totals: inserted %llu of %llu, not ready %llu, "
+            "other images %llu, no room %llu, not in the buffer %llu, layout bad %llu | blocks built %llu, build "
+            "fails %llu, images refused %llu, chain builds %llu | block %llu words, GPU %s%.2f ms min %.2f ms avg "
+            "(%d blocks) | marker %u of %llu, fence %u of %u\n",
+            var >= 0 ? f4_var_tab[var].name : "-", pn[phase & 3], g_f4.dead ? ", OFF for the session" : "", have ? K.lw : 0u,
+            have ? K.lh : 0u, have ? K.ow : 0u, have ? K.oh : 0u, (unsigned long long)(c1[0] - c0[0]),
+            (unsigned long long)(c1[1] - c0[1]), (unsigned long long)(c1[2] - c0[2]), (unsigned long long)(c1[3] - c0[3]),
+            (unsigned long long)(c1[4] - c0[4]), (unsigned long long)(c1[5] - c0[5]), (unsigned long long)ins,
+            (unsigned long long)calls, (unsigned long long)g_f4c.notready, (unsigned long long)g_f4c.keymiss,
+            (unsigned long long)g_f4c.noroom, (unsigned long long)g_f4c.nocb, (unsigned long long)g_f4c.layout_bad,
+            (unsigned long long)g_f4c.builds, (unsigned long long)g_f4c.build_fails, (unsigned long long)g_f4c.key_bad,
+            (unsigned long long)g_f4c.rebuilds, (unsigned long long)g_f4c.words, ms_n ? "" : "(no timestamps) ",
+            ms_n ? ms_min : 0.0, ms_n ? ms_sum / ms_n : 0.0, ms_n, (unsigned)*f4_marker(),
+            (unsigned long long)g_f4c.last_seq, (unsigned)*f4_fence(), g_f4.fence_val);
+        memcpy(c0, c1, sizeof(c0));
+    }
+    return nullptr;
+}

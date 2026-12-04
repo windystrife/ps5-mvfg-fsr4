@@ -359,6 +359,9 @@ static inline uint64_t tsc(void)
 #ifndef G6_FSR4_F2
 #define G6_FSR4_F2 0 /* FSR4 fork, F2/F3: the chain on the game's own frames + the TAA log (fsr4/fsr4_f2.inc) */
 #endif
+#ifndef G6_FSR4_F4
+#define G6_FSR4_F4 0 /* FSR4 fork, F4: the full module + the student chain over the game's TAA output (fsr4/fsr4_f4.inc) */
+#endif
 #ifndef G6_FSR4_F1
 #define G6_FSR4_F1 0 /* FSR4 fork, F1: the FP16 + student-chain test instead of frame generation (fsr4/fsr4_f1.inc) */
 #endif
@@ -1733,6 +1736,16 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
                 lsfg_heap_arena(big, 128u * 1024u * 1024u);
         }
 #endif
+#if G6_FSR4_F4 && !G6_FSR4_F1
+        /* F4: LSFG's and MOTION's pipelines cut all of the 32 MiB arena (F0's log: 88 requests found no room), and
+         * the student's 13 kernels cut 29 MiB more (F2b). 80 MiB holds both, so no compile falls back on the game's
+         * nearly full heap. The 32 MiB block below is then ignored (the arena is set once). */
+        {
+            void *big = malloc(80u * 1024u * 1024u);
+            if (big)
+                lsfg_heap_arena(big, 80u * 1024u * 1024u);
+        }
+#endif
         if (stk)
             lsfg_heap_arena(stk, 32u * 1024u * 1024u);
     }
@@ -2326,6 +2339,9 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
 #endif
 #if G6_MVFG
         post_rcas_defer(device, allocator); /* RCAS + color (post_rcas.inc): built when first switched on */
+#endif
+#if G6_FSR4_F4
+        f4_defer(device, allocator, qf); /* FSR4 (fsr4/fsr4_f4.inc): built on the worker when first picked */
 #endif
     }
     /* (c) install the per-flip hook. The GOT currently holds the loader payload's one-shot

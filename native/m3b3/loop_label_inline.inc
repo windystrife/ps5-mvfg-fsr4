@@ -661,6 +661,10 @@ static const char *fg_off_reason(void)
  * limiter to (gens + 1) vblanks, never shorter than the game's frame (so OFF keeps the game's own pace, not the
  * refresh); going from none back to some restarts LSFG's history (Reset), so it
  * never interpolates across the frames it skipped. */
+#if G6_FSR4_F4
+static void f4_poll(void); /* fsr4/fsr4_f4.inc (included below, after the inline block's declarations) */
+static void f4_tick(void);
+#endif
 static void poll_live_switches(void)
 {
     struct stat st;
@@ -670,6 +674,9 @@ static void poll_live_switches(void)
         want = 0;
     else if (sw_on("/data/ps5-fg-gens1"))
         want = 1;
+#if G6_FSR4_F4
+    want = 0; /* the owner's rule: frame generation stays off in FSR4 builds until FSR4 upscales */
+#endif
     /* the frame-rate lock at once, and the game's frame rate read again (a change retimes the limiter) */
     live_step();
     {
@@ -699,7 +706,7 @@ static void poll_live_switches(void)
                             (g_game_step == GT_STEP_PATCHED && (g_step_ours || launch_patched));
     const bool hold = out120 && step_known && g_ival[IT_MODE] == MODE_30_60;
     if (hold)
-        want = 1;
+        want = G6_FSR4_F4 ? 0u : 1u; /* F4: no generated frame, whatever the mode */
     if (hold != g_hold2)
     {
         g_hold2 = hold;
@@ -799,6 +806,9 @@ static void poll_live_switches(void)
 #endif
     padhook_poll();
     antilag_poll();
+#if G6_FSR4_F4
+    f4_poll();
+#endif
 }
 
 /* a pause, not an error: the hook forwards the game's own flips again, the worker drains what was
@@ -1069,6 +1079,10 @@ static void inline_chain_into(void *cb, const uint32_t *label, uint64_t prev)
     g_inline_calls++;
     g_inline_words += s.words;
 }
+
+#if G6_FSR4_F4
+#include "fsr4_f4.inc" /* FSR4 fork, F4: the student chain over the game's TAA output, in the game's own stream */
+#endif
 
 static void inline_counters_append(void)
 {
@@ -1520,7 +1534,7 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
         g_rate_rc = sceVideoOutSetFlipRate(h, g_hold2 ? 1 : 0); /* 2 vblanks a flip while 30 -> 60 is held */
         g_rate_calls++;
     }
-    const uint32_t gens = g_gens;
+    const uint32_t gens = G6_FSR4_F4 ? 0u : (uint32_t)g_gens; /* F4: real frames only */
     const void *src = (const void *)(uintptr_t)game_buf(f.buf);
     /* run 230716: the first frame after arming goes out real-only, straight; LSFG starts its history over */
     if (first || gens == 0 || !g_inline_on || !sceAgcCbNop || !src || !g_backend->FrameMapped() || !g_copy_flag)
@@ -1965,6 +1979,9 @@ static void *frame_worker(void *arg)
     for (;;)
     {
         worker_take_job(); /* module_start's (worker_run above): before any frame flows */
+#if G6_FSR4_F4
+        f4_tick(); /* fsr4/fsr4_f4.inc: one build step at the most, then the next frames' blocks */
+#endif
         const uint64_t now = tsc();
         /* build 29: the switches are polled right after a frame's work is done (below), when the worker has the most
          * time before the next frame. Polled here, at any moment, the poll (some twenty stat() calls, ~2.5 ms) now and

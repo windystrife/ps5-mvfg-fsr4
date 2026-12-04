@@ -477,13 +477,15 @@ static int g_render_top_shown = -1; /* the Render row's first value (MD_RENDER_V
 static int g_out_pick = OUT_1440;   /* the Output picked (OUT_1440 / OUT_4K) */
 /* the Upscaler row: OFF / GAME TAA from /data/ps5-fg-upscaler-taa (upscale_live.inc puts its slot-10 hook in or
  * out); PSSR, when the game runs it (mvview.inc hooked its apply), is shown only */
+/* GAME TAA's machinery runs (the live render / output rows apply): GAME TAA itself, or FSR4 on top of it (F4) */
+#define MENU_UPS_LIVE(v) ((v) == UPS_TAA || (v) == UPS_FSR4)
 static int menu_upscaler_now(void)
 {
 #if G6_MVVIEW
     if (g_mv_pssr)
         return UPS_PSSR;
 #endif
-    return g_ival[IT_UPSCALER] == UPS_TAA ? UPS_TAA : UPS_OFF;
+    return MENU_UPS_LIVE(g_ival[IT_UPSCALER]) ? g_ival[IT_UPSCALER] : UPS_OFF;
 }
 /* OFF picked, but the hook stays in until the next launch (the launch render did not come back) */
 static bool menu_upscaler_stuck(void)
@@ -517,7 +519,7 @@ static int menu_ups_state(void)
 static bool menu_upscaler_greyed(void)
 {
 #if G6_MVVIEW
-    if (g_mv_pssr || g_ival[IT_UPSCALER] == UPS_TAA)
+    if (g_mv_pssr || MENU_UPS_LIVE(g_ival[IT_UPSCALER]))
         return false;
     if (!menu_ul_ready())
         return true;
@@ -576,12 +578,21 @@ static void menu_ups_helps(int ups, bool greyed, const char **ups_help, const ch
         l1 = menu_ul_ready() ? "Needs Launch resolution QUALITY 1440P (Game patches)."
                              : "Not available yet: the game’s upscaler is not hooked.";
     else if (st == 2)
-        l1 = ups == UPS_TAA ? "Applies at the game’s next reset, or a restart."
-                            : "OFF applies at the game’s next reset, or a restart.";
+        l1 = MENU_UPS_LIVE(ups) ? "Applies at the game’s next reset, or a restart."
+                                : "OFF applies at the game’s next reset, or a restart.";
+    else if (ups == UPS_FSR4)
+    {
+        /* fsr4/fsr4_f4.inc's three chains; any other pair shows GAME TAA's picture */
+        const bool pair = known && ((sz[0] == 1920 && sz[1] == 1080 && sz[2] == 2560 && sz[3] == 1440) ||
+                                    (sz[2] == 3840 && sz[3] == 2160 &&
+                                     ((sz[0] == 1920 && sz[1] == 1080) || (sz[0] == 2560 && sz[1] == 1440))));
+        l1 = pair || !known ? "FSR4 (student): 1080p→1440p, 1080p→4K, 1440p→4K."
+                            : "FSR4 has no chain for this pair: GAME TAA shows.";
+    }
     else
         l1 = ups == UPS_TAA ? "The game’s own TAA upscales from the render below."
                             : "The game’s upscaler as shipped, nothing changed in it.";
-    const char *l2 = known ? now : ups == UPS_TAA ? "OFF: native at once." : "Every launch starts here (native 1440p).";
+    const char *l2 = known ? now : MENU_UPS_LIVE(ups) ? "OFF: native at once." : "Every launch starts here (native 1440p).";
     g_ups_help_i ^= 1;
     char *u = g_ups_help[0][g_ups_help_i], *r = g_ups_help[1][g_ups_help_i];
     snprintf(u, sizeof(g_ups_help[0][0]), "%s\n%s", l1, l2);
@@ -610,7 +621,7 @@ static void menu_refresh(void)
     g_ival[IT_UPSCALER] = menu_upscaler_now(); /* PSSR: shows what runs */
     /* the Upscaling rows show the picks while they can change; greyed, what runs (the Output) or the launch render */
     const int out_now = menu_out_now();
-    const bool taa = g_ival[IT_UPSCALER] == UPS_TAA, out_off = !taa || !menu_out_live();
+    const bool taa = MENU_UPS_LIVE(g_ival[IT_UPSCALER]), out_off = !taa || !menu_out_live();
     g_ival[IT_OUTPUT] = !out_off ? g_out_pick : out_now == OUT_4K ? OUT_4K : OUT_1440;
     const int top = menu_render_top();
     g_render_top_shown = top;
@@ -876,7 +887,7 @@ static int menu_render_launch_top(void)
 static int menu_render_top(void)
 {
     const int top = menu_render_launch_top();
-    return top == 0 && g_ival[IT_UPSCALER] == UPS_TAA && menu_out_live() && g_out_pick == OUT_4K ? 1 : top;
+    return top == 0 && MENU_UPS_LIVE(g_ival[IT_UPSCALER]) && menu_out_live() && g_out_pick == OUT_4K ? 1 : top;
 }
 /* the render and output picks -> the switches (upscale_live.inc applies them only with GAME TAA; kept while OFF, so
  * GAME TAA again brings them back) */
@@ -947,6 +958,10 @@ static void menu_read_switches(void)
     /* the output: 4K only with GAME TAA and /data/ps5-fg-output-4k (upscale_live.inc switches it through the game's
      * reset); otherwise the game's own 1440p */
     g_ival[IT_UPSCALER] = flag_on("upscaler-taa") ? UPS_TAA : UPS_OFF; /* OFF unless picked */
+#if G6_FSR4_F4
+    if (g_ival[IT_UPSCALER] == UPS_TAA && flag_on("upscaler-fsr4")) /* F4: FSR4 = GAME TAA's switch + its own */
+        g_ival[IT_UPSCALER] = UPS_FSR4;
+#endif
     g_out_pick = flag_on("output-4k") ? OUT_4K : OUT_1440;
     g_render_size = flag_on("render-720") ? 2 : flag_on("render-1080") ? 1 : 0; /* MD_RENDER_VALS */
     mp_load_user();
@@ -1014,7 +1029,12 @@ static void menu_write_switches(void)
     flag_set("profile-perf", g_ival[IT_RES] == 3);
     flag_set("noauto", g_ival[IT_AUTO] == 1);
     if (g_ival[IT_UPSCALER] != UPS_PSSR) /* live: upscale_live.inc puts its hook in / out */
-        flag_set("upscaler-taa", g_ival[IT_UPSCALER] == UPS_TAA);
+    {
+        flag_set("upscaler-taa", MENU_UPS_LIVE(g_ival[IT_UPSCALER]));
+#if G6_FSR4_F4
+        flag_set("upscaler-fsr4", g_ival[IT_UPSCALER] == UPS_FSR4); /* fsr4/fsr4_f4.inc: live, no reset */
+#endif
+    }
     menu_render_write(); /* live: upscale_live.inc asks for the game's reset */
     /* the players' own XML patches (page 3): applied at the next launch (native/one/user_patches.inc) */
     for (int k = 0; k < g_mx_n; k++)
