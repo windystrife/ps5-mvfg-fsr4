@@ -19,7 +19,7 @@ FMT = {"rgba16f": ("VK_FORMAT_R16G16B16A16_SFLOAT", 8), "rg16f": ("VK_FORMAT_R16
        "rgba32f": ("VK_FORMAT_R32G32B32A32_SFLOAT", 16), "rg32f": ("VK_FORMAT_R32G32_SFLOAT", 8)}
 PS5_DIR = "/data/fsr4/f1/"
 FROM_FILE = {"in/q0/seq_color.bin", "in/q0/seq_velocity.bin", "in/q0/seq_depth.bin"}
-DUMP_DIR = "/data/fsr4/f1b/"  # F1b: what the chain writes, read back after the first run
+DUMP_DIR = "/data/fsr4/f1c/"  # F1c: what the chain writes, read back after the first run
 DUMP = {"st/S3_stuq_out.bin": "c_out.bin", "st/S3_stuq_reproj.bin": "c_reproj.bin",
         "st/S3_stuq_history.bin": "c_history.bin", "st/S3_stuq_recurrent.bin": "c_recurrent.bin"}
 F1B_TESTS = ("fetch", "store16", "store8", "sample", "quad", "lds", "ubo")

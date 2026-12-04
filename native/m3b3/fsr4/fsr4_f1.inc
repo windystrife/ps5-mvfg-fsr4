@@ -16,7 +16,7 @@
  * The three 1080p inputs are read from /data/fsr4/f1/ (zeros when a file is missing: the timing still holds).
  * Log: /data/ps5-framegen-logs/ps5-fsr4-f1.txt, a line before every step that can hang or crash. */
 
-#define F1_LOG "/data/ps5-framegen-logs/ps5-fsr4-f1b.txt" /* F1b (fsr4_f1b.inc) */
+#define F1_LOG "/data/ps5-framegen-logs/ps5-fsr4-f1c.txt" /* F1c (fsr4_f1b.inc + the wave-ID fix) */
 #define F1_DIR "/data/fsr4/f1"
 
 enum { F1K_SSBO, F1K_UBO, F1K_SIMG, F1K_TEX, F1K_SAMP };
@@ -784,7 +784,7 @@ static void f1_chain(void)
         {
             f1b_check_region("c", k, (const uint8_t *)rmap[i_scr], ref_map);
             if (k == 0)
-                f1b_check_image("c pre -> reproj", F1B_REF "r_reproj.bin", F1B_DIR "/c_reproj.bin", ri[i_reproj],
+                f1b_check_image("c pre -> reproj", F1B_REF "r_reproj.bin", F1C_DIR "/c_reproj.bin", ri[i_reproj],
                                 f1_res_tab[i_reproj], stage, stage_map, ref_map);
         }
     }
@@ -1003,7 +1003,7 @@ static void *f1_thread(void *)
     }
     for (int i = 0; i < g_f1.nbuf; i++)
         vmaDestroyBuffer(g_f1.va, g_f1.buf[i], g_f1.buf_a[i]);
-    F1L("END: F1b done in %llu s, resources freed. The game keeps running without frame generation.\n",
+    F1L("END: F1c done in %llu s, resources freed. The game keeps running without frame generation.\n",
         (unsigned long long)(TSC_NS(t_start, tsc()) / 1000000000ull));
     return nullptr;
 }
@@ -1012,8 +1012,8 @@ static void *f1_thread(void *)
 static int fsr4_f1_start(VkPhysicalDevice pd, VkDevice device, VmaAllocator allocator, uint32_t qf)
 {
     ftrunc(F1_LOG);
-    F1L("F1b (FSR4 fork): why the student chain's output is wrong - image/subgroup/shared-memory/UBO checks, then every "
-        "kernel against lavapipe. Frame generation is OFF in this build.\n");
+    F1L("F1c (FSR4 fork): the wave-ID fix (TG_SIZE bits 6-11, not 20-24) - F1b's image/subgroup/shared-memory/UBO "
+        "checks again, then every kernel against lavapipe. Frame generation is OFF in this build.\n");
     g_f1.pd = pd;
     g_f1.dev = device;
     g_f1.va = allocator;
@@ -1031,7 +1031,7 @@ static int fsr4_f1_start(VkPhysicalDevice pd, VkDevice device, VmaAllocator allo
         pthread_attr_destroy(&attr);
     }
     F1L("   test thread: stack %p, create %d\n", stk, rc);
-    (void)write_marker(rc == 0 ? "FSR4 F1b test started inside the game (no frame generation)\n"
-                               : "FSR4 F1b: the test thread could not start\n");
+    (void)write_marker(rc == 0 ? "FSR4 F1c test started inside the game (no frame generation)\n"
+                               : "FSR4 F1c: the test thread could not start\n");
     return rc == 0 ? 0 : 30;
 }

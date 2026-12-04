@@ -60,6 +60,18 @@ cp "$VK/lib/libpsbc_driver.ps5.a" "$O/driver/libpsbc_driver.ps5.a"
 for a in "$O/driver/libps5vk.ps5.a" "$O/driver/libpsbc_driver.ps5.a"; do
   "$OBJCOPY" --redefine-sym open=ps5fg_log_open --redefine-sym fopen=ps5fg_log_fopen "$a"
 done
+# FSR4 F1c: the wave-ID fix (fsr4_f1b.inc, fsr4_code_flush). In ps5vk_compute.o alone, the flush that follows the
+# copy of a compute pipeline's machine code into its mapping becomes the module's fsr4_code_flush, which patches
+# the compiler's TG_SIZE wave-ID field (bits 20-24 -> 6-11) first and then flushes. F1 builds only (the module
+# defines the function there).
+if [ "${G6_FSR4_F1:-0}" = 1 ]; then
+  AR=${AR:-llvm-ar-18}
+  rm -rf "$O/driver/fix"; mkdir -p "$O/driver/fix"
+  (cd "$O/driver/fix" && "$AR" x ../libps5vk.ps5.a ps5vk_compute.o \
+    && "$OBJCOPY" --redefine-sym ps5vk_flush_cpu_cache=fsr4_code_flush ps5vk_compute.o \
+    && "$AR" r ../libps5vk.ps5.a ps5vk_compute.o)
+  echo "F1c wave-ID fix: ps5vk_compute.o flush -> fsr4_code_flush"
+fi
 
 # STUB_DIR: the import stubs (default the SDK's); EXTRA_LIBS: more inputs for the pie link (e.g. libps5platform.a
 # when the tooling's app_crt calls ps5_fp_ieee). Both for building against an SDK without the AGC stubs.

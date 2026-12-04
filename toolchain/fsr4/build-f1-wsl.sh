@@ -10,7 +10,7 @@ set -euo pipefail
 export PATH=/usr/lib/llvm-18/bin:$PATH
 R="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"; TC=$R/toolchain; M3=$R/native/m3b3; F=$M3/fsr4
 RUN14=${RUN14:-$HOME/ps5vk/run14}
-F1_OUT=${F1_OUT:-ps5-fg-f1b.elf}  # F1b: the per-kernel check build (fsr4_f1b.inc)
+F1_OUT=${F1_OUT:-ps5-fg-f1c.elf}  # F1c: the per-kernel check build (fsr4_f1b.inc) + the wave-ID fix
 cd "$R"
 [ -d "$TC/PS5SX2" ] && [ -d "$TC/sdk285" ] || { echo "run toolchain/setup.sh and clone PS5SX2 first"; exit 1; }
 [ -f "$R/Lossless.dll" ] || { echo "put your Lossless.dll (3.2.2.0) at the repo root"; exit 1; }
