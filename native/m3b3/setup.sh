@@ -114,6 +114,17 @@ fi
 echo "#define G6_FSR3 $G6_FSR3" >> /tmp/g6_build_config.h
 # G6_PROF=1 (dev builds only, off by default): /data/ps5-fg-prof-<name> leaves parts of the block out, to measure them
 echo "#define G6_PROF ${G6_PROF:-0}" >> /tmp/g6_build_config.h
+# FSR4 fork, F1 (fsr4/fsr4_f1.inc): G6_FSR4_F1=1 builds the FP16 + student-chain test in place of frame generation;
+# its data header (fsr4/fsr4_f1_data.h, gitignored) comes from fsr4/gen_f1_h.py (toolchain/fsr4/build-f1-wsl.sh)
+echo "#define G6_FSR4_F1 ${G6_FSR4_F1:-0}" >> /tmp/g6_build_config.h
+if [ "${G6_FSR4_F1:-0}" = 1 ]; then
+  if [ ! -f "$M3/fsr4/fsr4_f1_data.h" ]; then
+    echo "setup.sh: G6_FSR4_F1=1 needs $M3/fsr4/fsr4_f1_data.h (python3 -I fsr4/gen_f1_h.py)" >&2
+    exit 1
+  fi
+  cp "$M3/fsr4/fsr4_f1.inc" /tmp/fsr4_f1.inc
+  cp "$M3/fsr4/fsr4_f1_data.h" /tmp/fsr4_f1_data.h
+fi
 cp "$M3/mvfg.inc" /tmp/mvfg.inc           # motion-vector frame generation (included only with G6_MVFG=1)
 if [ "$G6_FSR3" = 1 ]; then
   fsr3_want=$(python3 -c 'import hashlib,sys; h=hashlib.sha256(); [h.update(open(p,"rb").read().replace(b"\r",b"")) for p in sys.argv[1:]]; print(h.hexdigest()[:16])' \

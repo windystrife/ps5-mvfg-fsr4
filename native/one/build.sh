@@ -79,7 +79,11 @@ if [ "$VARIANT" = 60 ]; then
   (cd "$HERE/v60" && "$LLD_BIN" -m elf_x86_64 -r -b binary -o vk_blob.o vk.bin)
   VKBIN="$HERE/v60/vk.bin"; VKO="$HERE/v60/vk_blob.o"; OUT=ps5-fg-60.elf; DEFS=-DONE_60=1
 elif [ "$VARIANT" = 120 ]; then
-  grep -aq 'mvfg: descriptor sets' "$M3/vk.bin" || { echo "m3b3/vk.bin is not an mvfg module: run the mvfg build first"; exit 1; }
+  if [ "${G6_FSR4_F1:-0}" = 1 ]; then # FSR4 fork, F1: the test module (toolchain/fsr4/build-f1-wsl.sh) has no frame generation
+    grep -aq 'F1 (FSR4 fork)' "$M3/vk.bin" || { echo "m3b3/vk.bin is not the F1 module: run toolchain/fsr4/build-f1-wsl.sh"; exit 1; }
+  else
+    grep -aq 'mvfg: descriptor sets' "$M3/vk.bin" || { echo "m3b3/vk.bin is not an mvfg module: run the mvfg build first"; exit 1; }
+  fi
   [ -f "$M3/vk_blob.o" ] && [ ! "$M3/vk.bin" -nt "$M3/vk_blob.o" ] || { echo "vk_blob.o is older than vk.bin: rebuild m3b3"; exit 1; }
   VKBIN="$M3/vk.bin"; VKO="$M3/vk_blob.o"; OUT=ps5-fg.elf; DEFS=-DONE_60=0
 else

@@ -356,6 +356,9 @@ static inline uint64_t tsc(void)
 #ifndef G6_MVVIEW
 #error "g6_build_config.h does not define G6_MVVIEW"
 #endif
+#ifndef G6_FSR4_F1
+#define G6_FSR4_F1 0 /* FSR4 fork, F1: the FP16 + student-chain test instead of frame generation (fsr4/fsr4_f1.inc) */
+#endif
 static uint64_t g_orig_submitdcb = 0;      /* the game's SubmitDcb (0: the hook is not installed) */
 static uint64_t g_submitdcb_slot_value = 0; /* what the slot held at install (logged) */
 extern "C" int32_t sceAgcDriverSubmitDcb(void *description); /* this module's own import: the slot must match it */
@@ -1564,6 +1567,10 @@ static int replica_phase(VkDevice device, VmaAllocator allocator, uint32_t qf)
     return REP_OK;
 }
 
+#if G6_FSR4_F1
+#include "fsr4_f1.inc"
+#endif
+
 extern "C" __attribute__((visibility("default"))) int module_start(long argc, const void *argp)
 {
     (void)argp;
@@ -1712,6 +1719,16 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
         /* 2026-12-02: the test is over and nothing else ever used this block (it was not freed either: the driver's
          * own 32 MiB compile stacks then found no room in the heap's chunk on 13.00). It becomes the heap's arena
          * for small blocks while shaders are compiled (heap.cpp, lsfg_heap_scope). */
+#if G6_FSR4_F1
+        /* F1 compiles the student kernels (the largest 277 KB of SPIR-V): a 128 MiB compile arena, so their small blocks
+         * never spill into the game's nearly full heap (a refusal there once closed the game inside Mesa). The
+         * 32 MiB block below is then ignored (the arena is set once). */
+        {
+            void *big = malloc(128u * 1024u * 1024u);
+            if (big)
+                lsfg_heap_arena(big, 128u * 1024u * 1024u);
+        }
+#endif
         if (stk)
             lsfg_heap_arena(stk, 32u * 1024u * 1024u);
     }
@@ -1813,6 +1830,10 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
     if (vmaCreateAllocator(&vci, &allocator) != VK_SUCCESS)
         return 8;
     mark(5);
+#if G6_FSR4_F1
+    /* FSR4 fork, F1: the test thread instead of LSFG, frame generation and the flip hook (fsr4/fsr4_f1.inc) */
+    return fsr4_f1_start(pd, device, allocator, qf);
+#endif
 
     /* ---- the probes, BEFORE the LSFG backend takes its ~1 GB of the 4 GiB address window
      * (after it, a 2 MiB-aligned tiled 4K image no longer fits: run 222211). In order, each

@@ -70,3 +70,5 @@ __pycache__/
 /fsr3_v4_session_handoff.md
 /fsr3_v6_session_handoff.md
 /fsr3_v7_session_handoff.md
+# FSR4 fork: the F1 data header holds pieces of the owner's student network (native/m3b3/fsr4/gen_f1_h.py)
+native/m3b3/fsr4/fsr4_f1_data.h

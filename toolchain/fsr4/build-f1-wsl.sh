@@ -1,0 +1,41 @@
+#!/bin/bash
+# FSR4 fork, F1: the module with the FP16 + student-chain test in place of frame generation (G6_FSR4_F1=1,
+# native/m3b3/fsr4/fsr4_f1.inc), and its base-PS5 payload. Same one-time setup as build-wsl.sh, plus:
+#   RUN14 (default ~/ps5vk/run14): the student run from m3/run14_build.sh (jobs.txt, spv/, in/) - the chain's
+#   kernels, weights and UBO are embedded from there (fsr4/gen_f1_h.py -> fsr4_f1_data.h, gitignored);
+#   glslangValidator + spirv-val (apt: glslang-tools spirv-tools) for the three toy kernels.
+# Output: native/one/ps5-fg-f1.elf (SF_POOL_BYTES=0, DLL embedded). The F0 payload (ps5-fg.elf) is kept as
+# native/one/ps5-fg-f0.elf the first time and restored after the build.
+set -euo pipefail
+export PATH=/usr/lib/llvm-18/bin:$PATH
+R="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"; TC=$R/toolchain; M3=$R/native/m3b3; F=$M3/fsr4
+RUN14=${RUN14:-$HOME/ps5vk/run14}
+cd "$R"
+[ -d "$TC/PS5SX2" ] && [ -d "$TC/sdk285" ] || { echo "run toolchain/setup.sh and clone PS5SX2 first"; exit 1; }
+[ -f "$R/Lossless.dll" ] || { echo "put your Lossless.dll (3.2.2.0) at the repo root"; exit 1; }
+[ -f "$RUN14/jobs.txt" ] || { echo "no student run at $RUN14 (m3/run14_build.sh)"; exit 1; }
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+for n in num16 tput16 tput32; do
+  glslangValidator -V --target-env vulkan1.1 -o "$T/f1_$n.spv" "$F/f1_$n.comp" > /dev/null
+  spirv-val --target-env vulkan1.1 "$T/f1_$n.spv"
+done
+python3 -I "$F/gen_f1_h.py" "$RUN14" "$T" "$F/fsr4_f1_data.h" | head -1
+[ -f native/one/ps5-fg.elf ] && [ ! -f native/one/ps5-fg-f0.elf ] && cp native/one/ps5-fg.elf native/one/ps5-fg-f0.elf
+(
+  . "$TC/env.sh"
+  export G6_MULTIGEN=1 G6_INLINE=1 G6_MVFG=1 G6_FSR4_F1=1
+  bash "$M3/gen_mvfg_spv_h.sh"
+  bash "$M3/setup.sh" > /dev/null
+  bash "$M3/build-lsfg.sh" > "$TC/module-build-f1.log" 2>&1 || { tail -40 "$TC/module-build-f1.log"; exit 1; }
+  if grep -n "error:" "$TC/module-build-f1.log"; then exit 1; fi
+  grep -n "fsr4_f1" "$TC/module-build-f1.log" | head -20 || true
+  cp /tmp/g6mod/lsfg/mod-native.elf "$M3/vk.bin"
+  (cd "$M3" && "$LLD" -m elf_x86_64 -r -b binary -o vk_blob.o vk.bin)
+  cp "$R/Lossless.dll" "$M3/lossless.bin"
+  (cd "$M3" && "$LLD" -m elf_x86_64 -r -b binary -o lossless_blob.o lossless.bin)
+  echo "module F1 $(sha256sum "$M3/vk.bin" | cut -c1-8) ($(stat -c %s "$M3/vk.bin") bytes)"
+)
+G6_FSR4_F1=1 SF_POOL_BYTES=0 VARIANT=120 bash native/one/build.sh | tail -1
+mv native/one/ps5-fg.elf native/one/ps5-fg-f1.elf
+[ -f native/one/ps5-fg-f0.elf ] && cp native/one/ps5-fg-f0.elf native/one/ps5-fg.elf
+echo "ps5-fg-f1.elf $(sha256sum native/one/ps5-fg-f1.elf | cut -c1-8) ($(stat -c %s native/one/ps5-fg-f1.elf) bytes)"
