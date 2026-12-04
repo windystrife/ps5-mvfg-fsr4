@@ -46,7 +46,13 @@ static f2_frame g_f2_ring[F2_RING];
 static volatile uint64_t g_f2_calls = 0;
 static uint64_t g_f2_orig = 0;
 static bool g_f2_gpu_dead = false; /* a submission failed: no more GPU work, nothing freed (fsr4_f1.inc's END) */
-static uint32_t g_f2_catches = 0, g_f2_copy_fail = 0;
+static uint32_t g_f2_catches = 0, g_f2_copy_fail = 0, g_f2_stale = 0, g_f2_late = 0;
+static const char *g_f2_why = "";     /* why g_f2_gpu_dead was set (the SUMMARY line) */
+static bool g_f2_probed = false;       /* the control + probe steps ran (the first caught frame) */
+static bool g_f2_copied = false;       /* full copies of the game's images worked once, alone in their submissions */
+static uint32_t g_f2_barrier0 = 0;     /* ps5vk's per-dispatch barrier at setup (1 = on) */
+static bool g_f2_barrier_lost = false; /* a late step made ps5vk drop it: later chain results are not trusted */
+extern "C" uint32_t ps5vk_debug_compute_barrier(VkDevice device);
 
 /* an image object's 8-word descriptor (obj -> +8 -> +0x28 -> +0x18), zeros when a link is missing */
 static inline void f2_desc(uint64_t obj, uint32_t w[8])
@@ -261,7 +267,7 @@ static void f2_status_forever(void)
 static struct
 {
     int kp[F1_NKERN], kc;
-    VkDescriptorSet set[F1_NKERN], set_col, set_mv, set_taa;
+    VkDescriptorSet set[F1_NKERN], set_col, set_mv, set_taa, set_ctl; /* set_ctl: our capture 1 -> capture 0 */
     VkBuffer rb[F1_NRES];
     void *rmap[F1_NRES];
     VkImage ri[F1_NRES];
@@ -350,13 +356,18 @@ static bool f2_setup(void)
                 return false;
             if (!game && R.init != F1I_NONE &&
                 !f1_upload_image(r, g_f2.ri[r], g_f2.stage_map, g_f2.stage, g_f2.stage_bytes))
+            {
+                /* an upload with words is a GPU step: a failed one may be a lost submission still holding our memory */
+                g_f2_gpu_dead = true;
+                g_f2_why = "an upload at setup failed";
                 return false;
+            }
             total += game ? 0u : R.bytes;
         }
     }
     for (int i = 0; i < 3; i++)
     {
-        g_f2.cap_view[i] = f1_img(2560, 1440, VK_FORMAT_R16G16B16A16_SFLOAT, 4u, &g_f2.cap_img[i]);
+        g_f2.cap_view[i] = f1_img(2560, 1440, VK_FORMAT_R16G16B16A16_SFLOAT, 12u, &g_f2.cap_img[i]);
         if (!g_f2.cap_view[i])
             return false;
     }
@@ -412,13 +423,14 @@ static bool f2_setup(void)
             return false;
         }
     }
-    const VkImageView src[3] = {g_f2.rv[g_f2.i_col], g_f2.rv[g_f2.i_vel], g_f2.v_taa};
-    VkDescriptorSet *dst[3] = {&g_f2.set_col, &g_f2.set_mv, &g_f2.set_taa};
-    for (int i = 0; i < 3; i++)
+    const VkImageView src[4] = {g_f2.rv[g_f2.i_col], g_f2.rv[g_f2.i_vel], g_f2.v_taa, g_f2.cap_view[1]};
+    VkDescriptorSet *dst[4] = {&g_f2.set_col, &g_f2.set_mv, &g_f2.set_taa, &g_f2.set_ctl};
+    const int to[4] = {0, 1, 2, 0};
+    for (int i = 0; i < 4; i++)
     {
         VkWriteDescriptorSet w[2] = {};
         VkDescriptorImageInfo ii[2] = {{VK_NULL_HANDLE, src[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-                                       {VK_NULL_HANDLE, g_f2.cap_view[i], VK_IMAGE_LAYOUT_GENERAL}};
+                                       {VK_NULL_HANDLE, g_f2.cap_view[to[i]], VK_IMAGE_LAYOUT_GENERAL}};
         for (int j = 0; j < 2; j++)
         {
             w[j].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -529,8 +541,20 @@ static bool f2_go(const char *what, uint64_t *us)
     if (g_f2_gpu_dead)
         return false;
     if (f1_submit(what, us))
+    {
+        /* a step later than ps5vk's rescue time (~0.2 s) makes it drop the per-dispatch barrier for good: the chain's
+         * kernels may then overlap, so its later results are not trusted (logged once, and in the SUMMARY) */
+        if (g_f2_barrier0 && !g_f2_barrier_lost && !ps5vk_debug_compute_barrier(g_f1.dev))
+        {
+            g_f2_barrier_lost = true;
+            F2L("  NOTE: ps5vk dropped its per-dispatch barrier after the late step '%s': chain results from here on are "
+                "not trusted (not timed; their files are listed as such)\n",
+                what);
+        }
         return true;
+    }
     g_f2_gpu_dead = true;
+    g_f2_why = "a GPU step failed";
     F2L("  GPU step '%s' FAILED: no more GPU work in this run, and nothing is freed at the end\n", what);
     return false;
 }
@@ -552,17 +576,52 @@ static uint64_t f2_fresh(void)
 }
 
 /* one game image (raw view already installed on src's view) into one of our captures, alone in its submission */
-static bool f2_copy(const char *what, VkDescriptorSet set, uint64_t *us)
+static bool f2_copy(const char *what, VkDescriptorSet set, uint32_t gx, uint32_t gy, uint64_t *us)
 {
     F2L("    copy %s ...\n", what); /* written before the GPU step: if the console goes down, the log says where */
     if (g_f2_gpu_dead || !f1_begin())
         return false;
-    f1_dispatch(g_f2.kc, set, 320, 180, 1);
+    f1_dispatch(g_f2.kc, set, gx, gy, 1);
     return f2_go(what, us);
 }
 
+/* the game still runs frame F's set-up: no reset asked for or running, and the newest apply has F's output object and
+ * sizes (a reset changes them: returned[0] is a fixed object per render mode). The image bases are NOT compared: the
+ * game may alternate two history buffers frame to frame, and frame F's buffer stays intact until two frames later.
+ * Checked right before each of our submissions that reads the game's memory. */
+static bool f2_still(const f2_frame &F)
+{
+    if (*(volatile uint8_t *)(uintptr_t)UL_RESET_PENDING != 0 || *(volatile uint8_t *)(uintptr_t)UL_IN_RESET != 0)
+        return false;
+    f2_frame L;
+    if (!f2_get(f2_calls(), &L))
+        return false; /* the newest entry was being written: counts as changed */
+    return L.res[0] == F.res[0] && L.bf[1] == F.bf[1] && L.bf[2] == F.bf[2] && L.bf[3] == F.bf[3] && L.bf[4] == F.bf[4];
+}
+
+/* the game draws steadily: s seconds in a row with 20+ apply calls each, within max_s seconds */
+static bool f2_steady(int s, int max_s)
+{
+    int good = 0;
+    uint64_t last = f2_calls();
+    for (int i = 0; i < max_s && good < s; i++)
+    {
+        usleep(1000000);
+        const uint64_t n = f2_calls();
+        good = (n - last >= 20u) ? good + 1 : 0;
+        last = n;
+    }
+    return good >= s;
+}
+
 /* one caught frame: the game's images (copies), the chain on them; save: write the files under tag. ev_io: the
- * exposure, measured on this frame's colour when <= 0 */
+ * exposure, measured on this frame's colour when <= 0.
+ * - frame now-1's images are used only when frame now shows the same image objects, bases and sizes, close in time,
+ *   and each descriptor has the format and size the F3 log measured; f2_still is checked again before each submission
+ * - the first caught frame of the run: a control step (our own image) and a 1-group probe of the game's colour, each
+ *   alone in its submission, before any full read of the game's memory; over 150 ms = stop all GPU work
+ * - while the exposure is unknown or full copies have not worked yet: the three copies one submission each, then the
+ *   chain. After that: the three copies and the chain in ONE submission, so they all read the same state */
 static bool f2_frame_run(const char *tag, bool reset, bool save, double *ev_io)
 {
     if (g_f2_gpu_dead)
@@ -578,46 +637,134 @@ static bool f2_frame_run(const char *tag, bool reset, bool save, double *ev_io)
     f2_frame F, Fn;
     const bool have = f2_get(now - 1u, &F);
     const bool have_n = f2_get(now, &Fn);
-    bool ok = have && (F.words[0][1] | F.words[0][2]) && (F.words[1][1] | F.words[1][2]) &&
-              (F.words[2][1] | F.words[2][2]) && (F.outw[1] | F.outw[2]);
-    if (have && have_n && (F.words[0][0] != Fn.words[0][0] || F.words[1][0] != Fn.words[1][0] ||
-                           F.words[2][0] != Fn.words[2][0] || F.outw[0] != Fn.outw[0]))
-        F2L("  %s: the image bases differ between apply %llu and %llu (colour %08x/%08x depth %08x/%08x motion "
-            "%08x/%08x TAA out %08x/%08x) - frame %llu's are used\n",
-            tag, (unsigned long long)(now - 1u), (unsigned long long)now, F.words[0][0], Fn.words[0][0],
-            F.words[1][0], Fn.words[1][0], F.words[2][0], Fn.words[2][0], F.outw[0], Fn.outw[0],
-            (unsigned long long)(now - 1u));
-    g_f2_catches++;
-    const uint32_t LW = have ? F.bf[1] : 0, LH = have ? F.bf[2] : 0, OW = have ? F.bf[3] : 0, OH = have ? F.bf[4] : 0;
-    bool sizes_bad = false;
-    if (ok && (OW != 2560u || OH != 1440u || LW < 640u || LW > 2560u || LH < 360u || LH > 1440u))
+    if (!have)
     {
-        sizes_bad = true;
-        ok = false;
+        F2L("  %s: apply %llu, but the frame before it is not in the ring - skipped\n", tag, (unsigned long long)now);
+        return false;
     }
+    g_f2_catches++;
+    const uint32_t LW = F.bf[1], LH = F.bf[2], OW = F.bf[3], OH = F.bf[4];
+    /* the four descriptors: set, the format the F3 log measured, the render (colour, depth, motion) / output size */
+    const uint32_t *w4[4] = {F.words[0], F.words[1], F.words[2], F.outw};
+    const uint32_t want_fmt[4] = {71u, 22u, 29u, 71u};
+    uint32_t dw[4] = {0, 0, 0, 0}, dh[4] = {0, 0, 0, 0}, dfmt[4] = {0, 0, 0, 0};
+    bool desc_ok = true;
+    for (int i = 0; i < 4; i++)
+    {
+        const uint32_t *w = w4[i];
+        dfmt[i] = (w[1] >> 20) & 0x1ffu;
+        if ((w[1] | w[2]) != 0u)
+            mv_desc_size(w[1], w[2], &dw[i], &dh[i]);
+        if (w[0] == 0u || (w[1] | w[2]) == 0u || dfmt[i] != want_fmt[i] || dw[i] != (i == 3 ? OW : LW) ||
+            dh[i] != (i == 3 ? OH : LH))
+            desc_ok = false;
+    }
+    const bool sizes_ok = OW == 2560u && OH == 1440u && LW >= 640u && LW <= 2560u && LH >= 360u && LH <= 1440u;
+    /* frame now must run the same set-up (output object, sizes), close in time (a reset leaves ~1 s without an apply).
+     * The bases may differ (alternating buffers): logged, not required. */
+    const bool same = have_n && Fn.res[0] == F.res[0] && Fn.bf[1] == F.bf[1] && Fn.bf[2] == F.bf[2] &&
+                      Fn.bf[3] == F.bf[3] && Fn.bf[4] == F.bf[4] && TSC_NS(F.tsc, Fn.tsc) < 150000000ull;
+    const bool bases_same = have_n && Fn.outw[0] == F.outw[0] && Fn.words[0][0] == F.words[0][0] &&
+                            Fn.words[1][0] == F.words[1][0] && Fn.words[2][0] == F.words[2][0];
+    if (!desc_ok)
+    {
+        const char *nm[4] = {"colour", "depth", "motion", "TAA out"};
+        F2L("  %s: frame %llu's descriptors are not what the F3 log measured (render %ux%u post %ux%u) - skipped\n", tag,
+            (unsigned long long)F.call, LW, LH, OW, OH);
+        for (int i = 0; i < 4; i++)
+            F2L("    %-7s %ux%u fmt %u (want %u) | %08x %08x %08x %08x %08x %08x %08x %08x\n", nm[i], dw[i], dh[i],
+                dfmt[i], want_fmt[i], w4[i][0], w4[i][1], w4[i][2], w4[i][3], w4[i][4], w4[i][5], w4[i][6],
+                w4[i][7]);
+    }
+    else if (!same)
+        F2L("  %s: apply %llu does not run frame %llu's set-up (output object %#llx/%#llx, render %ux%u/%ux%u), or came "
+            "over 150 ms later (a reset?) - skipped\n",
+            tag, (unsigned long long)now, (unsigned long long)F.call, (unsigned long long)F.res[0],
+            (unsigned long long)(have_n ? Fn.res[0] : 0ull), LW, LH, have_n ? Fn.bf[1] : 0u, have_n ? Fn.bf[2] : 0u);
+    if (have_n && !bases_same)
+        F2L("    image bases frame %llu / %llu: colour %08x/%08x depth %08x/%08x motion %08x/%08x TAA out %08x/%08x "
+            "(frame %llu's are used)\n",
+            (unsigned long long)F.call, (unsigned long long)Fn.call, F.words[0][0], Fn.words[0][0], F.words[1][0],
+            Fn.words[1][0], F.words[2][0], Fn.words[2][0], F.outw[0], Fn.outw[0], (unsigned long long)F.call);
+    else if (!sizes_ok)
+        F2L("  %s: render %ux%u post %ux%u is not what the chain is made for - skipped\n", tag, LW, LH, OW, OH);
+    bool ok = desc_ok && same && sizes_ok;
+    bool stale = !ok, late = false, split = false;
     double chain_us = -1.0, lmean = -1.0, lmax = 0.0;
     uint32_t cbad = 0;
     float jx = 0.0f, jy = 0.0f;
+    uint64_t c_sub = 0, c_done = 0;
+    const char *const cname[3] = {"TAA output", "colour", "motion"};
+    const VkDescriptorSet cset[3] = {g_f2.set_taa, g_f2.set_col, g_f2.set_mv};
     if (ok)
     {
         ps5vk_ps5_set_raw_view(g_f2.rv[g_f2.i_col], F.words[0]);
         ps5vk_ps5_set_raw_view(g_f2.rv[g_f2.i_dep], F.words[1]);
         ps5vk_ps5_set_raw_view(g_f2.rv[g_f2.i_vel], F.words[2]);
         ps5vk_ps5_set_raw_view(g_f2.v_taa, F.outw);
-        /* the game's images into ours, one submission each (raw views are applied when a dispatch is recorded): the
-         * TAA output and the colour (no compression metadata) first, the motion (DCC) last; the depth (HTILE) is
-         * read by the chain only */
-        uint64_t us[3] = {0, 0, 0};
-        ok = f2_copy("TAA output", g_f2.set_taa, &us[0]) && f2_copy("colour", g_f2.set_col, &us[1]) &&
-             f2_copy("motion", g_f2.set_mv, &us[2]);
-        if (!ok)
-            g_f2_copy_fail++;
-        F2L("    copies %s: %llu / %llu / %llu us submit-to-done\n", ok ? "done" : "FAILED", (unsigned long long)us[0],
-            (unsigned long long)us[1], (unsigned long long)us[2]);
-        if (ok && *ev_io <= 0.0)
+        /* the first caught frame: a control step on our own image, then 1 group of the game's colour */
+        if (!g_f2_probed)
         {
-            lmean = f2_colour_stats(LW, LH, &lmax, &cbad);
-            *ev_io = (lmean > 0.02 && lmean < 2.0) ? 1.0 : lmean > 0.0 ? 0.18 / lmean : 1.0;
+            uint64_t pu[2] = {0, 0};
+            const bool c_ok = f2_copy("control (our own image, 1 group)", g_f2.set_ctl, 1, 1, &pu[0]);
+            const bool c_slow = c_ok && pu[0] > 150000u; /* our own queue waits on something: no read of the game */
+            const bool still = c_ok && !c_slow && f2_still(F);
+            const bool p_ok = still && f2_copy("probe (the game's colour, 1 group)", g_f2.set_col, 1, 1, &pu[1]);
+            F2L("    control %s %llu us, probe %s %llu us submit-to-done\n", c_ok ? "done" : "FAILED",
+                (unsigned long long)pu[0],
+                p_ok ? "done" : !c_ok ? "not run" : c_slow ? "not run (control slow)" : still ? "FAILED" : "not run (images changed)",
+                (unsigned long long)pu[1]);
+            if (c_ok && !c_slow && !still)
+            {
+                stale = true; /* not a GPU fault: probe again on the next caught frame */
+                ok = false;
+            }
+            else
+            {
+                g_f2_probed = c_ok && p_ok;
+                ok = c_ok && p_ok;
+                if (c_ok && (c_slow || (p_ok && pu[1] > 150000u)))
+                {
+                    g_f2_gpu_dead = true;
+                    g_f2_why = "the control or probe step took over 150 ms";
+                    F2L("    a step took over 150 ms: something waits on the queue - no more GPU work in this run, "
+                        "nothing freed\n");
+                    ok = false;
+                }
+            }
+        }
+        /* the copies alone, one submission each (first time, or the exposure is still to be measured) */
+        split = ok && (!g_f2_copied || *ev_io <= 0.0);
+        uint64_t us[3] = {0, 0, 0};
+        if (split)
+        {
+            bool failed = false;
+            for (int i = 0; i < 3 && ok; i++)
+            {
+                if (!f2_still(F))
+                {
+                    stale = true;
+                    ok = false;
+                    break;
+                }
+                ok = f2_copy(cname[i], cset[i], 320, 180, &us[i]);
+                failed = !ok;
+            }
+            if (ok)
+                g_f2_copied = true;
+            if (failed)
+                g_f2_copy_fail++;
+            F2L("    copies %s: %llu / %llu / %llu us submit-to-done\n",
+                ok ? "done" : failed ? "FAILED" : "stopped (the game changed its images)", (unsigned long long)us[0],
+                (unsigned long long)us[1], (unsigned long long)us[2]);
+            if (ok && *ev_io <= 0.0)
+            {
+                lmean = f2_colour_stats(LW, LH, &lmax, &cbad);
+                if (lmean < 0.0)
+                    ok = false; /* the readback did not run (or the GPU is gone): the exposure stays unknown */
+                else
+                    *ev_io = (lmean > 0.02 && lmean < 2.0) ? 1.0 : lmean > 0.0 ? 0.18 / lmean : 1.0;
+            }
         }
         /* the UBO as make_student_chain.py's ue_frame writes it (motion in render pixels: mv_scale 1/LW, 1/LH; the
          * jitter in render pixels, only when it looks like it) */
@@ -636,12 +783,20 @@ static bool f2_frame_run(const char *tag, bool reset, bool save, double *ev_io)
         memcpy(u + 84, pe, 8);
         memset(u + 92, 0, 20);
         ps5vk_flush_cpu_cache(u, 112);
-        /* the chain, timed (one submission: the game's work does not run inside it) */
+        /* the chain, timed; after the first good copies the copies ride in the same submission */
+        if (ok && !f2_still(F))
+        {
+            stale = true;
+            ok = false;
+        }
         if (ok)
-            F2L("    chain ...\n");
-        if (ok && f1_begin())
+            F2L(split ? "    chain ...\n" : "    copies + chain (one submission) ...\n");
+        if (ok && !g_f2_gpu_dead && f1_begin())
         {
             vkCmdResetQueryPool(g_f1.cmd, g_f1.qp, 0, F1_NKERN + 1);
+            if (!split)
+                for (int i = 0; i < 3; i++)
+                    f1_dispatch(g_f2.kc, cset[i], 320, 180, 1);
             vkCmdWriteTimestamp(g_f1.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_f1.qp, 0);
             for (int k = 0; k < F1_NKERN; k++)
             {
@@ -649,35 +804,38 @@ static bool f2_frame_run(const char *tag, bool reset, bool save, double *ev_io)
                 f1_dispatch(g_f2.kp[k], g_f2.set[k], K.gx, K.gy, K.gz);
                 vkCmdWriteTimestamp(g_f1.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_f1.qp, (uint32_t)k + 1);
             }
-            ok = f2_go("chain", nullptr);
+            c_sub = f2_calls();
+            late = c_sub != now; /* another apply came first: the game may have queued frame now's work before ours */
+            if (late)
+                g_f2_late++;
+            ok = f2_go(split ? "chain" : "copies + chain", nullptr);
+            c_done = f2_calls();
             uint64_t t[F1_NKERN + 1];
             if (ok && f1_ts(F1_NKERN + 1, t))
                 chain_us = f1_us(t[0], t[F1_NKERN]);
+            if (!ok && !split)
+                g_f2_copy_fail++;
         }
-        else
+        else if (ok)
             ok = false;
     }
+    if (stale)
+        g_f2_stale++;
     const uint64_t took_ms = TSC_NS(th0, tsc()) / 1000000ull;
-    if (have)
-    {
-        uint32_t cw = 0, ch = 0, tw = 0, th = 0;
-        if (F.words[0][1] | F.words[0][2])
-            mv_desc_size(F.words[0][1], F.words[0][2], &cw, &ch);
-        if (F.outw[1] | F.outw[2])
-            mv_desc_size(F.outw[1], F.outw[2], &tw, &th);
-        F2L("  %s: after apply %llu, %llu ms; frame %llu: render %ux%u post %ux%u, colour %ux%u fmt %u, TAA out "
-            "%ux%u fmt %u, jitter %+.5f %+.5f%s | chain %s %.0f us%s",
-            tag, (unsigned long long)now, (unsigned long long)took_ms, (unsigned long long)F.call, LW, LH, OW, OH, cw,
-            ch, (F.words[0][1] >> 20) & 0x1ffu, tw, th, (F.outw[1] >> 20) & 0x1ffu, (double)jx, (double)jy,
-            reset ? ", history reset" : "", ok ? "ran" : "NOT run", chain_us,
-            sizes_bad ? " (sizes are not what the chain is made for)" : "");
-        if (lmean >= 0.0)
-            F2L(" | colour mean luminance %.4f max %.2f, %u non-finite -> exposure %.4f", lmean, lmax, cbad, *ev_io);
-        F2L("\n");
-    }
-    else
-        F2L("  %s: apply %llu, but the frame before it is not in the ring - skipped\n", tag, (unsigned long long)now);
-    if (ok && chain_us > 0.0 && g_f2.nruns < 16)
+    const float jnx = have_n ? f2_f(Fn.bf[46]) : 0.0f, jny = have_n ? f2_f(Fn.bf[47]) : 0.0f;
+    F2L("  %s: after apply %llu, %llu ms; frame %llu: render %ux%u post %ux%u, colour %ux%u fmt %u, TAA out %ux%u fmt "
+        "%u, jitter %+.5f %+.5f (apply %llu: %+.5f %+.5f)%s | chain %s %.0f us%s | applies at submit %llu, at done "
+        "%llu%s%s",
+        tag, (unsigned long long)now, (unsigned long long)took_ms, (unsigned long long)F.call, LW, LH, OW, OH, dw[0],
+        dh[0], dfmt[0], dw[3], dh[3], dfmt[3], (double)jx, (double)jy, (unsigned long long)now, (double)jnx,
+        (double)jny, reset ? ", history reset" : "", ok ? "ran" : "NOT run", chain_us,
+        ok ? (split ? " (copies alone)" : " (copies in the same submission)") : "", (unsigned long long)c_sub,
+        (unsigned long long)c_done, late ? " LATE (frame now's work may be in)" : "",
+        (ok && g_f2_barrier_lost) ? " | barrier dropped: NOT trusted" : "");
+    if (lmean >= 0.0)
+        F2L(" | colour mean luminance %.4f max %.2f, %u non-finite -> exposure %.4f", lmean, lmax, cbad, *ev_io);
+    F2L("\n");
+    if (ok && chain_us > 0.0 && !g_f2_barrier_lost && g_f2.nruns < 16)
         g_f2.runs_us[g_f2.nruns++] = chain_us;
     if (ok && save)
     {
@@ -690,6 +848,8 @@ static bool f2_frame_run(const char *tag, bool reset, bool save, double *ev_io)
         f2_save(g_f2.cap_img[2], n, OW, OH);
         snprintf(n, sizeof(n), "%s_fsr4", tag);
         f2_save(g_f2.ri[g_f2.i_out], n, OW, OH);
+        if (g_f2_barrier_lost)
+            F2L("    (%s_*: saved after the barrier was dropped - not trusted)\n", tag);
     }
     return ok && !g_f2_gpu_dead;
 }
@@ -716,9 +876,11 @@ static void f2_main(void)
     f2_status_start(); /* the overlay sees fg=0 from now on, whatever happens below */
     if (!f2_setup())
     {
-        F2L("F2: setup FAILED - stop\n");
+        F2L("F2: setup FAILED - stop%s\n", g_f2_gpu_dead ? " (an upload failed: nothing is freed)" : "");
         return;
     }
+    g_f2_barrier0 = ps5vk_debug_compute_barrier(g_f1.dev);
+    F2L("  ps5vk per-dispatch barrier: %s\n", g_f2_barrier0 ? "on" : "off (chain runs are not checked for it)");
     F2L("3. the game: the fallback upscaler's apply hook (slot 13), then mvfg's live render switch (slot 10)\n");
     bool in = false;
     for (int i = 0; i < 1800 && !in; i++) /* 30 minutes */
@@ -764,7 +926,9 @@ static void f2_main(void)
     }
     F2L("5. a. native (render as launched): the game's colour, motion, TAA output and FSR4 on the same frame\n");
     double ev = 0.0;
-    (void)f2_frame_run("nat", true, true, &ev);
+    for (int t = 0; t < 5 && !g_f2_gpu_dead; t++)
+        if (f2_frame_run("nat", true, true, &ev))
+            break;
     const double ev_nat = ev;
     if (g_f2_gpu_dead)
         F2L("5. b. skipped: the GPU step failed at native (nothing more is asked of the GPU or the game)\n");
@@ -789,11 +953,15 @@ static void f2_main(void)
                     f3_log_frame("render 1080p", F);
             }
             ev = 0.0;
+            bool first = true;
             for (int k = 0; k < F2_SEQ; k++)
             {
                 char tag[16];
                 snprintf(tag, sizeof(tag), "r1080_f%d", k);
-                if (!f2_frame_run(tag, k == 0, k == 0 || k == F2_SEQ - 1, &ev))
+                const bool ran = f2_frame_run(tag, first, first || k == F2_SEQ - 1, &ev);
+                if (ran)
+                    first = false;
+                else
                 {
                     if (g_f2_gpu_dead)
                         break;
@@ -801,17 +969,30 @@ static void f2_main(void)
                 }
             }
         }
-        F2L("5. c. back to native\n");
-        sw_set(UL_FLAG_1080, false);
-        sw_set(UL_FLAG_TAA, false);
-        for (int i = 0; i < 180 && __atomic_load_n(&g_ul_on, __ATOMIC_ACQUIRE); i++)
+        bool go_back = true;
+        if (g_f2_gpu_dead)
         {
-            ul_poll();
-            usleep(500000);
+            /* a lost step may still be queued: the game drawing steadily again means the queue ran past it */
+            F2L("5. c. a GPU step failed in the 1080p row: back to native only once the game draws steadily again\n");
+            go_back = f2_steady(5, 30);
+            if (!go_back)
+                F2L("5. c. skipped: the game did not draw steadily within 30 s - the render stays 1080p; please quit the "
+                    "game normally\n");
         }
-        const bool back = f2_wait_size(nat_w, nat_h, 10, false);
-        F2L("  slot-10 hook %s; render now %s\n", __atomic_load_n(&g_ul_on, __ATOMIC_ACQUIRE) ? "STILL IN" : "out",
-            back ? "as launched" : "NOT as launched yet");
+        if (go_back)
+        {
+            F2L("5. c. back to native\n");
+            sw_set(UL_FLAG_1080, false);
+            sw_set(UL_FLAG_TAA, false);
+            for (int i = 0; i < 180 && __atomic_load_n(&g_ul_on, __ATOMIC_ACQUIRE); i++)
+            {
+                ul_poll();
+                usleep(500000);
+            }
+            const bool back = f2_wait_size(nat_w, nat_h, 10, false);
+            F2L("  slot-10 hook %s; render now %s\n", __atomic_load_n(&g_ul_on, __ATOMIC_ACQUIRE) ? "STILL IN" : "out",
+                back ? "as launched" : "NOT as launched yet");
+        }
     }
     /* the chain on real input: the times */
     double s[16];
@@ -829,10 +1010,13 @@ static void f2_main(void)
             "submission, the game running)\n",
             n, s[n / 2] / 1000.0, s[0] / 1000.0, s[n - 1] / 1000.0);
     f3_log_ring("at the end", 8);
-    F2L("F2b SUMMARY: native exposure %.4f, %u frames caught, %u copy failures, GPU %s, wave-id fix %u sites in %u "
-        "pipelines (%u code uploads, %u other 0x50014 words left)\n",
-        ev_nat, g_f2_catches, g_f2_copy_fail, g_f2_gpu_dead ? "LOST (nothing freed)" : "fine", g_wf_sites, g_wf_codes,
-        g_wf_seen, g_wf_left);
+    F2L("F2b SUMMARY: native exposure %.4f, %u frames caught, %u skipped (images changed / not as measured), %u late, "
+        "%u copy failures, GPU %s%s%s, barrier %s, wave-id fix %u sites in %u pipelines (%u code uploads, %u other "
+        "0x50014 words left)\n",
+        ev_nat, g_f2_catches, g_f2_stale, g_f2_late, g_f2_copy_fail, g_f2_gpu_dead ? "STOPPED (nothing freed): " : "fine",
+        g_f2_gpu_dead ? g_f2_why : "", g_f2_probed ? "" : " (probe never ran)",
+        !g_f2_barrier0 ? "off from the start" : g_f2_barrier_lost ? "DROPPED (later chain results not trusted)" : "kept",
+        g_wf_sites, g_wf_codes, g_wf_seen, g_wf_left);
     ps5vk_ps5_set_raw_view(g_f2.rv[g_f2.i_col], nullptr);
     ps5vk_ps5_set_raw_view(g_f2.rv[g_f2.i_dep], nullptr);
     ps5vk_ps5_set_raw_view(g_f2.rv[g_f2.i_vel], nullptr);

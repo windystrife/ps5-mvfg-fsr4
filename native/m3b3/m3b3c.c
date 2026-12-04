@@ -698,8 +698,15 @@ dyn_done:
     if (init_array && init_arraysz) {
         const uint64_t ia_addr = ldbase + (init_array - min_vaddr);
         const uint64_t ia_count = init_arraysz / 8;
-        wr(pid, data + __builtin_offsetof(struct alloc_shared, init_array_addr), &ia_addr, 8, NULL);
-        wr(pid, data + __builtin_offsetof(struct alloc_shared, init_array_count), &ia_count, 8, NULL);
+        if (wr(pid, data + __builtin_offsetof(struct alloc_shared, init_array_addr), &ia_addr, 8, NULL) != 0 ||
+            wr(pid, data + __builtin_offsetof(struct alloc_shared, init_array_count), &ia_count, 8, NULL) != 0) {
+            /* the thread would skip the module's static constructors and module_start would run on half-made statics */
+            out("ABORT: could not write the init_array fields into the game; module_start NOT called\n");
+#if G6_INPROC_LOAD
+            free(img);
+#endif
+            goto restore;
+        }
         out("  init_array: %lu entries at %#lx\n", (unsigned long)ia_count, (unsigned long)ia_addr);
     }
 
@@ -900,13 +907,30 @@ dyn_done:
     }
 #endif
 
-    /* ---- permissions: whole-region RWX (data writable AND executable, for the driver's globals) ---- */
+    /* ---- permissions: whole-region RWX (data writable AND executable, for the driver's globals) ----
+     * kernel_mprotect (SDK: kernel_set_vmem_protection) finds the region by walking the game's vm-map tree
+     * from outside, without the map lock. While the game maps or unmaps memory that walk can miss and
+     * return -1. F2b run 12-04: the first such failure in 11 loads, and module_start was then called on
+     * pages that were still RW only, so the game crashed. Retry, read the protection back, and never call
+     * module_start on a region that is not executable: abort the same way as a bad image instead. */
     {
-        const int mp = kernel_mprotect(pid, (intptr_t)ldbase, total_size, PROT_READ | PROT_WRITE | PROT_EXEC);
-        out("  mprotect whole region %#lx..%#lx RWX -> %d\n", (unsigned long)ldbase,
-            (unsigned long)(ldbase + total_size), mp);
-        if (mp != 0)
-            out("  WARNING: whole-region mprotect failed\n");
+        const int want = PROT_READ | PROT_WRITE | PROT_EXEC;
+        int mp = -1, now = -1, tries = 0, ok = 0;
+        for (tries = 1; tries <= 50 && !ok; tries++) {
+            mp = kernel_mprotect(pid, (intptr_t)ldbase, total_size, want);
+            now = kernel_get_vmem_protection(pid, (intptr_t)ldbase, total_size);
+            ok = mp == 0 && now >= 0 && (now & want) == want;
+            if (!ok)
+                sleep_ms(20);
+        }
+        tries--;
+        out("  mprotect whole region %#lx..%#lx RWX -> %d (protection read back %d, %d tr%s)\n",
+            (unsigned long)ldbase, (unsigned long)(ldbase + total_size), mp, now, tries, tries == 1 ? "y" : "ies");
+        if (!ok) {
+            out("ABORT: the module region could not be made executable (%d tries); module_start NOT called, "
+                "the game keeps running without the module\n", tries);
+            goto restore;
+        }
     }
 
 #if RUN_ENTRY
