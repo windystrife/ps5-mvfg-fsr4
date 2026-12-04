@@ -1,0 +1,19 @@
+#version 460
+// F1b: shared memory and barrier as the head kernel's colour tile uses them (vec4 T[484], 8 x 8 lanes, 8 fills).
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, std430) writeonly buffer O { vec4 o[]; };
+shared vec4 T[22 * 22];
+void main()
+{
+    const uint li = gl_LocalInvocationIndex;
+    const uint g = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    [[unroll]] for (int it = 0; it < 8; ++it) {
+        const uint k = li + 64u * uint(it);
+        if (k < 484u)
+            T[k] = vec4(float(k), float(g), float(k) * 0.25, 0.0);
+    }
+    barrier();
+    [[unroll]] for (uint j = 0u; j < 4u; ++j)
+        o[(g * 64u + li) * 4u + j] = T[(li * 7u + j * 131u) % 484u];
+}

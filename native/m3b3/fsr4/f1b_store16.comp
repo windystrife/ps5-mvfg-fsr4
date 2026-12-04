@@ -1,0 +1,14 @@
+#version 460
+// F1b: write a buffer of raw rgba16f texels into a storage image with imageStore.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, rgba16f) uniform writeonly image2D I;
+layout(set = 0, binding = 1, std430) readonly buffer S { uint s[]; };
+layout(set = 0, binding = 2, std430) readonly buffer P { uint W, H, mode, pad, ox, oy, n, pad2; };
+void main()
+{
+    const uvec2 p = gl_GlobalInvocationID.xy;
+    if (p.x >= W || p.y >= H)
+        return;
+    const uint i = p.y * W + p.x;
+    imageStore(I, ivec2(p), vec4(unpackHalf2x16(s[2u * i]), unpackHalf2x16(s[2u * i + 1u])));
+}

@@ -1,0 +1,18 @@
+#version 460
+// F1b: the linear sampler on an n x n window at (ox, oy): at each texel centre, and halfway to the next texel in x.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D T;
+layout(set = 0, binding = 1, std430) writeonly buffer O { vec4 o[]; };
+layout(set = 0, binding = 2, std430) readonly buffer P { uint W, H, mode, pad, ox, oy, n, pad2; };
+layout(set = 0, binding = 3) uniform sampler L;
+void main()
+{
+    const uvec2 q = gl_GlobalInvocationID.xy;
+    if (q.x >= n || q.y >= n)
+        return;
+    const vec2 p = vec2(q + uvec2(ox, oy));
+    const vec2 inv = 1.0 / vec2(W, H);
+    const uint i = q.y * n + q.x;
+    o[2u * i] = textureLod(sampler2D(T, L), (p + 0.5) * inv, 0.0);
+    o[2u * i + 1u] = textureLod(sampler2D(T, L), (p + vec2(1.0, 0.5)) * inv, 0.0);
+}

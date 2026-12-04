@@ -19,7 +19,10 @@ FMT = {"rgba16f": ("VK_FORMAT_R16G16B16A16_SFLOAT", 8), "rg16f": ("VK_FORMAT_R16
        "rgba32f": ("VK_FORMAT_R32G32B32A32_SFLOAT", 16), "rg32f": ("VK_FORMAT_R32G32_SFLOAT", 8)}
 PS5_DIR = "/data/fsr4/f1/"
 FROM_FILE = {"in/q0/seq_color.bin", "in/q0/seq_velocity.bin", "in/q0/seq_depth.bin"}
-DUMP = {"st/S3_stuq_out.bin": "out.bin"}
+DUMP_DIR = "/data/fsr4/f1b/"  # F1b: what the chain writes, read back after the first run
+DUMP = {"st/S3_stuq_out.bin": "c_out.bin", "st/S3_stuq_reproj.bin": "c_reproj.bin",
+        "st/S3_stuq_history.bin": "c_history.bin", "st/S3_stuq_recurrent.bin": "c_recurrent.bin"}
+F1B_TESTS = ("fetch", "store16", "store8", "sample", "quad", "lds", "ubo")
 USE = {"ssbo": 1, "ubo": 2, "simg": 4, "tex": 8, "samp": 16}
 
 
@@ -167,6 +170,8 @@ def main():
          "#pragma once", ""]
     for name in ("num16", "tput16", "tput32"):
         o.append(c_words("f1_toy_%s" % name, words(os.path.join(toy, "f1_%s.spv" % name))))
+    for name in F1B_TESTS:  # F1b: the image, subgroup, shared-memory and UBO checks
+        o.append(c_words("f1b_spv_%s" % name, words(os.path.join(toy, "f1b_%s.spv" % name))))
     for p in spv_names:
         o.append(c_words(spvs[p], words(os.path.join(run, p))))
     for name, data in blobs:
@@ -179,7 +184,7 @@ def main():
         init = {"none": "F1I_NONE", "zero": "F1I_ZERO", "embed": "F1I_EMBED", "file": "F1I_FILE"}[r["init"]]
         fmt = FMT[r["fmt"]][0] if r["fmt"] else "VK_FORMAT_UNDEFINED"
         path = '"%s%s"' % (PS5_DIR, os.path.basename(t)) if r["init"] == "file" else "nullptr"
-        dump = '"%s%s"' % (PS5_DIR, DUMP[t]) if t in DUMP else "nullptr"
+        dump = '"%s%s"' % (DUMP_DIR, DUMP[t]) if t in DUMP else "nullptr"
         o.append('    {"%s", %s, %s, %du, %du, %du, %s, %uu, %s, %s, %s},' % (
             t, typ, init, r["use"], r["w"], r["h"], fmt, r["bytes"], r.get("blob", "nullptr"), path, dump))
     o.append("};")

@@ -1,0 +1,25 @@
+#version 460
+// F1b: texelFetch every texel of a sampled image and write its raw bits (the upload's own layout) to a buffer.
+// mode 0 rgba16f (2 words), 1 rg16f, 2 r32f, 3 rgba8 (1 word each).
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D T;
+layout(set = 0, binding = 1, std430) writeonly buffer O { uint o[]; };
+layout(set = 0, binding = 2, std430) readonly buffer P { uint W, H, mode, pad, ox, oy, n, pad2; };
+void main()
+{
+    const uvec2 p = gl_GlobalInvocationID.xy;
+    if (p.x >= W || p.y >= H)
+        return;
+    const vec4 v = texelFetch(T, ivec2(p), 0);
+    const uint i = p.y * W + p.x;
+    if (mode == 0u) {
+        o[2u * i] = packHalf2x16(v.xy);
+        o[2u * i + 1u] = packHalf2x16(v.zw);
+    } else if (mode == 1u)
+        o[i] = packHalf2x16(v.xy);
+    else if (mode == 2u)
+        o[i] = floatBitsToUint(v.x);
+    else
+        o[i] = packUnorm4x8(v);
+}

@@ -1,0 +1,32 @@
+#version 460
+// F1b: subgroup facts and the quad operations pre_s5h uses (256 lanes in x, as the pre kernel).
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_quad : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0, std430) writeonly buffer O { uint o[]; };
+void main()
+{
+    const uint li = gl_LocalInvocationIndex;
+    const uint b = 16u * (gl_WorkGroupID.x * 256u + li);
+    o[b + 0u] = gl_SubgroupSize;
+    o[b + 1u] = gl_SubgroupInvocationID;
+    o[b + 2u] = li;
+    o[b + 3u] = subgroupQuadSwapHorizontal(li);
+    o[b + 4u] = subgroupQuadSwapVertical(li);
+    o[b + 5u] = subgroupQuadSwapDiagonal(li);
+    o[b + 6u] = subgroupQuadBroadcast(li, 0u);
+    o[b + 7u] = subgroupQuadBroadcast(li, 1u);
+    o[b + 8u] = subgroupQuadBroadcast(li, 2u);
+    o[b + 9u] = subgroupQuadBroadcast(li, 3u);
+    const f16vec2 h = f16vec2(float16_t(li), -float16_t(li));
+    o[b + 10u] = subgroupQuadSwapHorizontal(packFloat2x16(h));
+    o[b + 11u] = subgroupQuadSwapVertical(packFloat2x16(h));
+    const vec4 v = vec4(float(li), float(li) + 0.5, -float(li), 1.0);
+    const vec4 sh = subgroupQuadSwapHorizontal(v);
+    const vec4 sv = subgroupQuadSwapVertical(v);
+    o[b + 12u] = floatBitsToUint(sh.x);
+    o[b + 13u] = floatBitsToUint(sh.y);
+    o[b + 14u] = floatBitsToUint(sv.z);
+    o[b + 15u] = gl_SubgroupID;
+}

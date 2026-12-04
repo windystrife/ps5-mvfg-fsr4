@@ -1,0 +1,11 @@
+#version 460
+// F1b: copy the chain's 112-byte UBO into a buffer.
+layout(local_size_x = 8) in;
+layout(set = 0, binding = 0, std140) uniform U { uvec4 u[7]; };
+layout(set = 0, binding = 1, std430) writeonly buffer O { uvec4 o[]; };
+void main()
+{
+    const uint i = gl_LocalInvocationIndex;
+    if (i < 7u)
+        o[i] = u[i];
+}

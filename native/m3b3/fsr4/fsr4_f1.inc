@@ -16,7 +16,7 @@
  * The three 1080p inputs are read from /data/fsr4/f1/ (zeros when a file is missing: the timing still holds).
  * Log: /data/ps5-framegen-logs/ps5-fsr4-f1.txt, a line before every step that can hang or crash. */
 
-#define F1_LOG "/data/ps5-framegen-logs/ps5-fsr4-f1.txt"
+#define F1_LOG "/data/ps5-framegen-logs/ps5-fsr4-f1b.txt" /* F1b (fsr4_f1b.inc) */
 #define F1_DIR "/data/fsr4/f1"
 
 enum { F1K_SSBO, F1K_UBO, F1K_SIMG, F1K_TEX, F1K_SAMP };
@@ -62,17 +62,17 @@ static struct
     double ts_ns; /* ns per timestamp tick */
     VkDescriptorPool dpool;
     /* what was made, freed at the end */
-    VkBuffer buf[64];
-    VmaAllocation buf_a[64];
+    VkBuffer buf[96];
+    VmaAllocation buf_a[96];
     int nbuf;
-    VkImage img[32];
-    VmaAllocation img_a[32];
-    VkImageView view[32];
+    VkImage img[48];
+    VmaAllocation img_a[48];
+    VkImageView view[48];
     int nimg;
-    VkPipeline pipe[24];
-    VkPipelineLayout pl[24];
-    VkDescriptorSetLayout dsl[24];
-    VkShaderModule sm[24];
+    VkPipeline pipe[32];
+    VkPipelineLayout pl[32];
+    VkDescriptorSetLayout dsl[32];
+    VkShaderModule sm[32];
     int npipe;
     VkSampler samp;
 } g_f1;
@@ -152,7 +152,7 @@ static uint16_t f1_ftz(uint16_t h) /* a denormal flushed to a signed zero */
 /* ---------------------------------------------------------------- Vulkan helpers */
 static VkBuffer f1_buf(uint32_t bytes, VkBufferUsageFlags usage, void **map)
 {
-    if (g_f1.nbuf == 64)
+    if (g_f1.nbuf == 96)
         return VK_NULL_HANDLE;
     VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bci.size = bytes ? bytes : 16;
@@ -176,7 +176,7 @@ static VkBuffer f1_buf(uint32_t bytes, VkBufferUsageFlags usage, void **map)
 }
 static VkImageView f1_img(uint32_t w, uint32_t h, VkFormat fmt, uint32_t use, VkImage *out)
 {
-    if (g_f1.nimg == 32)
+    if (g_f1.nimg == 48)
         return VK_NULL_HANDLE;
     VkImageCreateInfo ici = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ici.imageType = VK_IMAGE_TYPE_2D;
@@ -263,7 +263,7 @@ static bool f1_submit(const char *what, uint64_t *us)
 }
 static bool f1_pipeline(const char *name, const uint32_t *spv, uint32_t words, const f1_bind *b, uint32_t nb, int *idx)
 {
-    if (g_f1.npipe == 24)
+    if (g_f1.npipe == 32)
         return false;
     const int k = g_f1.npipe;
     VkDescriptorSetLayoutBinding lb[16] = {};
@@ -636,6 +636,8 @@ static bool f1_upload_image(int r, VkImage img, void *stage_map, VkBuffer stage,
         (unsigned long long)us);
     return ok;
 }
+#include "fsr4_f1b.inc"
+
 static void f1_chain(void)
 {
     F1L("4. student chain S3_stuq: %d kernels, %d resources\n", F1_NKERN, F1_NRES);
@@ -664,6 +666,24 @@ static void f1_chain(void)
     VkBuffer stage = f1_buf(stage_bytes, 0, &stage_map);
     if (!stage)
         return;
+    /* F1b: the lavapipe run's region or image beside the GPU's, for the comparisons */
+    void *ref_map = nullptr;
+    VkBuffer refb = f1_buf(stage_bytes, 0, &ref_map);
+    if (!refb)
+        return;
+    int i_scr = -1, i_reproj = -1, i_out = -1;
+    for (int r = 0; r < F1_NRES; r++)
+    {
+        if (!strcmp(f1_res_tab[r].name, "st/S3_stuq.scr"))
+            i_scr = r;
+        else if (!strcmp(f1_res_tab[r].name, "st/S3_stuq_reproj.bin"))
+            i_reproj = r;
+        else if (!strcmp(f1_res_tab[r].name, "st/S3_stuq_out.bin"))
+            i_out = r;
+    }
+    const bool checks = f1b_steps_match() && i_scr >= 0 && i_reproj >= 0 && i_out >= 0;
+    F1L("  F1b per-kernel checks: %s (scratch %d, reproj %d, out %d)\n", checks ? "on" : "OFF (the chain table is not "
+        "the one F1b knows)", i_scr, i_reproj, i_out);
     for (int r = 0; r < F1_NRES; r++)
     {
         const f1_res &R = f1_res_tab[r];
@@ -760,6 +780,13 @@ static void f1_chain(void)
         }
         uint64_t t[2] = {0, 0};
         first[k] = f1_ts(2, t) ? f1_us(t[0], t[1]) : -1.0;
+        if (checks)
+        {
+            f1b_check_region("c", k, (const uint8_t *)rmap[i_scr], ref_map);
+            if (k == 0)
+                f1b_check_image("c pre -> reproj", F1B_REF "r_reproj.bin", F1B_DIR "/c_reproj.bin", ri[i_reproj],
+                                f1_res_tab[i_reproj], stage, stage_map, ref_map);
+        }
     }
     {
         char line[700];
@@ -818,9 +845,24 @@ static void f1_chain(void)
             close(fd);
         }
         const double px = (double)R.w * R.h;
-        F1L("  OUTPUT %s: mean rgba %.4f %.4f %.4f %.4f, %u inf/nan, %u zeros of %u halves -> %s (%lld bytes)\n",
-            R.name, sum[0] / px, sum[1] / px, sum[2] / px, sum[3] / px, bad, zero, n, R.dump, (long long)wrote);
+        if (R.fmt == VK_FORMAT_R8G8B8A8_UNORM)
+            F1L("  OUTPUT %s (rgba8) -> %s (%lld bytes)\n", R.name, R.dump, (long long)wrote);
+        else
+            F1L("  OUTPUT %s: mean rgba %.4f %.4f %.4f %.4f, %u inf/nan, %u zeros of %u halves -> %s (%lld bytes)\n",
+                R.name, sum[0] / px, sum[1] / px, sum[2] / px, sum[3] / px, bad, zero, n, R.dump, (long long)wrote);
+        if (checks && (r == i_out || !strcmp(R.name, "st/S3_stuq_history.bin")))
+        {
+            const char *ref = r == i_out ? F1B_REF "r_out.bin" : F1B_REF "r_history.bin";
+            if (f1b_read(ref, ref_map, R.bytes))
+                f1b_cmp16(r == i_out ? "c head -> out" : "c head -> history", (const uint16_t *)stage_map,
+                          (const uint16_t *)ref_map, R.bytes / 2u, R.w, 4u);
+            else
+                F1L("    (no reference %s)\n", ref);
+        }
     }
+    if (checks)
+        f1b_isolation(kp, set, (uint8_t *)rmap[i_scr], ri[i_reproj], &f1_res_tab[i_reproj], ri[i_out],
+                      &f1_res_tab[i_out], stage, stage_map, ref_map);
     /* 9 timed runs, one submission each (one long submission would hold the game's frame) */
     double best[F1_NKERN], tot[9];
     for (int k = 0; k < F1_NKERN; k++)
@@ -914,11 +956,11 @@ static void *f1_thread(void *)
     }
     if (r == VK_SUCCESS)
     {
-        VkDescriptorPoolSize ps[5] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 64}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16},
-                                      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 32}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 32},
-                                      {VK_DESCRIPTOR_TYPE_SAMPLER, 8}};
+        VkDescriptorPoolSize ps[5] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 192}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32},
+                                      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 64}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 64},
+                                      {VK_DESCRIPTOR_TYPE_SAMPLER, 16}};
         VkDescriptorPoolCreateInfo dci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        dci.maxSets = 32;
+        dci.maxSets = 80;
         dci.poolSizeCount = 5;
         dci.pPoolSizes = ps;
         r = vkCreateDescriptorPool(g_f1.dev, &dci, nullptr, &g_f1.dpool);
@@ -936,20 +978,12 @@ static void *f1_thread(void *)
     if (r != VK_SUCCESS || !g_f1.q)
         return nullptr;
 
-    F1L("2-3. FP16 toy kernels\n");
-    static const f1_bind b_num[2] = {{0, F1K_SSBO, 0}, {1, F1K_SSBO, 0}}, b_tp[1] = {{0, F1K_SSBO, 0}};
-    int k_num = -1, k16 = -1, k32 = -1;
-    bool ok = f1_pipeline("f1_num16", f1_toy_num16, sizeof(f1_toy_num16) / 4u, b_num, 2, &k_num) &&
-              f1_pipeline("f1_tput16", f1_toy_tput16, sizeof(f1_toy_tput16) / 4u, b_tp, 1, &k16) &&
-              f1_pipeline("f1_tput32", f1_toy_tput32, sizeof(f1_toy_tput32) / 4u, b_tp, 1, &k32);
-    if (ok)
-        ok = f1_numerics(k_num);
-    if (ok)
-        f1_throughput(k16, k32);
-    if (ok)
-        f1_chain();
-    else
-        F1L("toy kernels failed - the chain is not tried\n");
+    /* F1b: the FP16 toys proved their point in F1 (exact, packed); the image/subgroup/shared-memory/UBO checks and
+     * the per-kernel chain comparison run instead */
+    (void)&f1_numerics;
+    (void)&f1_throughput;
+    f1b_tests();
+    f1_chain();
 
     /* give everything back (otherwise the game keeps it unused for the rest of the session) */
     vkDeviceWaitIdle(g_f1.dev);
@@ -969,7 +1003,7 @@ static void *f1_thread(void *)
     }
     for (int i = 0; i < g_f1.nbuf; i++)
         vmaDestroyBuffer(g_f1.va, g_f1.buf[i], g_f1.buf_a[i]);
-    F1L("END: F1 done in %llu s, resources freed. The game keeps running without frame generation.\n",
+    F1L("END: F1b done in %llu s, resources freed. The game keeps running without frame generation.\n",
         (unsigned long long)(TSC_NS(t_start, tsc()) / 1000000000ull));
     return nullptr;
 }
@@ -978,7 +1012,8 @@ static void *f1_thread(void *)
 static int fsr4_f1_start(VkPhysicalDevice pd, VkDevice device, VmaAllocator allocator, uint32_t qf)
 {
     ftrunc(F1_LOG);
-    F1L("F1 (FSR4 fork): FP16 through libpsbc + the student chain off screen. Frame generation is OFF in this build.\n");
+    F1L("F1b (FSR4 fork): why the student chain's output is wrong - image/subgroup/shared-memory/UBO checks, then every "
+        "kernel against lavapipe. Frame generation is OFF in this build.\n");
     g_f1.pd = pd;
     g_f1.dev = device;
     g_f1.va = allocator;
@@ -996,7 +1031,7 @@ static int fsr4_f1_start(VkPhysicalDevice pd, VkDevice device, VmaAllocator allo
         pthread_attr_destroy(&attr);
     }
     F1L("   test thread: stack %p, create %d\n", stk, rc);
-    (void)write_marker(rc == 0 ? "FSR4 F1 test started inside the game (no frame generation)\n"
-                               : "FSR4 F1: the test thread could not start\n");
+    (void)write_marker(rc == 0 ? "FSR4 F1b test started inside the game (no frame generation)\n"
+                               : "FSR4 F1b: the test thread could not start\n");
     return rc == 0 ? 0 : 30;
 }

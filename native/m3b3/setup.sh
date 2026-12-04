@@ -123,6 +123,7 @@ if [ "${G6_FSR4_F1:-0}" = 1 ]; then
     exit 1
   fi
   cp "$M3/fsr4/fsr4_f1.inc" /tmp/fsr4_f1.inc
+  cp "$M3/fsr4/fsr4_f1b.inc" /tmp/fsr4_f1b.inc  # F1b: per-kernel checks, included by fsr4_f1.inc
   cp "$M3/fsr4/fsr4_f1_data.h" /tmp/fsr4_f1_data.h
 fi
 cp "$M3/mvfg.inc" /tmp/mvfg.inc           # motion-vector frame generation (included only with G6_MVFG=1)
