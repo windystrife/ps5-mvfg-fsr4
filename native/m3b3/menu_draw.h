@@ -238,8 +238,13 @@ static const char *const MD_HUD_HELP[4] = {
 static const char *const MD_OUT_HELP[2][2] = {
     {"The game’s own 2560x1440, at the render size below.\nApplies at once (the game resets: a short hitch).",
      "Back to 1440p at the game’s next reset (a moment).\nStays at 4K if the game cannot reset now."},
+#if G6_FSR4_F4 /* F4: 1440 into 4K too (upscale_live.inc, UL_4K_KEEP_IS_1080) */
+    {"The game’s TAA upscales to 3840x2160 from the render\nbelow. 1440P in: the most memory, may crash.",
+     "4K at the game’s next reset (a moment), from the\nrender below. 1440P in: the most memory."}};
+#else
     {"The game’s TAA upscales to 3840x2160 from 1080p or\n720p below. Applies at once. Costs GPU time.",
      "4K at the game’s next reset (a moment). The render\ngoes to 1080p. Costs GPU time."}};
+#endif
 /* the Output row greyed: Upscaler OFF */
 static const char *const MD_OUT_OFF_HELP =
     "The game’s own 1440p, no upscaling.\nPick GAME TAA for 4K.";

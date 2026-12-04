@@ -73,10 +73,18 @@ enum
     UL_720 = 2
 };
 /* a mode: the render (bits 0-3, UL_KEEP / UL_1080 / UL_720) | UL_OUT4K (4K output). At 4K the render is at
- * most 1080 (UL_KEEP there means 1080): 1440 into 4K was never run (memory) and is not offered. */
+ * most 1080 (UL_KEEP there means 1080): 1440 into 4K was never run (memory) and is not offered.
+ * FSR4 fork, F4 (G6_FSR4_F4): the owner asked for 1440 into 4K (GAME TAA and FSR4 1440p -> 4K, to compare with
+ * 1080p -> 4K), so there UL_KEEP at 4K keeps the launch render (2560x1440 into 3840x2160). The heaviest mode for the
+ * game's memory: the menu's Output help says so. */
 #define UL_OUT4K 0x10u
-static const char *const UL_NAMES[6] = {"as launched",        "1080 (render 1/2)",        "720 (render 1/3)",
-                                        "4K output, 1080 in", "4K output, 1080 (render 1/2)", "4K output, 720 (render 1/3)"};
+#define UL_4K_KEEP_IS_1080 (!G6_FSR4_F4)
+static const char *const UL_NAMES[6] = {"as launched",
+                                        "1080 (render 1/2)",
+                                        "720 (render 1/3)",
+                                        UL_4K_KEEP_IS_1080 ? "4K output, 1080 in" : "4K output, 1440 in (as launched)",
+                                        "4K output, 1080 (render 1/2)",
+                                        "4K output, 720 (render 1/3)"};
 static inline const char *ul_name(uint32_t m)
 {
     const uint32_t r = m & 0xfu;
@@ -144,8 +152,8 @@ static void ul_slot10_hook(uint64_t self)
     const uint32_t m = g_ul_applied;
     const bool out4k = (m & UL_OUT4K) != 0 && g_ul_out_ok;
     uint32_t r = m & 0xfu;
-    if (out4k && r == UL_KEEP)
-        r = UL_1080; /* 4K: at most 1080 in */
+    if (UL_4K_KEEP_IS_1080 && out4k && r == UL_KEEP)
+        r = UL_1080; /* 4K: at most 1080 in (F4: 1440 in, the launch render) */
     if (r != UL_KEEP && r <= UL_720 && mv_plausible(self) && UL_RENDER_BITS[r] <= g_ul_boot_s90)
         *(volatile uint32_t *)(uintptr_t)(self + 0x90) = UL_RENDER_BITS[r];
     if (out4k && mv_plausible(self)) /* the original stored the game's own 2/3: the post chain at the display's 3840 */
@@ -213,8 +221,8 @@ static uint32_t ul_switch_mode(void)
 {
     uint32_t r = sw_on(UL_FLAG_720) ? UL_720 : sw_on(UL_FLAG_1080) ? UL_1080 : UL_KEEP;
     const bool out4k = g_ul_out_ok && sw_on(UL_FLAG_OUT4K);
-    if (out4k && r == UL_KEEP)
-        r = UL_1080; /* 4K: 1080 in either way - one mode for the same images (no reset for nothing) */
+    if (UL_4K_KEEP_IS_1080 && out4k && r == UL_KEEP)
+        r = UL_1080; /* 4K: 1080 in either way (F4: 1440 in, the launch render) - one mode for the same images (no reset for nothing) */
     return r | (out4k ? UL_OUT4K : 0u);
 }
 

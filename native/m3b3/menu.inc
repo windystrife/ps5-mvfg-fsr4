@@ -887,6 +887,8 @@ static int menu_render_launch_top(void)
 static int menu_render_top(void)
 {
     const int top = menu_render_launch_top();
+    if (G6_FSR4_F4) /* F4: 1440 into 4K is offered too (upscale_live.inc, UL_4K_KEEP_IS_1080) */
+        return top;
     return top == 0 && MENU_UPS_LIVE(g_ival[IT_UPSCALER]) && menu_out_live() && g_out_pick == OUT_4K ? 1 : top;
 }
 /* the render and output picks -> the switches (upscale_live.inc applies them only with GAME TAA; kept while OFF, so

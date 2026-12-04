@@ -149,7 +149,7 @@ static struct
     VmaAllocation scratch_a, wbuf_a[F4_NW], ubo_a[F4_RING];
     void *ubo_map[F4_RING];
     VkDescriptorSet set_mid[F4_KERNELS], set_slot[F4_RING][3], set_expa; /* per block: pre, head, exposure step 2 */
-    uint64_t bytes, drain_t0;
+    uint64_t bytes, drain_t0, drain_calls;
     uint32_t build_id, fence_val;
     uint64_t next_call;
     /* the last descriptors seen, by apply call (the worker's prediction of the next frame's) */
@@ -1207,6 +1207,7 @@ static void f4_tick(void)
                                                   __ATOMIC_ACQUIRE);
             }
             g_f4.drain_t0 = tsc();
+            g_f4.drain_calls = __atomic_load_n(&g_f4c.calls, __ATOMIC_ACQUIRE);
             g_f4.phase = F4P_DRAINING;
             break;
         }
@@ -1220,11 +1221,16 @@ static void f4_tick(void)
         ps5vk_flush_cpu_cache((const void *)f4_marker(), 4);
         const uint64_t last = __atomic_load_n(&g_f4c.last_seq, __ATOMIC_ACQUIRE);
         const bool ran = last == 0 || (int32_t)(*f4_marker() - (uint32_t)last) >= 0;
-        if (ns > 200000000ull && (ran || ns > 3000000000ull))
+        /* not by time alone: a block the GPU has not run yet may still be queued (a pause, rest mode) - freed unseen
+         * only once the game has recorded 30 more frames since, i.e. that block was never submitted */
+        const uint64_t more = __atomic_load_n(&g_f4c.calls, __ATOMIC_ACQUIRE) - g_f4.drain_calls;
+        if (ns > 200000000ull && (ran || (ns > 3000000000ull && more >= 30u)))
         {
             if (!ran)
-                F4L("chain %s: the last inserted block (%llu) did not report after 3 s (marker %u) - freed anyway\n",
-                    f4_var_tab[g_f4.var].name, (unsigned long long)last, (unsigned)*f4_marker());
+                F4L("chain %s: the last inserted block (%llu) did not report after 3 s and %llu more frames (marker "
+                    "%u) - never submitted: freed\n",
+                    f4_var_tab[g_f4.var].name, (unsigned long long)last, (unsigned long long)more,
+                    (unsigned)*f4_marker());
             f4_variant_destroy();
         }
         break;
