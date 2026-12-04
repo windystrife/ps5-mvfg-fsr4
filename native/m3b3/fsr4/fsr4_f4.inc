@@ -1484,8 +1484,14 @@ static void f4_build_step(void)
     __atomic_store_n(&g_f4_jlog_req, g_f4_jlog_req + 1u, __ATOMIC_RELEASE); /* F4e: the jitter's phase, 12 calls */
     __atomic_store_n(&g_f4_cen_req, g_f4_cen_req + 1u, __ATOMIC_RELEASE);   /* F4f: the TAA's census, 8 frames */
     F4L("chain %s (%s): READY, build %u - %.1f MiB of its own (history, reprojected, recurrent, scratch, weights, %u "
-        "UBOs); the output goes straight into the game's TAA image\n",
-        V.name, V.what, g_f4.build_id, (double)g_f4.bytes / 1048576.0, F4_RING);
+        "UBOs); the output goes straight into the game's TAA image%s\n",
+        V.name, V.what, g_f4.build_id, (double)g_f4.bytes / 1048576.0, F4_RING,
+        f4_untrained(V) ? "; NOTE: 3.0x is OUTSIDE the student's trained range (1.333x-2.0x) - expect a weaker picture "
+                          "than at 2.0x; FSR4 FULL has this ratio as its own Ultra Performance"
+                        : "");
+    if (f4_untrained(V))
+        flog("/data/ps5-framegen-logs/ps5-worker.txt",
+             "fsr4 F4g: chain %s (%s) runs OUTSIDE the student's trained range (1.333x-2.0x)\n", V.name, V.what);
     f4_mem_report("after a chain became READY", 0, false); /* F4c: what the game itself holds at this size */
 }
 
@@ -1691,6 +1697,12 @@ static void f4_fill(uint64_t call, const f4_key &K0)
     }
 }
 
+/* F4g: the student (FSR4) was trained for 1.333x-2.0x; a chain of it above 2.0x (720p into 4K, 3.0x) runs, outside
+ * that range - the logs and the menu's pairs line say so. FSR4 FULL is FSR4's own model: 3.0x is its Ultra Performance */
+static inline bool f4_untrained(const f4_variant &V)
+{
+    return V.family == 0 && V.oh > 2u * V.lh;
+}
 /* F4d, for the menu (menu.inc, any thread; the table is constant): is there a chain of `family` (0 FSR4, 1 FSR4 FULL,
  * -1 either) for this size pair */
 static bool f4_has_pair(int family, uint32_t lw, uint32_t lh, uint32_t ow, uint32_t oh)
@@ -1716,21 +1728,25 @@ static const char *f4_pairs_text(int family, uint32_t out_h)
     char t[96];
     int n = snprintf(t, sizeof(t), "%s:", f ? "FSR4 FULL" : "FSR4");
     uint32_t last_lh = 0;
-    for (int k = 0; k < F4_NVAR && n < (int)sizeof(t) - 24; k++)
+    bool star = false;
+    for (int k = 0; k < F4_NVAR && n < (int)sizeof(t) - 48; k++)
     {
         uint32_t lh = UINT32_MAX;
+        int at = -1;
         for (int v = 0; v < F4_NVAR; v++)
             if (f4_var_tab[v].family == f && f4_var_tab[v].oh == oh && f4_var_tab[v].lh > last_lh && f4_var_tab[v].lh < lh)
-                lh = f4_var_tab[v].lh;
+                lh = f4_var_tab[v].lh, at = v;
         if (lh == UINT32_MAX)
             break;
-        n += snprintf(t + n, sizeof(t) - (size_t)n, "%s%u", last_lh ? "/" : " ", lh);
+        const bool un = f4_untrained(f4_var_tab[at]); /* "720*": above the student's trained 2.0x */
+        star = star || un;
+        n += snprintf(t + n, sizeof(t) - (size_t)n, "%s%u%s", last_lh ? "/" : " ", lh, un ? "*" : "");
         last_lh = lh;
     }
     if (!last_lh)
         snprintf(t + n, sizeof(t) - (size_t)n, " no chain into %s.", o ? "4K" : "1440p");
     else
-        snprintf(t + n, sizeof(t) - (size_t)n, "p → %s.", o ? "4K" : "1440p");
+        snprintf(t + n, sizeof(t) - (size_t)n, "p → %s.%s", o ? "4K" : "1440p", star ? " *beyond its training." : "");
     memcpy(text[f][o], t, sizeof(t));
     __atomic_store_n(&done[f][o], 1, __ATOMIC_RELEASE);
     return text[f][o];
@@ -1801,8 +1817,9 @@ static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
                 if (f4_w_used(V, i))
                     one[v] += f4_w_tab[i].bytes + 0x10000u;
             g_f4.left_out[v] = V.family == 1 && ((one[v] + margin + 0x1fffffull) & ~0x1fffffull) > cap;
-            F4L("  chain %-8s (%s, %s): %d kernels, needs %.1f MiB%s\n", V.name, V.family ? "FSR4 FULL" : "FSR4", V.what, V.nk,
-                (double)one[v] / 1048576.0, g_f4.left_out[v] ? " - LEFT OUT: over the 400 MiB the reservation may take" : "");
+            F4L("  chain %-8s (%s, %s): %d kernels, needs %.1f MiB%s%s\n", V.name, V.family ? "FSR4 FULL" : "FSR4", V.what, V.nk,
+                (double)one[v] / 1048576.0, g_f4.left_out[v] ? " - LEFT OUT: over the 400 MiB the reservation may take" : "",
+                f4_untrained(V) ? " - outside the student's trained range (1.333x-2.0x)" : "");
             if (!g_f4.left_out[v])
                 need = one[v] > need ? one[v] : need;
         }

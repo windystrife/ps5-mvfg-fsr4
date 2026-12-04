@@ -3,7 +3,8 @@
 ps5-fsr4-lite/p2/ps5/make_ps5_bench.py (CHAINS: ConvNeXt W2, FasterNet g0L, conv2s2 g0L, post g0Ld, pre g5h), as
 size pairs: 1920x1080 -> 2560x1440 (P5h_q: exactly the bench's fp16P5hq, measured on the console), 1920x1080 ->
 3840x2160 (P5h_4), 2560x1440 -> 3840x2160 (P5h_4q), and (F4d) 2240x1260 / 2112x1188 / 1984x1116 -> 2560x1440
-(P5h_60 / P5h_55 / P5h_52: the game's launch render profiles), and (F4g) 1280x720 -> 2560x1440 (P5h_33).
+(P5h_60 / P5h_55 / P5h_52: the game's launch render profiles), and (F4g) 1280x720 -> 2560x1440 (P5h_33) and
+-> 3840x2160 (P5h_4u).
 
 All three use the passes_2160 kernels: their tensors are laid out for a 3840x2160 output (scratch 82,944,000 bytes),
 and the FSR4 runtime dispatches them over the output's region only - 2/3 of the grid at 1440p (the bench), all of it at
@@ -42,7 +43,9 @@ PAIRS = (('P5h_q', 2560, 1440, 1920, 1080, 2.0 / 3.0),
          ('P5h_55', 2560, 1440, 2112, 1188, 2.0 / 3.0),
          ('P5h_52', 2560, 1440, 1984, 1116, 2.0 / 3.0),
          # F4g: 1280x720 in (the launch value PERF 720P, or the live Render row's 720P) -> 1440p, 2.0x. As P5h_q
-         ('P5h_33', 2560, 1440, 1280, 720, 2.0 / 3.0))
+         ('P5h_33', 2560, 1440, 1280, 720, 2.0 / 3.0),
+         # ... and -> 4K, 3.0x (FSR4's own Ultra Performance ratio). As P5h_4 / P5h_4q: all of the 4K grid
+         ('P5h_4u', 3840, 2160, 1280, 720, 1.0))
 
 
 def post_keep_alpha(post, out):
