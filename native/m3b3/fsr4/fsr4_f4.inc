@@ -17,6 +17,13 @@
  * holds memory; FSR4 <-> FSR4 FULL frees one and builds the other (GAME TAA shows for those seconds). And a test
  * switch, /data/ps5-fg-fsr4-jitflip (menu: FSR4 jitter FLIPPED): the jitter negated in the UBO, for both families.
  *
+ * F4d: both families also for the game's LAUNCH render profiles (Game patches > Launch resolution: BALANCED 2240x1260,
+ * FAST 2112x1188, PERF 1984x1116, each into 2560x1440; the game then renders that size from boot and no live render
+ * switch - no reset of the game's - is needed). They are the 1080p -> 1440p kernels as they are: the render size
+ * reaches a chain through its UBO and the game's descriptors only, so all pairs of a family with the same output
+ * share kernels, images and scratch. The negated jitter is now the default (the owner's eye on the console: clearly
+ * less ghosting and flicker); the test row has four values (F4_FLAG_JIT_*).
+ *
  * Three chains a family, by the live (render, output) pair: 1920x1080 -> 2560x1440 (S3_stuq), 1920x1080 -> 3840x2160
  * (S3_stu4) and 2560x1440 -> 3840x2160 (S3_stu4q; today's live upscaler switch renders 1080p or 720p at a 4K output,
  * upscale_live.inc's ul_switch_mode, so this pair only shows up once that offers 1440p). Any other pair: nothing is
@@ -50,7 +57,12 @@
 #define F4_STATUS "/data/ps5-fg-status.txt"
 #define F4_FLAG "/data/ps5-fg-upscaler-fsr4" /* the menu's Upscaler row: FSR4 (with /data/ps5-fg-upscaler-taa) */
 #define F4_FLAG_FULL "/data/ps5-fg-upscaler-fsr4full" /* F4c: FSR4 FULL, the teacher chain (with ...-upscaler-taa) */
-#define F4_FLAG_JITFLIP "/data/ps5-fg-fsr4-jitflip"   /* F4c test: both jitter components negated in the UBO */
+/* F4d: the jitter's sign in the UBO. No switch: BOTH components negated (the default since F4d). The three switches,
+ * the first one found: as the game holds it / only x negated / only y negated. F4c's /data/ps5-fg-fsr4-jitflip may
+ * still be on a console: it is not read any more and changes nothing. */
+#define F4_FLAG_JIT_GAME "/data/ps5-fg-fsr4-jit-game"
+#define F4_FLAG_JIT_X "/data/ps5-fg-fsr4-jit-x"
+#define F4_FLAG_JIT_Y "/data/ps5-fg-fsr4-jit-y"
 #define F4_FLAG_NOTS "/data/ps5-fsr4-nots"   /* no GPU timestamps around the block */
 #define F4L(...) flog(F4_LOG, __VA_ARGS__)
 #define F4_RING 8u
@@ -166,7 +178,7 @@ static struct
     /* the last descriptors seen, by apply call (the worker's prediction of the next frame's) */
     f4_key hk[4];
     uint64_t hk_call[4];
-    bool said_key, said_barriers, said_first;
+    bool said_key, said_barriers, said_first, said_profile;
     /* F4b: the memory reserved at module start (one block, every chain's images and buffers are cut from it) */
     VmaPool pool;
     uint64_t pool_bytes, last_want;
@@ -175,7 +187,9 @@ static struct
 
 static f4_slot g_f4_slots[F4_RING];
 static volatile int g_f4_flag = 0;      /* the worker's poll: 0 no FSR4, 1 FSR4 (the student), 2 FSR4 FULL (the teacher) */
-static volatile int g_f4_jitflip = 0;   /* F4c test: the jitter negated (F4_FLAG_JITFLIP) */
+static volatile int g_f4_jitmode = 0;   /* F4d: 0 both negated (default), 1 as the game holds it, 2 x negated, 3 y negated */
+static const char *const k_f4_jitname[4] = {"BOTH FLIPPED (the default)", "GAME: as the game holds it", "X FLIPPED",
+                                            "Y FLIPPED"};
 static volatile uint32_t g_f4_jit[2] = {0u, 0u}; /* the jitter last written into a UBO (float bits), for the log */
 static volatile int g_f4_live_var = -1; /* the chain whose blocks the render thread may insert */
 static volatile int g_f4_layout = 0;    /* the game's command buffer: 0 not checked yet, 1 as expected, -1 not: off */
@@ -360,11 +374,12 @@ static void f4_apply_after(uint64_t a, uint64_t b, bool inputs_ok, bool cut)
         float jx, jy;
         memcpy(&jx, &jb[0], 4);
         memcpy(&jy, &jb[1], 4);
-        /* F4c test (menu: FSR4 jitter FLIPPED): both components negated - the sign the chains expect was never
-         * checked against this game's */
-        const float jsign = __atomic_load_n(&g_f4_jitflip, __ATOMIC_ACQUIRE) ? -1.0f : 1.0f;
-        const float jxu = (jx == jx && jx > -1.0f && jx < 1.0f) ? jsign * jx : 0.0f;
-        const float jyu = (jy == jy && jy > -1.0f && jy < 1.0f) ? jsign * jy : 0.0f;
+        /* F4d: both components negated by default (F4c's test on the console: clearly less ghosting and flicker than
+         * the game's own sign); the menu's FSR4 jitter row picks the game's sign or one axis, to confirm each */
+        const int jmode = __atomic_load_n(&g_f4_jitmode, __ATOMIC_ACQUIRE);
+        const float jsx = (jmode == 0 || jmode == 2) ? -1.0f : 1.0f, jsy = (jmode == 0 || jmode == 3) ? -1.0f : 1.0f;
+        const float jxu = (jx == jx && jx > -1.0f && jx < 1.0f) ? jsx * jx : 0.0f;
+        const float jyu = (jy == jy && jy > -1.0f && jy < 1.0f) ? jsy * jy : 0.0f;
         {
             uint32_t jb2[2];
             memcpy(&jb2[0], &jxu, 4);
@@ -1251,6 +1266,83 @@ static void f4_fill(uint64_t call, const f4_key &K0)
     }
 }
 
+/* F4d, for the menu (menu.inc, any thread; the table is constant): is there a chain of `family` (0 FSR4, 1 FSR4 FULL,
+ * -1 either) for this size pair */
+static bool f4_has_pair(int family, uint32_t lw, uint32_t lh, uint32_t ow, uint32_t oh)
+{
+    for (int v = 0; v < F4_NVAR; v++)
+        if ((family < 0 || f4_var_tab[v].family == family) && f4_var_tab[v].lw == lw && f4_var_tab[v].lh == lh &&
+            f4_var_tab[v].ow == ow && f4_var_tab[v].oh == oh && !g_f4.left_out[v])
+            return true;
+    return false;
+}
+/* ... and the family's pairs as one help line, from the table: "FSR4: 1080/1116/1188/1260p→1440p, 1080/1440p→4K."
+ * (each output with its render heights, rising). Written once per family; the same bytes whoever writes them. */
+static const char *f4_pairs_text(int family)
+{
+    static char text[2][160];
+    static volatile int done[2] = {0, 0};
+    const int f = family ? 1 : 0;
+    if (__atomic_load_n(&done[f], __ATOMIC_ACQUIRE))
+        return text[f];
+    char t[160];
+    int n = snprintf(t, sizeof(t), "%s:", f ? "FSR4 FULL" : "FSR4");
+    uint32_t last_oh = 0;
+    for (int pass = 0; pass < 8 && n < (int)sizeof(t) - 24; pass++)
+    {
+        /* the next output height up */
+        uint32_t oh = UINT32_MAX;
+        for (int v = 0; v < F4_NVAR; v++)
+            if (f4_var_tab[v].family == f && f4_var_tab[v].oh > last_oh && f4_var_tab[v].oh < oh)
+                oh = f4_var_tab[v].oh;
+        if (oh == UINT32_MAX)
+            break;
+        n += snprintf(t + n, sizeof(t) - (size_t)n, "%s", last_oh ? ", " : " ");
+        uint32_t last_lh = 0;
+        for (int k = 0; k < F4_NVAR && n < (int)sizeof(t) - 24; k++)
+        {
+            uint32_t lh = UINT32_MAX;
+            for (int v = 0; v < F4_NVAR; v++)
+                if (f4_var_tab[v].family == f && f4_var_tab[v].oh == oh && f4_var_tab[v].lh > last_lh && f4_var_tab[v].lh < lh)
+                    lh = f4_var_tab[v].lh;
+            if (lh == UINT32_MAX)
+                break;
+            n += snprintf(t + n, sizeof(t) - (size_t)n, "%s%u", last_lh ? "/" : "", lh);
+            last_lh = lh;
+        }
+        if (oh == 2160u)
+            n += snprintf(t + n, sizeof(t) - (size_t)n, "p→4K");
+        else
+            n += snprintf(t + n, sizeof(t) - (size_t)n, "p→%up", oh);
+        last_oh = oh;
+    }
+    snprintf(t + n, sizeof(t) - (size_t)n, ".");
+    memcpy(text[f], t, sizeof(t));
+    __atomic_store_n(&done[f], 1, __ATOMIC_RELEASE);
+    return text[f];
+}
+/* F4d: the render the game runs at = the launch profile it was patched with (native/one/patches.inc gp_res_profile),
+ * unless the live render switch changed it since */
+static void f4_log_profile(const char *when, uint32_t lw, uint32_t lh, uint32_t ow, uint32_t oh)
+{
+    const char *const prof = lw == 2560u && lh == 1440u   ? "QUALITY 1440P (the game's own)"
+                             : lw == 2240u && lh == 1260u ? "BALANCED 1260P"
+                             : lw == 2112u && lh == 1188u ? "FAST 1188P"
+                             : lw == 1984u && lh == 1116u ? "PERF 1116P"
+                                                          : "none of the four launch profiles";
+    char s[400];
+    snprintf(s, sizeof(s),
+             "launch profile (%s): the game renders %ux%u, its upscaler's output is %ux%u - %s; launched at a render "
+             "height of %u; chains for this pair: FSR4 %s, FSR4 FULL %s%s",
+             when, lw, lh, ow, oh, prof, g_ul_boot_rh, f4_has_pair(0, lw, lh, ow, oh) ? "yes" : "NO",
+             f4_has_pair(1, lw, lh, ow, oh) ? "yes" : "NO",
+             lw == ow && lh == oh ? " (render = output: nothing to upscale; pick a Launch resolution below QUALITY and "
+                                    "restart, or the live render row)"
+                                  : "");
+    F4L("%s\n", s);
+    flog("/data/ps5-framegen-logs/ps5-worker.txt", "fsr4 F4d: %s\n", s);
+}
+
 /* module_start: the device and the allocator are left here, and (F4b) FSR4's memory is reserved; the rest is made when
  * FSR4 is first picked */
 static void *f4_status_thread(void *);
@@ -1266,7 +1358,7 @@ static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
         if (fd >= 0)
             close(fd);
     }
-    F4L("F4b (FSR4 fork) F4c: module start; student weights: %s; teacher: %s\n", F4_WEIGHTS, F4_TEACHER);
+    F4L("F4b (FSR4 fork) F4d: module start; student weights: %s; teacher: %s\n", F4_WEIGHTS, F4_TEACHER);
     f4_mem_report("module start, before FSR4's reservation", 0, true);
     /* F4b: FSR4's memory NOW, while the kernel still has it (on the console every chain failed for memory when it was
      * asked for at the first pick, after the game's resets): one block for the largest chain - both its output-size
@@ -1323,6 +1415,19 @@ static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
             f4_mem_report("after FSR4's reservation", 0, true);
         }
     }
+    /* F4d: which launch profile runs - the sizes the game's upscaler holds now (as the menu reads them); if it is not
+     * sized yet, f4_tick says it at the first upscaler call */
+    if (mv_plausible(MV_OBJ_FALLBACK))
+    {
+        const uint32_t z[4] = {ul_ld32(MV_OBJ_FALLBACK, 0x44), ul_ld32(MV_OBJ_FALLBACK, 0x48), ul_ld32(MV_OBJ_FALLBACK, 0x4c),
+                               ul_ld32(MV_OBJ_FALLBACK, 0x50)};
+        if (z[0] >= 180u && z[0] <= 7680u && z[1] >= 180u && z[1] <= 7680u && z[2] >= 180u && z[2] <= 7680u && z[3] >= 180u &&
+            z[3] <= 7680u)
+        {
+            f4_log_profile("module start", z[0], z[1], z[2], z[3]);
+            g_f4.said_profile = true;
+        }
+    }
     g_f4.deferred = true;
     pthread_attr_t attr;
     pthread_t th = {};
@@ -1345,7 +1450,8 @@ static void f4_poll(void)
 {
     const bool taa = sw_on(UL_FLAG_TAA);
     __atomic_store_n(&g_f4_flag, !taa ? 0 : sw_on(F4_FLAG_FULL) ? 2 : sw_on(F4_FLAG) ? 1 : 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_f4_jitflip, sw_on(F4_FLAG_JITFLIP) ? 1 : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_f4_jitmode, sw_on(F4_FLAG_JIT_GAME) ? 1 : sw_on(F4_FLAG_JIT_X) ? 2 : sw_on(F4_FLAG_JIT_Y) ? 3 : 0,
+                     __ATOMIC_RELEASE);
     __atomic_store_n(&g_f4_nots, sw_on(F4_FLAG_NOTS) ? 1 : 0, __ATOMIC_RELEASE);
 }
 /* every loop of the frame worker: one slow step at the most, then this frame's blocks */
@@ -1368,6 +1474,11 @@ static void f4_tick(void)
     f4_key K;
     uint64_t call = 0, t = 0;
     const bool have = f4_pub_read(&K, &call, &t) && TSC_NS(t, tsc()) < 1000000000ull;
+    if (have && !g_f4.said_profile)
+    {
+        g_f4.said_profile = true;
+        f4_log_profile("the first upscaler call", K.lw, K.lh, K.ow, K.oh);
+    }
     if (have && g_f4.hk_call[call & 3u] != call)
     {
         g_f4.hk[call & 3u] = K;
@@ -1552,7 +1663,7 @@ static void *f4_status_thread(void *)
             (unsigned long long)g_f4c.rebuilds, (unsigned long long)g_f4c.words, ms_n ? "" : "(no timestamps) ",
             ms_n ? ms_min : 0.0, ms_n ? ms_sum / ms_n : 0.0, ms_n, (unsigned)*f4_marker(),
             (unsigned long long)g_f4c.last_seq, (unsigned)*f4_fence(), g_f4.fence_val, (double)jlog[0], (double)jlog[1],
-            __atomic_load_n(&g_f4_jitflip, __ATOMIC_ACQUIRE) ? "FLIPPED" : "as the game holds it");
+            k_f4_jitname[__atomic_load_n(&g_f4_jitmode, __ATOMIC_ACQUIRE) & 3]);
         memcpy(c0, c1, sizeof(c0));
     }
     return nullptr;

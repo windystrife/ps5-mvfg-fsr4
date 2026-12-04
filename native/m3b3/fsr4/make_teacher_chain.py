@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """F4c (FSR4 fork): the TEACHER chain's job lines and files for gen_f4_h.py - FSR4-Lite FP16, chain fp16P5h of
 ps5-fsr4-lite/p2/ps5/make_ps5_bench.py (CHAINS: ConvNeXt W2, FasterNet g0L, conv2s2 g0L, post g0Ld, pre g5h), as
-three size pairs: 1920x1080 -> 2560x1440 (P5h_q: exactly the bench's fp16P5hq, measured on the console), 1920x1080 ->
-3840x2160 (P5h_4) and 2560x1440 -> 3840x2160 (P5h_4q).
+size pairs: 1920x1080 -> 2560x1440 (P5h_q: exactly the bench's fp16P5hq, measured on the console), 1920x1080 ->
+3840x2160 (P5h_4), 2560x1440 -> 3840x2160 (P5h_4q), and (F4d) 2240x1260 / 2112x1188 / 1984x1116 -> 2560x1440
+(P5h_60 / P5h_55 / P5h_52: the game's launch render profiles).
 
 All three use the passes_2160 kernels: their tensors are laid out for a 3840x2160 output (scratch 82,944,000 bytes),
 and the FSR4 runtime dispatches them over the output's region only - 2/3 of the grid at 1440p (the bench), all of it at
@@ -24,7 +25,13 @@ BASE = 'fp16P5h'
 # name, output, render, the share of the 4K grid the passes run over
 PAIRS = (('P5h_q', 2560, 1440, 1920, 1080, 2.0 / 3.0),
          ('P5h_4', 3840, 2160, 1920, 1080, 1.0),
-         ('P5h_4q', 3840, 2160, 2560, 1440, 1.0))
+         ('P5h_4q', 3840, 2160, 2560, 1440, 1.0),
+         # F4d: 1440p output from the game's launch render profiles (native/one/patches.inc gp_res_profile: BALANCED,
+         # FAST, PERF). The same kernels and grids as P5h_q: the render size reaches pre / post through the UBO
+         # (width_lr, height_lr, the scales) and the descriptors only
+         ('P5h_60', 2560, 1440, 2240, 1260, 2.0 / 3.0),
+         ('P5h_55', 2560, 1440, 2112, 1188, 2.0 / 3.0),
+         ('P5h_52', 2560, 1440, 1984, 1116, 2.0 / 3.0))
 
 
 def main():

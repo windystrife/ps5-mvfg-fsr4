@@ -71,7 +71,8 @@ enum
     IT_UPSCALE, /* the main page: -> the upscaling page */
     IT_UPSCALER, /* upscaling: the upscaler the game uses (MD_UPS_*) */
     IT_ANTILAG,  /* tuning: Anti-Lag 2-style pre-input pacer (/data/ps5-fg-antilag) */
-    IT_F4JIT,    /* upscaling, F4 builds only: FSR4's jitter as the game holds it / negated (/data/ps5-fg-fsr4-jitflip) */
+    IT_F4JIT,    /* upscaling, F4 builds only: the sign of FSR4's jitter - both negated (default) / the game's / x / y
+                  * (/data/ps5-fg-fsr4-jit-game, -jit-x, -jit-y) */
     IT_COUNT
 };
 /* the rows' values (a row's last name, past the ones a press steps through, is shown only: switches set by hand that
@@ -153,7 +154,7 @@ static const char *const MD_UPS_NAMES[UPS_COUNT] = {"OFF", "GAME TAA", "FSR4", "
 static const char *const MD_UPS_HELP[UPS_COUNT] = {
     "The game’s upscaler as shipped, nothing changed in it.\nEvery launch starts here (native 1440p).",
     "The game’s own TAA upscales from the render resolution\nbelow, until the game closes. OFF: native at once.",
-    "FSR4 (student) over GAME TAA. Pairs: 1080p → 1440p,\n1080p → 4K, 1440p → 4K. Any other: GAME TAA shows.",
+    "FSR4 (student) over GAME TAA: 1080p / 1116p / 1188p /\n1260p → 1440p, 1080p / 1440p → 4K. Else GAME TAA shows.",
     "FSR4 FULL (teacher, FP16): the full network, more GPU\ntime. Same pairs as FSR4. Any other: GAME TAA shows.",
     "PSSR, kept on this PS5 Pro (/data/ps5-fg-keep-pssr).\nShown only: it cannot be changed here."};
 /* OFF picked while a lower render runs and the game's reset did not take the launch render back */
@@ -215,8 +216,8 @@ static const md_item MD_IT[IT_COUNT] = {
     {"✦", "Upscaler", MD_UPS_PICK, {}, ""}, /* values and help: MD_UPS_NAMES / MD_UPS_HELP (md_page_set) */
     {"⚡", "Anti-Lag", 2, {"OFF", "ON"},
      "Paces controller input just before GPU/frame deadlines\n(-11 to -20 ms latency, no FPS drop). Applies at once."},
-    {"≋", "FSR4 jitter", 2, {"GAME", "FLIPPED"},
-     "Test: FLIPPED negates the jitter FSR4 and FSR4 FULL\nare given. Applies at once. GAME: as the game holds it."},
+    {"≋", "FSR4 jitter", 4, {"BOTH FLIPPED", "GAME", "X FLIPPED", "Y FLIPPED"},
+     "Test: the jitter’s sign given to FSR4 / FSR4 FULL. BOTH\nFLIPPED is the default. GAME: the game’s. At once."},
 };
 /* the Render resolution row's values, the highest first: the row starts at the one the game launched with */
 static const char *const MD_RENDER_VALS[3] = {"1440P", "1080P", "720P"};

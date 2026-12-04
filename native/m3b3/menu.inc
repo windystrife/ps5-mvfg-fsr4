@@ -479,6 +479,12 @@ static int g_out_pick = OUT_1440;   /* the Output picked (OUT_1440 / OUT_4K) */
  * out); PSSR, when the game runs it (mvview.inc hooked its apply), is shown only */
 /* GAME TAA's machinery runs (the live render / output rows apply): GAME TAA itself, or FSR4 on top of it (F4) */
 #define MENU_UPS_LIVE(v) ((v) == UPS_TAA || (v) == UPS_FSR4 || (v) == UPS_FSR4FULL)
+#if G6_FSR4_F4
+/* fsr4/fsr4_f4.inc (below in this file's unit): the chains there are, from its table */
+static bool f4_has_pair(int family, uint32_t lw, uint32_t lh, uint32_t ow, uint32_t oh);
+static const char *f4_pairs_text(int family);
+#endif
+static bool menu_ups_sizes(uint32_t sz[4]);
 static int menu_upscaler_now(void)
 {
 #if G6_MVVIEW
@@ -523,6 +529,15 @@ static bool menu_upscaler_greyed(void)
         return false;
     if (!menu_ul_ready())
         return true;
+#if G6_FSR4_F4
+    /* F4d: a launch render profile FSR4 has a chain for (BALANCED / FAST / PERF into 1440p): the Upscaler row is open
+     * - GAME TAA only puts the hook in (it passes through: nothing to switch live), FSR4 / FSR4 FULL run on top */
+    {
+        uint32_t sz[4];
+        if (menu_ups_sizes(sz) && f4_has_pair(-1, sz[0], sz[1], sz[2], sz[3]))
+            return false;
+    }
+#endif
     return menu_render_launch_top() < 0 && !menu_out_live();
 #else
     return true;
@@ -573,7 +588,7 @@ static void menu_ups_helps(int ups, bool greyed, const char **ups_help, const ch
     else if (known)
         snprintf(now, sizeof(now), "Now: %ux%u → %ux%u.%s", sz[0], sz[1], sz[2], sz[3],
                  st == 1 ? " Switching..." : "");
-    const char *l1;
+    const char *l1, *l2_over = nullptr;
     if (greyed)
         l1 = menu_ul_ready() ? "Needs Launch resolution QUALITY 1440P (Game patches)."
                              : "Not available yet: the game’s upscaler is not hooked.";
@@ -582,18 +597,22 @@ static void menu_ups_helps(int ups, bool greyed, const char **ups_help, const ch
                                 : "OFF applies at the game’s next reset, or a restart.";
     else if (ups == UPS_FSR4 || ups == UPS_FSR4FULL)
     {
-        /* fsr4/fsr4_f4.inc's three chains; any other pair shows GAME TAA's picture */
-        const bool pair = known && ((sz[0] == 1920 && sz[1] == 1080 && sz[2] == 2560 && sz[3] == 1440) ||
-                                    (sz[2] == 3840 && sz[3] == 2160 &&
-                                     ((sz[0] == 1920 && sz[1] == 1080) || (sz[0] == 2560 && sz[1] == 1440))));
-        l1 = !(pair || !known)   ? "FSR4 has no chain for this pair: GAME TAA shows."
-             : ups == UPS_FSR4FULL ? "FSR4 FULL (teacher): 1080p→1440p, 1080p→4K, 1440p→4K."
-                                   : "FSR4 (student): 1080p→1440p, 1080p→4K, 1440p→4K.";
+        /* fsr4/fsr4_f4.inc's chains, from its table; any other pair shows GAME TAA's picture */
+#if G6_FSR4_F4
+        const int fam = ups == UPS_FSR4FULL ? 1 : 0;
+        const bool pair = known && f4_has_pair(fam, sz[0], sz[1], sz[2], sz[3]);
+        /* a pair without a chain: say so, and the pairs there are in place of the "Now:" line */
+        l1 = pair || !known ? f4_pairs_text(fam) : "No chain for the sizes running now: GAME TAA shows.";
+        if (!(pair || !known))
+            l2_over = f4_pairs_text(fam);
+#else
+        l1 = "FSR4: not in this build.";
+#endif
     }
     else
         l1 = ups == UPS_TAA ? "The game’s own TAA upscales from the render below."
                             : "The game’s upscaler as shipped, nothing changed in it.";
-    const char *l2 = known ? now : MENU_UPS_LIVE(ups) ? "OFF: native at once." : "Every launch starts here (native 1440p).";
+    const char *l2 = l2_over ? l2_over : known ? now : MENU_UPS_LIVE(ups) ? "OFF: native at once." : "Every launch starts here (native 1440p).";
     g_ups_help_i ^= 1;
     char *u = g_ups_help[0][g_ups_help_i], *r = g_ups_help[1][g_ups_help_i];
     snprintf(u, sizeof(g_ups_help[0][0]), "%s\n%s", l1, l2);
@@ -966,7 +985,8 @@ static void menu_read_switches(void)
         g_ival[IT_UPSCALER] = UPS_FSR4FULL;
     else if (g_ival[IT_UPSCALER] == UPS_TAA && flag_on("upscaler-fsr4")) /* F4: FSR4 = GAME TAA's switch + its own */
         g_ival[IT_UPSCALER] = UPS_FSR4;
-    g_ival[IT_F4JIT] = flag_on("fsr4-jitflip") ? 1 : 0;
+    /* F4d: both negated unless a switch says otherwise; F4c's fsr4-jitflip is not read any more */
+    g_ival[IT_F4JIT] = flag_on("fsr4-jit-game") ? 1 : flag_on("fsr4-jit-x") ? 2 : flag_on("fsr4-jit-y") ? 3 : 0;
 #endif
     g_out_pick = flag_on("output-4k") ? OUT_4K : OUT_1440;
     g_render_size = flag_on("render-720") ? 2 : flag_on("render-1080") ? 1 : 0; /* MD_RENDER_VALS */
@@ -1040,7 +1060,9 @@ static void menu_write_switches(void)
 #if G6_FSR4_F4
         flag_set("upscaler-fsr4", g_ival[IT_UPSCALER] == UPS_FSR4); /* fsr4/fsr4_f4.inc: live, no reset */
         flag_set("upscaler-fsr4full", g_ival[IT_UPSCALER] == UPS_FSR4FULL);
-        flag_set("fsr4-jitflip", g_ival[IT_F4JIT] == 1); /* F4c test: read twice a second (f4_poll) */
+        flag_set("fsr4-jit-game", g_ival[IT_F4JIT] == 1); /* F4d test: read twice a second (f4_poll) */
+        flag_set("fsr4-jit-x", g_ival[IT_F4JIT] == 2);
+        flag_set("fsr4-jit-y", g_ival[IT_F4JIT] == 3);
 #endif
     }
     menu_render_write(); /* live: upscale_live.inc asks for the game's reset */
