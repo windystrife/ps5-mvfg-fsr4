@@ -127,7 +127,7 @@ static inline void mv_desc_size(uint32_t d1, uint32_t d2, uint32_t *w, uint32_t 
 #if G6_FSR4_F4
 /* FSR4 fork, F4 (fsr4/fsr4_f4.inc, included later in loop_label_inline.inc): the student chain's block goes into the
  * game's command buffer right after the upscaler's own commands */
-static void f4_apply_before(void);
+static void f4_apply_before(uint64_t b);
 static void f4_apply_after(uint64_t a, uint64_t b, bool inputs_ok, bool cut);
 #endif
 static uint64_t mv_apply_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f)
@@ -191,7 +191,7 @@ static uint64_t mv_apply_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d, ui
     /* dcbprobe (armed only): where the render thread's command buffer stands before / after the upscaler records */
     dcbp_apply_before();
 #if G6_FSR4_F4
-    f4_apply_before(); /* where the render thread's command buffer stands before the upscaler records */
+    f4_apply_before(b); /* where the render thread's command buffer stands before the upscaler records */
 #endif
     const uint64_t r = ((mv_fn6_t)g_mv_orig)(a, b, c, d, e, f);
     dcbp_apply_after();

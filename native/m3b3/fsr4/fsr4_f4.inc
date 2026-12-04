@@ -226,6 +226,27 @@ static struct
 } g_f4_pub;
 /* the render thread's own */
 static uint64_t g_f4_cb = 0, g_f4_up0 = 0, g_f4_fs_ok = 0, g_f4_ctx_ok = 0, g_f4_last_call = 0;
+/* F4e: the jitter's phase, a log only. f4_apply_after takes the jitter from the upscaler (+0xf8, +0xfc) AFTER the
+ * game's apply; if the apply moves it on (its frame counter is +0x1c8, modulo +0x1c0; the jitter comes from the table
+ * at +0x190 - fsr4_f2.inc, F3), that would be the next frame's. For the 12 apply calls after a chain became READY,
+ * and after each change of the FSR4 jitter row, the render thread notes those words before and after the apply into
+ * a ring (memory only, the upscaler object's own fields, which F3 read every frame); the status thread writes them. */
+struct f4_jrec
+{
+    uint64_t call;
+    uint32_t cnt[2], mod[2], jit[2][2]; /* [0] before the apply, [1] after it */
+    uint32_t tab[4];                    /* +0x190..+0x19f after the apply, as they are */
+    uint32_t ubo[2];                    /* the jitter written into the block's UBO (float bits) */
+    uint32_t inserted;
+};
+#define F4_JLOG 32u
+#define F4_JLOG_CALLS 12u
+static f4_jrec g_f4_jlog[F4_JLOG];
+static volatile uint64_t g_f4_jlog_w = 0;   /* records in the ring so far (the render thread alone writes) */
+static volatile uint32_t g_f4_jlog_req = 0; /* the worker: a new value asks for F4_JLOG_CALLS more */
+static f4_jrec g_f4_jpend;                  /* the render thread's: the call being noted */
+static uint32_t g_f4_jlog_seen = 0, g_f4_jlog_left = 0;
+static int g_f4_jopen = 0; /* 0 nothing, 1 the "before" half is in g_f4_jpend, 2 complete: goes out at the next call */
 
 /* our part of the frame-label page (GPU-visible direct memory, lsfg_test.cpp): the fence, the marker, timestamps */
 static inline volatile uint64_t *f4_fence(void)
@@ -269,9 +290,35 @@ static bool f4_pub_read(f4_key *k, uint64_t *call, uint64_t *t)
 }
 
 /* ================================================================ the game's render thread: memory only */
-static void f4_apply_before(void)
+static void f4_apply_before(uint64_t b)
 {
     g_f4_cb = 0;
+    /* F4e, the jitter's phase: the note of the call before this one goes into the ring, complete; then this call's
+     * "before" half, while notes are asked for */
+    if (g_f4_jopen == 2)
+    {
+        const uint64_t w = g_f4_jlog_w;
+        g_f4_jlog[w % F4_JLOG] = g_f4_jpend;
+        __atomic_store_n(&g_f4_jlog_w, w + 1u, __ATOMIC_RELEASE);
+    }
+    g_f4_jopen = 0;
+    {
+        const uint32_t rq = __atomic_load_n(&g_f4_jlog_req, __ATOMIC_ACQUIRE);
+        if (rq != g_f4_jlog_seen)
+        {
+            g_f4_jlog_seen = rq;
+            g_f4_jlog_left = F4_JLOG_CALLS;
+        }
+    }
+    if (g_f4_jlog_left != 0 && b == MV_OBJ_FALLBACK && mv_plausible(b))
+    {
+        memset(&g_f4_jpend, 0, sizeof(g_f4_jpend));
+        g_f4_jpend.cnt[0] = ul_ld32(b, 0x1c8);
+        g_f4_jpend.mod[0] = ul_ld32(b, 0x1c0);
+        g_f4_jpend.jit[0][0] = ul_ld32(b, 0xf8);
+        g_f4_jpend.jit[0][1] = ul_ld32(b, 0xfc);
+        g_f4_jopen = 1;
+    }
     if (__atomic_load_n(&g_f4_live_var, __ATOMIC_ACQUIRE) < 0)
         return;
     const uint64_t fs = dcbp_fs();
@@ -302,6 +349,18 @@ static void f4_apply_after(uint64_t a, uint64_t b, bool inputs_ok, bool cut)
     if (b != MV_OBJ_FALLBACK || !mv_plausible(b) || !inputs_ok)
         return;
     const uint64_t call = g_f4c.calls + 1u;
+    if (g_f4_jopen == 1) /* F4e, the jitter's phase: the "after" half (b is the upscaler object, checked above) */
+    {
+        g_f4_jpend.call = call;
+        g_f4_jpend.cnt[1] = ul_ld32(b, 0x1c8);
+        g_f4_jpend.mod[1] = ul_ld32(b, 0x1c0);
+        g_f4_jpend.jit[1][0] = ul_ld32(b, 0xf8);
+        g_f4_jpend.jit[1][1] = ul_ld32(b, 0xfc);
+        for (int j = 0; j < 4; j++)
+            g_f4_jpend.tab[j] = ul_ld32(b, 0x190 + 4u * (uint64_t)j);
+        g_f4_jopen = 2;
+        g_f4_jlog_left--;
+    }
     f4_key K;
     for (int j = 0; j < 8; j++)
     {
@@ -401,6 +460,8 @@ static void f4_apply_after(uint64_t a, uint64_t b, bool inputs_ok, bool cut)
             memcpy(&jb2[1], &jyu, 4);
             g_f4_jit[0] = jb2[0];
             g_f4_jit[1] = jb2[1];
+            if (g_f4_jopen == 2)
+                g_f4_jpend.ubo[0] = jb2[0], g_f4_jpend.ubo[1] = jb2[1];
         }
         const float OW = (float)K.ow, OH = (float)K.oh, LW = (float)K.lw, LH = (float)K.lh;
         const float sx = OW / LW, sy = OH / LH;
@@ -451,6 +512,8 @@ static void f4_apply_after(uint64_t a, uint64_t b, bool inputs_ok, bool cut)
             if (__atomic_load_n(&g_f4_layout, __ATOMIC_ACQUIRE) == 0)
                 __atomic_store_n(&g_f4_layout, 1, __ATOMIC_RELEASE);
             g_f4_last_call = call;
+            if (g_f4_jopen == 2)
+                g_f4_jpend.inserted = 1u;
             s->rt_seq = use;
             s->rt_w18 = reset ? 1u : 0u;
             s->rt_build = s->build;
@@ -1092,6 +1155,7 @@ static void f4_build_step(void)
     g_f4.said_first = false;
     g_f4.phase = F4P_READY;
     g_f4c.rebuilds++;
+    __atomic_store_n(&g_f4_jlog_req, g_f4_jlog_req + 1u, __ATOMIC_RELEASE); /* F4e: the jitter's phase, 12 calls */
     F4L("chain %s (%s): READY, build %u - %.1f MiB of its own (history, reprojected, recurrent, scratch, weights, %u "
         "UBOs); the output goes straight into the game's TAA image\n",
         V.name, V.what, g_f4.build_id, (double)g_f4.bytes / 1048576.0, F4_RING);
@@ -1488,8 +1552,11 @@ static void f4_poll(void)
 {
     const bool taa = sw_on(UL_FLAG_TAA);
     __atomic_store_n(&g_f4_flag, !taa ? 0 : sw_on(F4_FLAG_FULL) ? 2 : sw_on(F4_FLAG) ? 1 : 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_f4_jitmode, sw_on(F4_FLAG_JIT_GAME) ? 1 : sw_on(F4_FLAG_JIT_X) ? 2 : sw_on(F4_FLAG_JIT_Y) ? 3 : 0,
-                     __ATOMIC_RELEASE);
+    const int jm = sw_on(F4_FLAG_JIT_GAME) ? 1 : sw_on(F4_FLAG_JIT_X) ? 2 : sw_on(F4_FLAG_JIT_Y) ? 3 : 0;
+    if (jm != g_f4_jitmode) /* F4e: the FSR4 jitter row changed - the jitter's phase once more (this thread and
+                             * f4_build_step, both the worker, are the only writers of the request) */
+        __atomic_store_n(&g_f4_jlog_req, g_f4_jlog_req + 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_f4_jitmode, jm, __ATOMIC_RELEASE);
     __atomic_store_n(&g_f4_expmode, sw_on(F4_FLAG_EXP_STEP) ? 1 : 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_f4_nots, sw_on(F4_FLAG_NOTS) ? 1 : 0, __ATOMIC_RELEASE);
 }
@@ -1631,6 +1698,7 @@ static void *f4_status_thread(void *)
     uint64_t c0[6] = {0, 0, 0, 0, 0, 0};
     uint64_t w_tsc = last_tsc, w_calls = 0, w_flips = 0; /* F4d: the 15 s window's start, for the real frame rate */
     uint64_t w_gpu_resets = 0;                           /* F4e: ... and for the resets the GPU raised */
+    uint64_t j_read = 0;                                 /* F4e: the jitter-phase notes written so far */
     for (;;)
     {
         usleep(1000000);
@@ -1662,6 +1730,28 @@ static void *f4_status_thread(void *)
             (void)!write(fd, line, (size_t)n);
             close(fd);
             (void)rename(F4_STATUS ".tmp", F4_STATUS);
+        }
+        /* F4e: the jitter's phase - the render thread's notes, as they come (at most F4_JLOG_CALLS a request) */
+        {
+            const uint64_t jw = __atomic_load_n(&g_f4_jlog_w, __ATOMIC_ACQUIRE);
+            if (jw - j_read > F4_JLOG)
+                j_read = jw - F4_JLOG; /* lapped (never, at 12 a request): the oldest are gone */
+            for (; j_read < jw; j_read++)
+            {
+                const f4_jrec r = g_f4_jlog[j_read % F4_JLOG];
+                float f[6];
+                memcpy(&f[0], r.jit[0], 8);
+                memcpy(&f[2], r.jit[1], 8);
+                memcpy(&f[4], r.ubo, 8);
+                F4L("jitter phase: apply %llu | before: counter %u (mod %u) jitter %+.5f %+.5f | after: counter %u "
+                    "(mod %u) jitter %+.5f %+.5f%s | +0x190: %08x %08x %08x %08x | block %s, UBO jitter %+.5f %+.5f "
+                    "(%s)\n",
+                    (unsigned long long)r.call, r.cnt[0], r.mod[0], (double)f[0], (double)f[1], r.cnt[1], r.mod[1],
+                    (double)f[2], (double)f[3],
+                    r.jit[0][0] != r.jit[1][0] || r.jit[0][1] != r.jit[1][1] ? " (the apply CHANGED it)" : " (unchanged)",
+                    r.tab[0], r.tab[1], r.tab[2], r.tab[3], r.inserted ? "inserted" : "not inserted", (double)f[4],
+                    (double)f[5], k_f4_jitname[__atomic_load_n(&g_f4_jitmode, __ATOMIC_ACQUIRE) & 3]);
+            }
         }
         /* the counters, every 15 s while FSR4 was ever picked (the log exists from then on) */
         if (++ticks % 15u != 0)
