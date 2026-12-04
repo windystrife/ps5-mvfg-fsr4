@@ -157,12 +157,15 @@ enum
 #define G6_FSR4_F4 0 /* PC menu_preview.cpp, and every build but the F4 one */
 #endif
 #define MD_UPS_PICK (G6_FSR4_F4 ? 4 : 2)
-static const char *const MD_UPS_NAMES[UPS_COUNT] = {"OFF", "GAME TAA", "FSR4", "FSR4 FULL", "PSSR"};
+/* the names shown (2026-12-04, the owner's): FSR4-SOLIZ LITE is the student, FSR 4.1.2 the teacher (up to F4h they
+ * read FSR4 / FSR4 FULL). Display only: the switches (upscaler-fsr4, upscaler-fsr4full), the status file's ups=
+ * values and the logs' chain names (S3_*, P5h_*) and wording are unchanged */
+static const char *const MD_UPS_NAMES[UPS_COUNT] = {"OFF", "GAME TAA", "FSR4-SOLIZ LITE", "FSR 4.1.2", "PSSR"};
 static const char *const MD_UPS_HELP[UPS_COUNT] = {
     "The game’s upscaler as shipped, nothing changed in it.\nEvery launch starts here (native 1440p).",
     "The game’s own TAA upscales from the render resolution\nbelow, until the game closes. OFF: native at once.",
-    "FSR4 (student) over GAME TAA: 1080p / 1116p / 1188p /\n1260p → 1440p, 1080p / 1440p → 4K. Else GAME TAA shows.",
-    "FSR4 FULL (teacher, FP16): the full network, more GPU\ntime. Same pairs as FSR4. Any other: GAME TAA shows.",
+    "FSR4-SOLIZ LITE (the small network) over GAME TAA, for\nthe size pairs it has. Any other: GAME TAA shows.",
+    "FSR 4.1.2 (the full network, FP16): more GPU time. Same\npairs as FSR4-SOLIZ LITE. Any other: GAME TAA shows.",
     "PSSR, kept on this PS5 Pro (/data/ps5-fg-keep-pssr).\nShown only: it cannot be changed here."};
 /* OFF picked while a lower render runs and the game's reset did not take the launch render back */
 static const char *const MD_UPS_STUCK_HELP =
@@ -235,7 +238,7 @@ static const md_item MD_IT[IT_COUNT] = {
     {"⚡", "Anti-Lag", 2, {"OFF", "ON"},
      "Paces controller input just before GPU/frame deadlines\n(-11 to -20 ms latency, no FPS drop). Applies at once."},
     {"≋", "FSR4 jitter", 4, {"BOTH FLIPPED", "GAME", "X FLIPPED", "Y FLIPPED"},
-     "Test: the jitter’s sign given to FSR4 / FSR4 FULL. BOTH\nFLIPPED is the default. GAME: the game’s. At once."},
+     "Test: the jitter’s sign given to both FSR4 upscalers.\nBOTH FLIPPED is the default. GAME: the game’s. At once."},
     {"☀", "FSR4 exposure", 2, {"SMOOTH", "STEP"},
      "SMOOTH: FSR4’s exposure follows the scene, no history\nreset. STEP: resets at each stop (as before). At once."},
     {"⚡", "Game TAA under FSR4", 2, {"RUN", "SKIP"},
@@ -757,7 +760,8 @@ static void md_render(uint16_t *cv, const md_view &v)
             : v.page == 3 ? "YOUR XML PATCHES"
             : v.page == 2 ? "GAME PATCHES"
             : v.page == 1 ? "TUNING"
-                          : "PS5-MVFG  ·  " MD_VERSION,
+                          : G6_FSR4_F4 ? "GITHUB.COM/WINDYSTRIFE" /* F4 builds (the owner's, 2026-12-04) */
+                                       : "PS5-MVFG  ·  " MD_VERSION,
             MD_MAG, 7.f);
     const int sx = MD_W - MD_INSET - 150, sy = MD_INSET + 26;
     md_image(cv, g_mf_glow, sx, sy, MD_MAG, 0.9f);

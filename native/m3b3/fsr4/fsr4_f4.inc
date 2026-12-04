@@ -1578,7 +1578,7 @@ static bool f4_has_pair(int family, uint32_t lw, uint32_t lh, uint32_t ow, uint3
             return true;
     return false;
 }
-/* ... and the family's pairs into one output as one help line, from the table: "FSR4: 1080/1116/1188/1260p → 1440p."
+/* ... and the family's pairs into one output as one help line, from the table: "FSR 4.1.2: 1080/1116/1188/1260p → 1440p."
  * (the render heights rising). F4g: one output a line - the output running (out_h 2160: 4K, anything else: 1440p) -
  * since all of them no longer fit the help's width, and the line then names only what can run at this output.
  * Written once per family and output; the same bytes whoever writes them. */
@@ -1591,7 +1591,7 @@ static const char *f4_pairs_text(int family, uint32_t out_h)
         return text[f][o];
     const uint32_t oh = o ? 2160u : 1440u;
     char t[96];
-    int n = snprintf(t, sizeof(t), "%s:", f ? "FSR4 FULL" : "FSR4");
+    int n = snprintf(t, sizeof(t), "%s:", f ? "FSR 4.1.2" : "FSR4-SOLIZ LITE"); /* the menu's names (MD_UPS_NAMES) */
     uint32_t last_lh = 0;
     bool star = false;
     for (int k = 0; k < F4_NVAR && n < (int)sizeof(t) - 48; k++)

@@ -24,7 +24,7 @@ ICONS = ('⚡✦▣☰✂◉☀≋✕'  # the main page's icons
 # (enum name, ttf, px, characters) - the order is the MF_* enum in the header
 FACES = [
     ('MF_TITLE', BOLD, 86, CAPS),
-    ('MF_SUB', BOLD, 30, CAPS + '-.·&'),
+    ('MF_SUB', BOLD, 30, CAPS + '-.·&/'),  # '/': the F4 builds' subtitle, GITHUB.COM/WINDYSTRIFE
     ('MF_STAT', BOLD, 26, CAPS + '-./°%'),
     ('MF_ROW', REG, 42, ASCII + '’'),
     ('MF_ROWB', BOLD, 42, ASCII + '’'),
