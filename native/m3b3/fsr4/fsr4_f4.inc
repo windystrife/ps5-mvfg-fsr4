@@ -82,6 +82,11 @@
 #define F4_PIPE_EXPA F4_KMAX
 #define F4_PIPE_EXPB (F4_KMAX + 1)
 #define F4_NOP1 0xffff1000u /* a one-word type-3 NOP */
+/* F4f: the game's own TAA is timed too - one more timestamp packet (the block's own, 8 words) goes into the game's
+ * command buffer BEFORE its upscaler records (f4_apply_before), only while a chain is live and the insertion is proven
+ * (g_f4_layout == 1), and only with this much room left in the buffer (words), so that it is never these 8 words that
+ * fill it */
+#define F4_TAA_TS_ROOM 8192u
 
 enum { F4K_SSBO, F4K_UBO, F4K_SIMG, F4K_TEX, F4K_SAMP };
 enum
@@ -229,6 +234,7 @@ static struct
     volatile uint64_t last_seq; /* the last block inserted */
     volatile uint64_t builds, build_fails, key_bad, rebuilds;
     volatile uint64_t gpu_resets; /* F4e: resets f4_exp_b.comp raised (read back from the UBO), not the CPU's */
+    volatile uint64_t taa_ts;     /* F4f: timestamps put in front of the game's upscaler */
 } g_f4c;
 /* the live sizes and descriptors, for the worker and the status file (a sequence lock: odd while written) */
 static struct
@@ -239,6 +245,7 @@ static struct
 } g_f4_pub;
 /* the render thread's own */
 static uint64_t g_f4_cb = 0, g_f4_up0 = 0, g_f4_fs_ok = 0, g_f4_ctx_ok = 0, g_f4_last_call = 0;
+static int g_f4_taa_ts_bad = 0; /* F4f: sceAgcCbNop(8) did not move the pointer by 8 or 9: no more TAA timestamps */
 /* F4e: the jitter's phase, a log only. f4_apply_after takes the jitter from the upscaler (+0xf8, +0xfc) AFTER the
  * game's apply; if the apply moves it on (its frame counter is +0x1c8, modulo +0x1c0; the jitter comes from the table
  * at +0x190 - fsr4_f2.inc, F3), that would be the next frame's. For the 12 apply calls after a chain became READY,
@@ -274,6 +281,12 @@ static inline volatile uint64_t *f4_ts(uint32_t slot, uint32_t which)
 {
     return (volatile uint64_t *)((volatile uint8_t *)g_label + 0x1100 + slot * 16u + which * 8u);
 }
+/* F4f: where the timestamp in front of the game's upscaler goes, for the call that takes the block of `slot` (right
+ * after f4_ts's F4_RING pairs: one flush covers both) */
+static inline volatile uint64_t *f4_ts_taa(uint32_t slot)
+{
+    return (volatile uint64_t *)((volatile uint8_t *)g_label + 0x1100 + F4_RING * 16u + slot * 8u);
+}
 
 static inline void f4_desc(uint64_t obj, uint32_t w[8])
 {
@@ -301,6 +314,8 @@ static bool f4_pub_read(f4_key *k, uint64_t *call, uint64_t *t)
     }
     return false;
 }
+
+static const uint32_t k_f4_ts_packet[3] = {0xc0064900u, 0x0030c528u, 0x63000000u}; /* ps5vk_encode_trace_timestamp */
 
 /* ================================================================ the game's render thread: memory only */
 static void f4_apply_before(uint64_t b)
@@ -353,6 +368,40 @@ static void f4_apply_before(uint64_t b)
     g_f4_fs_ok = fs;
     g_f4_ctx_ok = ctx;
     g_f4_cb = ctx + 0x12610;
+    /* F4f: a GPU timestamp in front of the upscaler's own commands, to time the game's TAA: with the block's head
+     * timestamp (right after the TAA) it brackets what the upscaler records. Memory only, as the block's insertion:
+     * sceAgcCbNop for 8 words, the packet written over them. Only once a block went in the same way (g_f4_layout == 1:
+     * the buffer and sceAgcCbNop are what this code knows), with timestamps on, and with room to spare. It lands in
+     * the slot of the block this call takes if it takes one (g_f4_use: this thread alone moves it); a call that takes
+     * none leaves a timestamp no block pairs with (the status thread only pairs a head that follows it closely).
+     * Only for the upscaler object f4_apply_after inserts for. g_f4_up0 is read AFTER it: "the upscaler's own words"
+     * (f4_apply_after) never counts these 8. */
+    {
+        agc_cb_head *const c = (agc_cb_head *)(uintptr_t)g_f4_cb;
+        if (b == MV_OBJ_FALLBACK && mv_plausible(b) && !g_f4_taa_ts_bad &&
+            __atomic_load_n(&g_f4_layout, __ATOMIC_ACQUIRE) == 1 &&
+            !__atomic_load_n(&g_f4_nots, __ATOMIC_ACQUIRE) && sceAgcCbNop != nullptr && g_label != nullptr &&
+            c->bottom <= c->up && c->up <= c->down && (uint64_t)(c->down - c->up) >= F4_TAA_TS_ROOM)
+        {
+            uint32_t *const p = sceAgcCbNop((void *)c, 8u);
+            const int64_t delta = p ? (int64_t)(c->up - p) : -1;
+            if (p && (delta == 8 || delta == 9))
+            {
+                const uint64_t at = (uint64_t)(uintptr_t)f4_ts_taa((uint32_t)(g_f4_use % F4_RING));
+                p[0] = k_f4_ts_packet[0];
+                p[1] = k_f4_ts_packet[1];
+                p[2] = k_f4_ts_packet[2];
+                p[3] = (uint32_t)at;
+                p[4] = (uint32_t)(at >> 32);
+                p[5] = p[6] = p[7] = 0u;
+                if (delta == 9)
+                    p[8] = F4_NOP1;
+                g_f4c.taa_ts++;
+            }
+            else
+                g_f4_taa_ts_bad = 1; /* its NOP stays (harmless); the block's own insertion judges the layout */
+        }
+    }
     g_f4_up0 = (uint64_t)(uintptr_t)((const agc_cb_head *)(uintptr_t)g_f4_cb)->up;
 }
 /* after the game's upscaler recorded its commands. inputs_ok: mv_apply_hook read this call's descriptors;
@@ -1205,7 +1254,6 @@ static void f4_predict(uint64_t call, uint64_t target, f4_key *out)
     if (memcmp(&k0, &k1, sizeof(k0)) != 0 && memcmp(&k0, &k2, sizeof(k0)) == 0 && ((target - call) & 1u))
         *out = k1;
 }
-static const uint32_t k_f4_ts_packet[3] = {0xc0064900u, 0x0030c528u, 0x63000000u}; /* ps5vk_encode_trace_timestamp */
 static bool f4_is_barrier(const uint32_t *w)
 {
     return w[0] == 0xc0064900u && w[1] == 0x0000c52du && w[2] == 0x20000000u && w[8] == 0xc0079300u &&
@@ -1474,7 +1522,7 @@ static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
         if (fd >= 0)
             close(fd);
     }
-    F4L("F4b (FSR4 fork) F4e: module start; student weights: %s; teacher: %s\n", F4_WEIGHTS, F4_TEACHER);
+    F4L("F4b (FSR4 fork) F4f: module start; student weights: %s; teacher: %s\n", F4_WEIGHTS, F4_TEACHER);
     f4_mem_report("module start, before FSR4's reservation", 0, true);
     /* F4b: FSR4's memory NOW, while the kernel still has it (on the console every chain failed for memory when it was
      * asked for at the first pick, after the game's resets): one block for the largest chain - both its output-size
@@ -1732,6 +1780,7 @@ static void *f4_status_thread(void *)
     uint64_t w_tsc = last_tsc, w_calls = 0, w_flips = 0; /* F4d: the 15 s window's start, for the real frame rate */
     uint64_t w_gpu_resets = 0;                           /* F4e: ... and for the resets the GPU raised */
     uint64_t j_read = 0;                                 /* F4e: the jitter-phase notes written so far */
+    uint64_t w_taa_ts = 0;                               /* F4f: the TAA timestamps at the window's start */
     for (;;)
     {
         usleep(1000000);
@@ -1802,7 +1851,11 @@ static void *f4_status_thread(void *)
         /* GPU time of the last blocks: the two timestamps around each (10 ns ticks) */
         double ms_min = 1e30, ms_sum = 0.0;
         int ms_n = 0;
-        ps5vk_flush_cpu_cache((const void *)f4_ts(0, 0), F4_RING * 16u);
+        /* F4f: the game's TAA - from the timestamp in front of the upscaler's commands to the block's head (taa), and
+         * to the block's end (all); only a head that follows its TAA timestamp within 50 ms is the same frame's */
+        double taa_min = 1e30, taa_sum = 0.0, all_sum = 0.0;
+        int taa_n = 0;
+        ps5vk_flush_cpu_cache((const void *)f4_ts(0, 0), F4_RING * 24u);
         ps5vk_flush_cpu_cache((const void *)f4_marker(), 4);
         ps5vk_flush_cpu_cache((const void *)f4_fence(), 8);
         for (uint32_t i = 0; i < F4_RING; i++)
@@ -1814,6 +1867,15 @@ static void *f4_status_thread(void *)
                 ms_min = ms < ms_min ? ms : ms_min;
                 ms_sum += ms;
                 ms_n++;
+                const uint64_t t0 = *f4_ts_taa(i);
+                if (t0 != 0 && a > t0 && a - t0 < 5000000ull)
+                {
+                    const double tm = (double)(a - t0) / 100000.0;
+                    taa_min = tm < taa_min ? tm : taa_min;
+                    taa_sum += tm;
+                    all_sum += (double)(b - t0) / 100000.0;
+                    taa_n++;
+                }
             }
         }
         const uint64_t c1[6] = {calls, ins, g_f4c.notready, g_f4c.keymiss, g_f4c.noroom, g_f4c.resets};
@@ -1826,7 +1888,7 @@ static void *f4_status_thread(void *)
             "other images %llu, no room %llu | history resets %llu | totals: inserted %llu of %llu, not ready %llu, "
             "other images %llu, no room %llu, not in the buffer %llu, layout bad %llu | blocks built %llu, build "
             "fails %llu, images refused %llu, chain builds %llu | block %llu words, GPU %s%.2f ms min %.2f ms avg "
-            "(%d blocks) | marker %u of %llu, fence %u of %u | jitter in the UBO %+.4f %+.4f (%s)\n",
+            "(%d blocks), TAA %.2f ms (%d) | marker %u of %llu, fence %u of %u | jitter in the UBO %+.4f %+.4f (%s)\n",
             var >= 0 ? f4_var_tab[var].name : "-", pn[phase & 3], g_f4.dead ? ", OFF for the session" : "", have ? K.lw : 0u,
             have ? K.lh : 0u, have ? K.ow : 0u, have ? K.oh : 0u, (unsigned long long)(c1[0] - c0[0]),
             (unsigned long long)(c1[1] - c0[1]), (unsigned long long)(c1[2] - c0[2]), (unsigned long long)(c1[3] - c0[3]),
@@ -1835,10 +1897,26 @@ static void *f4_status_thread(void *)
             (unsigned long long)g_f4c.noroom, (unsigned long long)g_f4c.nocb, (unsigned long long)g_f4c.layout_bad,
             (unsigned long long)g_f4c.builds, (unsigned long long)g_f4c.build_fails, (unsigned long long)g_f4c.key_bad,
             (unsigned long long)g_f4c.rebuilds, (unsigned long long)g_f4c.words, ms_n ? "" : "(no timestamps) ",
-            ms_n ? ms_min : 0.0, ms_n ? ms_sum / ms_n : 0.0, ms_n, (unsigned)*f4_marker(),
+            ms_n ? ms_min : 0.0, ms_n ? ms_sum / ms_n : 0.0, ms_n, taa_n ? taa_sum / taa_n : 0.0, taa_n,
+            (unsigned)*f4_marker(),
             (unsigned long long)g_f4c.last_seq, (unsigned)*f4_fence(), g_f4.fence_val, (double)jlog[0], (double)jlog[1],
             k_f4_jitname[__atomic_load_n(&g_f4_jitmode, __ATOMIC_ACQUIRE) & 3]);
         memcpy(c0, c1, sizeof(c0));
+        /* F4f: the game's TAA in GPU time, a line of its own. Both timestamps are written when the GPU's pipe reaches
+         * them: "TAA" is what ran between the upscaler's first command and the block's head; if the TAA's compute
+         * were still running at the head (the block's opening barrier, after the head, waits for it), that part shows
+         * in the block's own time instead - "start to block end" holds both whichever way, so that figure with the
+         * TAA run and with it skipped is the whole gain. */
+        {
+            const uint64_t tt = __atomic_load_n(&g_f4c.taa_ts, __ATOMIC_RELAXED);
+            F4L("15 s TAA: the game's TAA on the GPU %s%.2f ms min %.2f ms avg (%d blocks: upscaler start -> block "
+                "head) | upscaler start -> block end %.2f ms avg | timestamps in front of the upscaler: %llu, %llu in "
+                "all%s\n",
+                taa_n ? "" : "(no pair) ", taa_n ? taa_min : 0.0, taa_n ? taa_sum / taa_n : 0.0, taa_n,
+                taa_n ? all_sum / taa_n : 0.0, (unsigned long long)(tt - w_taa_ts), (unsigned long long)tt,
+                __atomic_load_n(&g_f4_nots, __ATOMIC_ACQUIRE) ? " (timestamps are off: " F4_FLAG_NOTS ")" : "");
+            w_taa_ts = tt;
+        }
         /* F4d: the real frame rate and what paces it. A line of its own (flog cuts at 1024 bytes). The limiter's
          * figures are the worker's plain globals, read here as write_counters reads them from the housekeeping thread;
          * a figure caught mid-change is one window's line at the most. */
