@@ -18,44 +18,7 @@
 #define F1B_REF F1B_DIR "/ref/"
 #define F1C_DIR "/data/fsr4/f1c" /* F1c: what this run writes (the F1b lavapipe references stay in F1B_REF) */
 
-/* F1c: the wave-ID fix. The vendored compiler reads a compute wave's index in its workgroup from TG_SIZE bits
- * 20-24 (s_bfe_u32 sN, sN, 0x50014: GFX10.3's field), and on the PS5 those bits are 0 for every wave: F1b's
- * subgroup test read gl_SubgroupID 0 on the second wave, and gl_LocalInvocationIndex (lane + 32 x wave ID) gave
- * both waves of an 8x8 group the same 32 indices, so the head kernel's LDS colour tile was half unfilled.
- * PS5_Vulkan's docs/HARDWARE_FINDINGS.md (2026-09-27) measured the same thing and that bits 6-11 (Mesa's GFX6-10
- * field, the ordered wave ID, valid while ordered append is off, as the driver dispatches) are right.
- * build-lsfg.sh renames ps5vk_compute.o's ps5vk_flush_cpu_cache calls to this one (F1 builds only): the first
- * comes right after the driver copied a compute pipeline's machine code into its mapping, so the literal is
- * patched before the flush; the other flushes 12 bytes of indirect dispatch parameters, which the size and
- * alignment tests leave alone. */
-extern "C" void ps5vk_flush_cpu_cache(const void *address, size_t bytes);
-static uint32_t g_f1c_fix_sites, g_f1c_fix_codes, g_f1c_left, g_f1c_seen;
-extern "C" __attribute__((used)) void fsr4_code_flush(const void *address, size_t bytes)
-{
-    if (address && bytes >= 64u && ((uintptr_t)address & 0xffu) == 0u)
-    {
-        uint32_t *w = (uint32_t *)(uintptr_t)address;
-        const size_t n = bytes / 4u;
-        uint32_t fixed = 0, left = 0;
-        for (size_t i = 0; i + 1 < n; i++)
-            if ((w[i] & 0xff80ff00u) == 0x9380ff00u && w[i + 1] == 0x00050014u)
-            {
-                w[i + 1] = 0x00060006u;
-                fixed++;
-                i++;
-            }
-        for (size_t i = 0; i < n; i++)
-            left += w[i] == 0x00050014u;
-        g_f1c_seen++;
-        g_f1c_fix_sites += fixed;
-        g_f1c_fix_codes += fixed != 0;
-        g_f1c_left += left;
-        if (fixed || left)
-            F1L("    wave-id fix: code %p (%zu bytes): %u x s_bfe 0x50014 -> 0x60006%s\n", address, bytes, fixed,
-                left ? ", other 0x50014 words LEFT" : "");
-    }
-    ps5vk_flush_cpu_cache(address, bytes);
-}
+/* F1c's wave-ID fix (fsr4_code_flush) is in fsr4_wavefix.inc now, in every module build. */
 
 static inline double f1b_abs(double v)
 {
@@ -737,7 +700,7 @@ static void f1b_tests(void)
     F1L("CHECKS: images %s, quads %s, shared memory %s, UBO %s\n", img_bad ? "WRONG" : "right",
         quad_bad ? "WRONG" : "right", lds_bad ? "WRONG" : "right", ubo_bad ? "WRONG" : "right");
     F1L("WAVE-ID FIX: %u code uploads seen, %u s_bfe sites patched in %u pipelines, %u other 0x50014 words left\n",
-        g_f1c_seen, g_f1c_fix_sites, g_f1c_fix_codes, g_f1c_left);
+        g_wf_seen, g_wf_sites, g_wf_codes, g_wf_left);
 }
 
 /* ---------------------------------------------------------------- 4-5. the chain, kernel by kernel */

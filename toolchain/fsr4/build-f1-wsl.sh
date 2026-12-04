@@ -10,13 +10,13 @@ set -euo pipefail
 export PATH=/usr/lib/llvm-18/bin:$PATH
 R="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"; TC=$R/toolchain; M3=$R/native/m3b3; F=$M3/fsr4
 RUN14=${RUN14:-$HOME/ps5vk/run14}
-F1_OUT=${F1_OUT:-ps5-fg-f1c.elf}  # F1c: the per-kernel check build (fsr4_f1b.inc) + the wave-ID fix
+F1_OUT=${F1_OUT:-ps5-fg-f2.elf}  # F2/F3: the chain on the game's own frames + the TAA log (fsr4_f2.inc)
 cd "$R"
 [ -d "$TC/PS5SX2" ] && [ -d "$TC/sdk285" ] || { echo "run toolchain/setup.sh and clone PS5SX2 first"; exit 1; }
 [ -f "$R/Lossless.dll" ] || { echo "put your Lossless.dll (3.2.2.0) at the repo root"; exit 1; }
 [ -f "$RUN14/jobs.txt" ] || { echo "no student run at $RUN14 (m3/run14_build.sh)"; exit 1; }
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
-for n in f1_num16 f1_tput16 f1_tput32 f1b_fetch f1b_store16 f1b_store8 f1b_sample f1b_quad f1b_lds f1b_ubo; do
+for n in f1_num16 f1_tput16 f1_tput32 f1b_fetch f1b_store16 f1b_store8 f1b_sample f1b_quad f1b_lds f1b_ubo f2_copy; do
   glslangValidator -V --target-env vulkan1.1 -o "$T/$n.spv" "$F/$n.comp" > /dev/null
   spirv-val --target-env vulkan1.1 "$T/$n.spv"
 done
@@ -24,7 +24,7 @@ python3 -I "$F/gen_f1_h.py" "$RUN14" "$T" "$F/fsr4_f1_data.h" | head -1
 [ -f native/one/ps5-fg.elf ] && [ ! -f native/one/ps5-fg-f0.elf ] && cp native/one/ps5-fg.elf native/one/ps5-fg-f0.elf
 (
   . "$TC/env.sh"
-  export G6_MULTIGEN=1 G6_INLINE=1 G6_MVFG=1 G6_FSR4_F1=1
+  export G6_MULTIGEN=1 G6_INLINE=1 G6_MVFG=1 G6_FSR4_F1=1 G6_FSR4_F2=${G6_FSR4_F2:-1}
   bash "$M3/gen_mvfg_spv_h.sh"
   bash "$M3/setup.sh" > /dev/null
   bash "$M3/build-lsfg.sh" > "$TC/module-build-f1.log" 2>&1 || { tail -40 "$TC/module-build-f1.log"; exit 1; }

@@ -1,0 +1,18 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+// F2 (FSR4 fork): one of the game's images, read through its own descriptor (a raw view), into an rgba16f image of
+// ours - the colour and motion the game's TAA reads and the TAA's output, for the comparison images. Sizes come from
+// the descriptors themselves (textureSize / imageSize), never from gl_NumWorkGroups (it reads 0 on this driver: F1c).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D src;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D dst;
+void main()
+{
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 d = imageSize(dst);
+    if (p.x >= d.x || p.y >= d.y)
+        return;
+    const ivec2 s = textureSize(src, 0);
+    const vec4 v = (p.x < s.x && p.y < s.y) ? texelFetch(src, p, 0) : vec4(0.0);
+    imageStore(dst, p, v);
+}

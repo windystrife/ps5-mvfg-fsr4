@@ -16,7 +16,11 @@
  * The three 1080p inputs are read from /data/fsr4/f1/ (zeros when a file is missing: the timing still holds).
  * Log: /data/ps5-framegen-logs/ps5-fsr4-f1.txt, a line before every step that can hang or crash. */
 
+#if G6_FSR4_F2
+#define F1_LOG "/data/ps5-framegen-logs/ps5-fsr4-f2.txt" /* F2/F3 (fsr4_f2.inc) */
+#else
 #define F1_LOG "/data/ps5-framegen-logs/ps5-fsr4-f1c.txt" /* F1c (fsr4_f1b.inc + the wave-ID fix) */
+#endif
 #define F1_DIR "/data/fsr4/f1"
 
 enum { F1K_SSBO, F1K_UBO, F1K_SIMG, F1K_TEX, F1K_SAMP };
@@ -637,6 +641,9 @@ static bool f1_upload_image(int r, VkImage img, void *stage_map, VkBuffer stage,
     return ok;
 }
 #include "fsr4_f1b.inc"
+#if G6_FSR4_F2
+#include "fsr4_f2.inc"
+#endif
 
 static void f1_chain(void)
 {
@@ -982,8 +989,14 @@ static void *f1_thread(void *)
      * the per-kernel chain comparison run instead */
     (void)&f1_numerics;
     (void)&f1_throughput;
+#if G6_FSR4_F2
+    (void)&f1b_tests;
+    (void)&f1_chain;
+    f2_main(); /* F2/F3: the chain on the game's own frames, the comparison captures, the TAA log */
+#else
     f1b_tests();
     f1_chain();
+#endif
 
     /* give everything back (otherwise the game keeps it unused for the rest of the session) */
     vkDeviceWaitIdle(g_f1.dev);
@@ -1003,8 +1016,11 @@ static void *f1_thread(void *)
     }
     for (int i = 0; i < g_f1.nbuf; i++)
         vmaDestroyBuffer(g_f1.va, g_f1.buf[i], g_f1.buf_a[i]);
-    F1L("END: F1c done in %llu s, resources freed. The game keeps running without frame generation.\n",
-        (unsigned long long)(TSC_NS(t_start, tsc()) / 1000000000ull));
+    F1L("END: %s done in %llu s, resources freed. The game keeps running without frame generation.\n",
+        G6_FSR4_F2 ? "F2" : "F1c", (unsigned long long)(TSC_NS(t_start, tsc()) / 1000000000ull));
+#if G6_FSR4_F2
+    f2_status_forever(); /* /data/ps5-fg-status.txt for the OnionHEN Mod overlay, once a second, for the session */
+#endif
     return nullptr;
 }
 
@@ -1012,8 +1028,14 @@ static void *f1_thread(void *)
 static int fsr4_f1_start(VkPhysicalDevice pd, VkDevice device, VmaAllocator allocator, uint32_t qf)
 {
     ftrunc(F1_LOG);
+#if G6_FSR4_F2
+    F1L("F2 (FSR4 fork): the student chain on the game's own frames (native 1440p, then GAME TAA at render 1080p), "
+        "the game's colour / motion / TAA output beside FSR4's for the comparison images, and the TAA log (F3). "
+        "Frame generation is OFF in this build.\n");
+#else
     F1L("F1c (FSR4 fork): the wave-ID fix (TG_SIZE bits 6-11, not 20-24) - F1b's image/subgroup/shared-memory/UBO "
         "checks again, then every kernel against lavapipe. Frame generation is OFF in this build.\n");
+#endif
     g_f1.pd = pd;
     g_f1.dev = device;
     g_f1.va = allocator;
@@ -1031,7 +1053,8 @@ static int fsr4_f1_start(VkPhysicalDevice pd, VkDevice device, VmaAllocator allo
         pthread_attr_destroy(&attr);
     }
     F1L("   test thread: stack %p, create %d\n", stk, rc);
-    (void)write_marker(rc == 0 ? "FSR4 F1c test started inside the game (no frame generation)\n"
-                               : "FSR4 F1c: the test thread could not start\n");
+    (void)write_marker(rc == 0 ? (G6_FSR4_F2 ? "FSR4 F2 test started inside the game (no frame generation)\n"
+                                             : "FSR4 F1c test started inside the game (no frame generation)\n")
+                               : "FSR4 F1c/F2: the test thread could not start\n");
     return rc == 0 ? 0 : 30;
 }

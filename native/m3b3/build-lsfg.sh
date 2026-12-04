@@ -60,11 +60,11 @@ cp "$VK/lib/libpsbc_driver.ps5.a" "$O/driver/libpsbc_driver.ps5.a"
 for a in "$O/driver/libps5vk.ps5.a" "$O/driver/libpsbc_driver.ps5.a"; do
   "$OBJCOPY" --redefine-sym open=ps5fg_log_open --redefine-sym fopen=ps5fg_log_fopen "$a"
 done
-# FSR4 F1c: the wave-ID fix (fsr4_f1b.inc, fsr4_code_flush). In ps5vk_compute.o alone, the flush that follows the
+# FSR4 F1c: the wave-ID fix (fsr4/fsr4_wavefix.inc, fsr4_code_flush). In ps5vk_compute.o alone, the flush that follows the
 # copy of a compute pipeline's machine code into its mapping becomes the module's fsr4_code_flush, which patches
-# the compiler's TG_SIZE wave-ID field (bits 20-24 -> 6-11) first and then flushes. F1 builds only (the module
-# defines the function there).
-if [ "${G6_FSR4_F1:-0}" = 1 ]; then
+# the compiler's TG_SIZE wave-ID field (bits 20-24 -> 6-11) first and then flushes. Every build (lsfg_test.cpp
+# includes the function); G6_WAVEFIX=0 leaves it out.
+if [ "${G6_WAVEFIX:-1}" = 1 ]; then
   AR=${AR:-llvm-ar-18}
   rm -rf "$O/driver/fix"; mkdir -p "$O/driver/fix"
   (cd "$O/driver/fix" && "$AR" x ../libps5vk.ps5.a ps5vk_compute.o \

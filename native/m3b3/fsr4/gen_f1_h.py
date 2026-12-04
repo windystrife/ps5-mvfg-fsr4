@@ -19,7 +19,7 @@ FMT = {"rgba16f": ("VK_FORMAT_R16G16B16A16_SFLOAT", 8), "rg16f": ("VK_FORMAT_R16
        "rgba32f": ("VK_FORMAT_R32G32B32A32_SFLOAT", 16), "rg32f": ("VK_FORMAT_R32G32_SFLOAT", 8)}
 PS5_DIR = "/data/fsr4/f1/"
 FROM_FILE = {"in/q0/seq_color.bin", "in/q0/seq_velocity.bin", "in/q0/seq_depth.bin"}
-DUMP_DIR = "/data/fsr4/f1c/"  # F1c: what the chain writes, read back after the first run
+DUMP_DIR = "/data/fsr4/f2/"  # F2 (F1c before): what the chain writes, read back after the first run
 DUMP = {"st/S3_stuq_out.bin": "c_out.bin", "st/S3_stuq_reproj.bin": "c_reproj.bin",
         "st/S3_stuq_history.bin": "c_history.bin", "st/S3_stuq_recurrent.bin": "c_recurrent.bin"}
 F1B_TESTS = ("fetch", "store16", "store8", "sample", "quad", "lds", "ubo")
@@ -172,6 +172,7 @@ def main():
         o.append(c_words("f1_toy_%s" % name, words(os.path.join(toy, "f1_%s.spv" % name))))
     for name in F1B_TESTS:  # F1b: the image, subgroup, shared-memory and UBO checks
         o.append(c_words("f1b_spv_%s" % name, words(os.path.join(toy, "f1b_%s.spv" % name))))
+    o.append(c_words("f2_spv_copy", words(os.path.join(toy, "f2_copy.spv"))))  # F2: the game's images into ours
     for p in spv_names:
         o.append(c_words(spvs[p], words(os.path.join(run, p))))
     for name, data in blobs:

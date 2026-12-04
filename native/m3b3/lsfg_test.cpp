@@ -356,6 +356,9 @@ static inline uint64_t tsc(void)
 #ifndef G6_MVVIEW
 #error "g6_build_config.h does not define G6_MVVIEW"
 #endif
+#ifndef G6_FSR4_F2
+#define G6_FSR4_F2 0 /* FSR4 fork, F2/F3: the chain on the game's own frames + the TAA log (fsr4/fsr4_f2.inc) */
+#endif
 #ifndef G6_FSR4_F1
 #define G6_FSR4_F1 0 /* FSR4 fork, F1: the FP16 + student-chain test instead of frame generation (fsr4/fsr4_f1.inc) */
 #endif
@@ -1567,6 +1570,7 @@ static int replica_phase(VkDevice device, VmaAllocator allocator, uint32_t qf)
     return REP_OK;
 }
 
+#include "fsr4_wavefix.inc" /* FSR4 fork: the PS5 compute wave-ID fix, every build (build-lsfg.sh, G6_WAVEFIX) */
 #if G6_FSR4_F1
 #include "fsr4_f1.inc"
 #endif

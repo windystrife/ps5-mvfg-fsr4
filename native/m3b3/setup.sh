@@ -117,6 +117,9 @@ echo "#define G6_PROF ${G6_PROF:-0}" >> /tmp/g6_build_config.h
 # FSR4 fork, F1 (fsr4/fsr4_f1.inc): G6_FSR4_F1=1 builds the FP16 + student-chain test in place of frame generation;
 # its data header (fsr4/fsr4_f1_data.h, gitignored) comes from fsr4/gen_f1_h.py (toolchain/fsr4/build-f1-wsl.sh)
 echo "#define G6_FSR4_F1 ${G6_FSR4_F1:-0}" >> /tmp/g6_build_config.h
+# F2/F3 (fsr4/fsr4_f2.inc, with G6_FSR4_F1=1): the chain on the game's own frames + the TAA log
+echo "#define G6_FSR4_F2 ${G6_FSR4_F2:-0}" >> /tmp/g6_build_config.h
+cp "$M3/fsr4/fsr4_wavefix.inc" /tmp/fsr4_wavefix.inc  # the PS5 compute wave-ID fix (every build)
 if [ "${G6_FSR4_F1:-0}" = 1 ]; then
   if [ ! -f "$M3/fsr4/fsr4_f1_data.h" ]; then
     echo "setup.sh: G6_FSR4_F1=1 needs $M3/fsr4/fsr4_f1_data.h (python3 -I fsr4/gen_f1_h.py)" >&2
@@ -125,6 +128,7 @@ if [ "${G6_FSR4_F1:-0}" = 1 ]; then
   cp "$M3/fsr4/fsr4_f1.inc" /tmp/fsr4_f1.inc
   cp "$M3/fsr4/fsr4_f1b.inc" /tmp/fsr4_f1b.inc  # F1b: per-kernel checks, included by fsr4_f1.inc
   cp "$M3/fsr4/fsr4_f1_data.h" /tmp/fsr4_f1_data.h
+  cp "$M3/fsr4/fsr4_f2.inc" /tmp/fsr4_f2.inc  # F2/F3, included by fsr4_f1.inc
 fi
 cp "$M3/mvfg.inc" /tmp/mvfg.inc           # motion-vector frame generation (included only with G6_MVFG=1)
 if [ "$G6_FSR3" = 1 ]; then
