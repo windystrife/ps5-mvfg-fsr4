@@ -89,6 +89,17 @@ static void page_samples(const int *v, bool hdr, int out_now, int render_top)
         s.ups_help = "The game’s upscaler as shipped, nothing changed in it.\nNow: 2560x1440, no upscaling.";
         s.render_help = "Below the output: more fps, a softer picture.\nNow: 2560x1440, no upscaling.";
     }
+    /* MD_UPS_HELP="line 1|line 2": a live help text (menu.inc menu_ups_helps) to check and look at */
+    static char env_help[256];
+    if (const char *e = getenv("MD_UPS_HELP"))
+    {
+        snprintf(env_help, sizeof(env_help), "%s", e);
+        for (char *c = env_help; *c; c++)
+            if (*c == '|')
+                *c = '\n';
+        s.ups_help = env_help;
+        s.ups_greyed = getenv("MD_UPS_GREYED") != nullptr;
+    }
     md_build_pages(s);
 }
 

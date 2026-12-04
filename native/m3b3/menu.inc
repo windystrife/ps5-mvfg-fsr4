@@ -482,7 +482,7 @@ static int g_out_pick = OUT_1440;   /* the Output picked (OUT_1440 / OUT_4K) */
 #if G6_FSR4_F4
 /* fsr4/fsr4_f4.inc (below in this file's unit): the chains there are, from its table */
 static bool f4_has_pair(int family, uint32_t lw, uint32_t lh, uint32_t ow, uint32_t oh);
-static const char *f4_pairs_text(int family);
+static const char *f4_pairs_text(int family, uint32_t out_h);
 #endif
 static bool menu_ups_sizes(uint32_t sz[4]);
 static int menu_upscaler_now(void)
@@ -589,7 +589,19 @@ static void menu_ups_helps(int ups, bool greyed, const char **ups_help, const ch
         snprintf(now, sizeof(now), "Now: %ux%u → %ux%u.%s", sz[0], sz[1], sz[2], sz[3],
                  st == 1 ? " Switching..." : "");
     const char *l1, *l2_over = nullptr;
-    if (greyed)
+    char lock1[96];
+    if (greyed && G6_FSR4_F4 && menu_ul_ready() && known)
+    {
+        /* F4g: why the row is locked in this session, from the sizes running (never a pair that is not running): the
+         * launch render is the output too (no upscale step to replace), or there is no chain for the pair */
+        if (sz[0] == sz[2] && sz[1] == sz[3])
+            snprintf(lock1, sizeof(lock1), "Locked: launched at %ux%u, no upscale step.", sz[0], sz[1]);
+        else
+            snprintf(lock1, sizeof(lock1), "Locked: no FSR4 chain for %ux%u → %ux%u.", sz[0], sz[1], sz[2], sz[3]);
+        l1 = lock1;
+        l2_over = "Game patches: Launch upscale TO 1440P, or QUALITY.";
+    }
+    else if (greyed)
         l1 = menu_ul_ready() ? "Needs Launch resolution QUALITY 1440P (Game patches)."
                              : "Not available yet: the game’s upscaler is not hooked.";
     else if (st == 2)
@@ -602,9 +614,15 @@ static void menu_ups_helps(int ups, bool greyed, const char **ups_help, const ch
         const int fam = ups == UPS_FSR4FULL ? 1 : 0;
         const bool pair = known && f4_has_pair(fam, sz[0], sz[1], sz[2], sz[3]);
         /* a pair without a chain: say so, and the pairs there are in place of the "Now:" line */
-        l1 = pair || !known ? f4_pairs_text(fam) : "No chain for the sizes running now: GAME TAA shows.";
-        if (!(pair || !known))
-            l2_over = f4_pairs_text(fam);
+        if (pair || !known)
+            l1 = f4_pairs_text(fam, known ? sz[3] : 1440u);
+        else
+        {
+            /* F4g: the sizes running are named, so the family's list below reads as what there is, not what runs */
+            snprintf(lock1, sizeof(lock1), "No chain for %ux%u → %ux%u: GAME TAA shows.", sz[0], sz[1], sz[2], sz[3]);
+            l1 = lock1;
+            l2_over = f4_pairs_text(fam, known ? sz[3] : 1440u);
+        }
 #else
         l1 = "FSR4: not in this build.";
 #endif
@@ -976,6 +994,12 @@ static void menu_read_switches(void)
     g_ival[IT_SKIPINTRO] = flag_on("patch-skipintro") ? 1 : 0;
     g_ival[IT_WEATHER] = flag_on("patch-weather") ? 1 : 0;
     g_ival[IT_RES] = flag_on("profile-perf") ? 3 : flag_on("profile-fast") ? 2 : flag_on("profile-balanced") ? 1 : 0;
+#if G6_FSR4_F4
+    /* F4g: the two render-only values, in the loader's order (patches.inc gp_res_profile_want: the three above first) */
+    if (g_ival[IT_RES] == 0)
+        g_ival[IT_RES] = flag_on("profile-1080") ? 4 : flag_on("profile-720") ? 5 : 0;
+    g_ival[IT_F4LUP] = flag_on("launch-upscale") ? 1 : 0;
+#endif
     g_ival[IT_AUTO] = flag_on("noauto") ? 1 : 0; /* ON unless /data/ps5-fg-noauto (native/auto) */
     /* the output: 4K only with GAME TAA and /data/ps5-fg-output-4k (upscale_live.inc switches it through the game's
      * reset); otherwise the game's own 1440p */
@@ -1055,6 +1079,11 @@ static void menu_write_switches(void)
     flag_set("profile-balanced", g_ival[IT_RES] == 1);
     flag_set("profile-fast", g_ival[IT_RES] == 2);
     flag_set("profile-perf", g_ival[IT_RES] == 3);
+#if G6_FSR4_F4 /* F4g (a build without FSR4 leaves these three alone) */
+    flag_set("profile-1080", g_ival[IT_RES] == 4);
+    flag_set("profile-720", g_ival[IT_RES] == 5);
+    flag_set("launch-upscale", g_ival[IT_F4LUP] == 1);
+#endif
     flag_set("noauto", g_ival[IT_AUTO] == 1);
     if (g_ival[IT_UPSCALER] != UPS_PSSR) /* live: upscale_live.inc puts its hook in / out */
     {

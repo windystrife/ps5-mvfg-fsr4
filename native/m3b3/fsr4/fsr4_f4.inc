@@ -1701,50 +1701,39 @@ static bool f4_has_pair(int family, uint32_t lw, uint32_t lh, uint32_t ow, uint3
             return true;
     return false;
 }
-/* ... and the family's pairs as one help line, from the table: "FSR4: 1080/1116/1188/1260p→1440p, 1080/1440p→4K."
- * (each output with its render heights, rising). Written once per family; the same bytes whoever writes them. */
-static const char *f4_pairs_text(int family)
+/* ... and the family's pairs into one output as one help line, from the table: "FSR4: 1080/1116/1188/1260p → 1440p."
+ * (the render heights rising). F4g: one output a line - the output running (out_h 2160: 4K, anything else: 1440p) -
+ * since all of them no longer fit the help's width, and the line then names only what can run at this output.
+ * Written once per family and output; the same bytes whoever writes them. */
+static const char *f4_pairs_text(int family, uint32_t out_h)
 {
-    static char text[2][160];
-    static volatile int done[2] = {0, 0};
-    const int f = family ? 1 : 0;
-    if (__atomic_load_n(&done[f], __ATOMIC_ACQUIRE))
-        return text[f];
-    char t[160];
+    static char text[2][2][96];
+    static volatile int done[2][2] = {{0, 0}, {0, 0}};
+    const int f = family ? 1 : 0, o = out_h == 2160u ? 1 : 0;
+    if (__atomic_load_n(&done[f][o], __ATOMIC_ACQUIRE))
+        return text[f][o];
+    const uint32_t oh = o ? 2160u : 1440u;
+    char t[96];
     int n = snprintf(t, sizeof(t), "%s:", f ? "FSR4 FULL" : "FSR4");
-    uint32_t last_oh = 0;
-    for (int pass = 0; pass < 8 && n < (int)sizeof(t) - 24; pass++)
+    uint32_t last_lh = 0;
+    for (int k = 0; k < F4_NVAR && n < (int)sizeof(t) - 24; k++)
     {
-        /* the next output height up */
-        uint32_t oh = UINT32_MAX;
+        uint32_t lh = UINT32_MAX;
         for (int v = 0; v < F4_NVAR; v++)
-            if (f4_var_tab[v].family == f && f4_var_tab[v].oh > last_oh && f4_var_tab[v].oh < oh)
-                oh = f4_var_tab[v].oh;
-        if (oh == UINT32_MAX)
+            if (f4_var_tab[v].family == f && f4_var_tab[v].oh == oh && f4_var_tab[v].lh > last_lh && f4_var_tab[v].lh < lh)
+                lh = f4_var_tab[v].lh;
+        if (lh == UINT32_MAX)
             break;
-        n += snprintf(t + n, sizeof(t) - (size_t)n, "%s", last_oh ? ", " : " ");
-        uint32_t last_lh = 0;
-        for (int k = 0; k < F4_NVAR && n < (int)sizeof(t) - 24; k++)
-        {
-            uint32_t lh = UINT32_MAX;
-            for (int v = 0; v < F4_NVAR; v++)
-                if (f4_var_tab[v].family == f && f4_var_tab[v].oh == oh && f4_var_tab[v].lh > last_lh && f4_var_tab[v].lh < lh)
-                    lh = f4_var_tab[v].lh;
-            if (lh == UINT32_MAX)
-                break;
-            n += snprintf(t + n, sizeof(t) - (size_t)n, "%s%u", last_lh ? "/" : "", lh);
-            last_lh = lh;
-        }
-        if (oh == 2160u)
-            n += snprintf(t + n, sizeof(t) - (size_t)n, "p→4K");
-        else
-            n += snprintf(t + n, sizeof(t) - (size_t)n, "p→%up", oh);
-        last_oh = oh;
+        n += snprintf(t + n, sizeof(t) - (size_t)n, "%s%u", last_lh ? "/" : " ", lh);
+        last_lh = lh;
     }
-    snprintf(t + n, sizeof(t) - (size_t)n, ".");
-    memcpy(text[f], t, sizeof(t));
-    __atomic_store_n(&done[f], 1, __ATOMIC_RELEASE);
-    return text[f];
+    if (!last_lh)
+        snprintf(t + n, sizeof(t) - (size_t)n, " no chain into %s.", o ? "4K" : "1440p");
+    else
+        snprintf(t + n, sizeof(t) - (size_t)n, "p → %s.", o ? "4K" : "1440p");
+    memcpy(text[f][o], t, sizeof(t));
+    __atomic_store_n(&done[f][o], 1, __ATOMIC_RELEASE);
+    return text[f][o];
 }
 /* F4d: the render the game runs at = the launch profile it was patched with (native/one/patches.inc gp_res_profile),
  * unless the live render switch changed it since */
@@ -1754,16 +1743,24 @@ static void f4_log_profile(const char *when, uint32_t lw, uint32_t lh, uint32_t 
                              : lw == 2240u && lh == 1260u ? "BALANCED 1260P"
                              : lw == 2112u && lh == 1188u ? "FAST 1188P"
                              : lw == 1984u && lh == 1116u ? "PERF 1116P"
-                                                          : "none of the four launch profiles";
-    char s[400];
+                             : lw == 1920u && lh == 1080u ? "PERF 1080P (or the live Render row)"
+                             : lw == 1280u && lh == 720u  ? "PERF 720P (or the live Render row)"
+                                                          : "none of the launch profiles";
+    /* F4g: a launch profile without the launch upscale lowers the post chain with the render (patches.inc): the
+     * game's upscaler then has the same size in and out, and there is no upscale step for FSR4 to replace */
+    const char *const hint =
+        !(lw == ow && lh == oh) ? ""
+        : lw == 2560u ? " (render = output: nothing to upscale yet; GAME TAA / FSR4 with the Render row below 1440P)"
+                      : " (render = output: this launch profile lowered the post chain too, so there is NO upscale "
+                        "step and FSR4 cannot run; Game patches: Launch upscale TO 1440P, then restart the game - or "
+                        "PERF 1080P / PERF 720P, or QUALITY 1440P with the live Render row)";
+    char s[640];
     snprintf(s, sizeof(s),
              "launch profile (%s): the game renders %ux%u, its upscaler's output is %ux%u - %s; launched at a render "
              "height of %u; chains for this pair: FSR4 %s, FSR4 FULL %s%s",
              when, lw, lh, ow, oh, prof, g_ul_boot_rh, f4_has_pair(0, lw, lh, ow, oh) ? "yes" : "NO",
              f4_has_pair(1, lw, lh, ow, oh) ? "yes" : "NO",
-             lw == ow && lh == oh ? " (render = output: nothing to upscale; pick a Launch resolution below QUALITY and "
-                                    "restart, or the live render row)"
-                                  : "");
+             hint);
     F4L("%s\n", s);
     flog("/data/ps5-framegen-logs/ps5-worker.txt", "fsr4 F4d: %s\n", s);
 }
@@ -1783,7 +1780,7 @@ static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
         if (fd >= 0)
             close(fd);
     }
-    F4L("F4b (FSR4 fork) F4f: module start; student weights: %s; teacher: %s\n", F4_WEIGHTS, F4_TEACHER);
+    F4L("F4b (FSR4 fork) F4g: module start; student weights: %s; teacher: %s\n", F4_WEIGHTS, F4_TEACHER);
     f4_mem_report("module start, before FSR4's reservation", 0, true);
     /* F4b: FSR4's memory NOW, while the kernel still has it (on the console every chain failed for memory when it was
      * asked for at the first pick, after the game's resets): one block for the largest chain - both its output-size

@@ -77,6 +77,9 @@ enum
                   * reset, as up to F4d (/data/ps5-fg-fsr4-exp-step) */
     IT_F4TAA,    /* upscaling, F4 builds only (F4f, experimental): the game's TAA runs under FSR4 (default) / its
                   * dispatches are skipped on frames with FSR4's block (/data/ps5-fg-fsr4-skip-taa; fsr4_f4.inc) */
+    IT_F4LUP,    /* game patches, F4 builds only (F4g): the launch render (BALANCED / FAST / PERF 1116P) goes into the
+                  * game's own 1440p post chain, so the game's TAA has an upscale step FSR4 can replace
+                  * (/data/ps5-fg-launch-upscale, next launch; native/one/patches.inc) */
     IT_COUNT
 };
 /* the rows' values (a row's last name, past the ones a press steps through, is shown only: switches set by hand that
@@ -211,8 +214,15 @@ static const md_item MD_IT[IT_COUNT] = {
      "Skips the logo movie at startup (ZiZc3’s patch).\nApplies at the next launch."},
     {"☀", "Dynamic weather", 2, {"OFF", "ON"},
      "Rain, clouds & storms instead of always sunny.\nHSgod’s fix (experimental). At the next launch."},
+#if G6_FSR4_F4 /* F4g: two more, render only - the output stays the game's 1440p (patches.inc, launch upscale).
+                * The first four keep their places: the switches in /data are theirs */
+    {"▦", "Launch resolution", 6,
+     {"QUALITY 1440P", "BALANCED 1260P", "FAST 1188P", "PERF 1116P", "PERF 1080P", "PERF 720P"},
+     "The game’s launch render: lower is faster. PERF 1080P /\n720P keep a 1440p output (untested). At the next launch."},
+#else
     {"▦", "Launch resolution", 4, {"QUALITY 1440P", "BALANCED 1260P", "FAST 1188P", "PERF 1116P"},
      "The game’s launch render resolution, upscaled to 4K:\nlower is faster (GPU headroom). At the next launch."},
+#endif
     {"⚡", "Auto-launch", 2, {"ON", "OFF"},
      "With the auto-launcher ELF. OFF: launches run without\nframe generation until it is started again."},
     {"◈", "Your XML patches", 0, {},
@@ -230,6 +240,8 @@ static const md_item MD_IT[IT_COUNT] = {
      "SMOOTH: FSR4’s exposure follows the scene, no history\nreset. STEP: resets at each stop (as before). At once."},
     {"⚡", "Game TAA under FSR4", 2, {"RUN", "SKIP"},
      "Test. SKIP: the game’s TAA is not computed under FSR4.\nAlpha stays old; TAA ghosts briefly after. At once."},
+    {"▦", "Launch upscale", 2, {"OFF", "TO 1440P"},
+     "TO 1440P: 1260P / 1188P / 1116P render into a 1440p\noutput, so FSR4 can run (untested). At the next launch."},
 };
 /* the Render resolution row's values, the highest first: the row starts at the one the game launched with */
 static const char *const MD_RENDER_VALS[3] = {"1440P", "1080P", "720P"};
@@ -385,7 +397,14 @@ static void md_build_pages(const md_state &s)
     tuning[n++] = IT_SAVE;
     md_page_set(0, MAIN, (int)(sizeof(MAIN) / sizeof(MAIN[0])), s);
     md_page_set(1, tuning, n, s);
-    md_page_set(2, PATCHES, (int)(sizeof(PATCHES) / sizeof(PATCHES[0])), s);
+    int pat[MD_MAX_ITEMS], np = 0;
+    for (int i = 0; i < (int)(sizeof(PATCHES) / sizeof(PATCHES[0])) && np < MD_MAX_ITEMS; i++)
+    {
+        pat[np++] = PATCHES[i];
+        if (G6_FSR4_F4 && PATCHES[i] == IT_RES && np < MD_MAX_ITEMS) /* F4g: the launch upscale, under its row */
+            pat[np++] = IT_F4LUP;
+    }
+    md_page_set(2, pat, np, s);
     /* no Render resolution row without the live render resolution in this session (another upscaler, or the hook
      * could not go in) */
     int up[6], m = 0;
