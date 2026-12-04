@@ -191,7 +191,7 @@ static struct
     /* the last descriptors seen, by apply call (the worker's prediction of the next frame's) */
     f4_key hk[4];
     uint64_t hk_call[4];
-    bool said_key, said_barriers, said_first, said_profile;
+    bool said_key, said_barriers, said_first, said_profile, said_inflight;
     /* F4b: the memory reserved at module start (one block, every chain's images and buffers are cut from it) */
     VmaPool pool;
     uint64_t pool_bytes, last_want;
@@ -209,6 +209,19 @@ static volatile int g_f4_live_var = -1; /* the chain whose blocks the render thr
 static volatile int g_f4_layout = 0;    /* the game's command buffer: 0 not checked yet, 1 as expected, -1 not: off */
 static volatile int g_f4_nots = 0;
 static volatile uint64_t g_f4_use = 1;  /* the next block the render thread takes (it alone writes this) */
+/* F4e: render threads between "may I insert" and "inserted" (f4_apply_after). The worker frees a chain only while
+ * this is 0, read after it took g_f4_live_var away: a thread held up for longer than the drain's 200 ms between taking
+ * a block and noting it (last_seq) could else have its chain freed under it. The render thread only counts (one locked
+ * add each way): it never waits. Both sides use the strongest ordering - the count goes up BEFORE g_f4_live_var is
+ * read, g_f4_live_var goes to -1 BEFORE the count is read - so one of the two always sees the other. */
+static volatile int g_f4_inflight = 0;
+struct f4_inflight_scope
+{
+    f4_inflight_scope() { __atomic_add_fetch(&g_f4_inflight, 1, __ATOMIC_SEQ_CST); }
+    ~f4_inflight_scope() { __atomic_sub_fetch(&g_f4_inflight, 1, __ATOMIC_SEQ_CST); }
+    f4_inflight_scope(const f4_inflight_scope &) = delete;
+    f4_inflight_scope &operator=(const f4_inflight_scope &) = delete;
+};
 static volatile uint64_t g_f4_built = 0; /* the last block built (the worker alone writes this) */
 static struct
 {
@@ -384,7 +397,8 @@ static void f4_apply_after(uint64_t a, uint64_t b, bool inputs_ok, bool cut)
         __atomic_store_n(&g_f4_pub.seq, (ps | 1u) + 1u, __ATOMIC_RELEASE);
     }
     __atomic_store_n(&g_f4c.calls, call, __ATOMIC_RELEASE);
-    const int var = __atomic_load_n(&g_f4_live_var, __ATOMIC_ACQUIRE);
+    const f4_inflight_scope inflight; /* F4e: from here to every way out of this function (see g_f4_inflight) */
+    const int var = __atomic_load_n(&g_f4_live_var, __ATOMIC_SEQ_CST);
     if (var < 0 || __atomic_load_n(&g_f4_layout, __ATOMIC_ACQUIRE) < 0)
         return;
     if (g_f4_cb == 0)
@@ -1650,7 +1664,8 @@ static void f4_tick(void)
         if (want != g_f4.var)
         {
             /* no new insertions; its memory goes back once the GPU ran the last block that was inserted */
-            __atomic_store_n(&g_f4_live_var, -1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_f4_live_var, -1, __ATOMIC_SEQ_CST); /* F4e: before g_f4_inflight is read (DRAINING) */
+            g_f4.said_inflight = false;
             for (uint32_t i = 0; i < F4_RING; i++)
             {
                 int ready = F4S_READY;
@@ -1669,12 +1684,30 @@ static void f4_tick(void)
     case F4P_DRAINING:
     {
         const uint64_t ns = TSC_NS(g_f4.drain_t0, tsc());
+        /* F4e: no render thread inside f4_apply_after's insertion - read FIRST: g_f4_live_var is -1 since the drain
+         * began, so once this reads 0 no block can be taken any more and last_seq below is final. Not 0: nothing is
+         * freed this tick (the worker does not wait either; it looks again at its next loop) */
+        const int busy = __atomic_load_n(&g_f4_inflight, __ATOMIC_SEQ_CST);
         ps5vk_flush_cpu_cache((const void *)f4_marker(), 4);
         const uint64_t last = __atomic_load_n(&g_f4c.last_seq, __ATOMIC_ACQUIRE);
         const bool ran = last == 0 || (int32_t)(*f4_marker() - (uint32_t)last) >= 0;
         /* not by time alone: a block the GPU has not run yet may still be queued (a pause, rest mode) - freed unseen
          * only once the game has recorded 30 more frames since, i.e. that block was never submitted */
         const uint64_t more = __atomic_load_n(&g_f4c.calls, __ATOMIC_ACQUIRE) - g_f4.drain_calls;
+        if (busy != 0)
+        {
+            /* said once a drain, and only when it has lasted: a thread inside for 2 s is stopped (a debugger, a
+             * suspend), not slow - the chain stays until it is out, however long (freeing under it is the one thing
+             * this guards against; a render thread that never comes out means the game is gone) */
+            if (ns > 2000000000ull && !g_f4.said_inflight)
+            {
+                g_f4.said_inflight = true;
+                F4L("chain %s: %d render thread(s) still inside the insertion %llu ms after the drain began - not "
+                    "freed until they are out\n",
+                    f4_var_tab[g_f4.var].name, busy, (unsigned long long)(ns / 1000000ull));
+            }
+            break;
+        }
         if (ns > 200000000ull && (ran || (ns > 3000000000ull && more >= 30u)))
         {
             if (!ran)
