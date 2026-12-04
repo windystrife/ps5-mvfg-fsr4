@@ -7,11 +7,17 @@
  * FSR4 rides on GAME TAA's machinery (upscale_live.inc): the game renders small and its TAA upscales to the output,
  * as with GAME TAA. Then, each frame, right after the game's upscaler recorded its commands (mv_apply_hook), a block
  * built ahead by the frame worker is copied into the game's own command buffer: the exposure (2 small kernels), then
- * the 13 kernels of the chain, reading the game's colour / depth / motion through the game's own descriptors and
+ * the kernels of the chain (13: the student; 14: the teacher), reading the game's colour / depth / motion through the game's own descriptors and
  * storing the result over the TAA's output, through its descriptor too. What the game does after its upscaler
  * (post-processing, UI) then runs on FSR4's picture. A frame without a block shows the TAA's picture: never a hole.
  *
- * Three chains, by the live (render, output) pair: 1920x1080 -> 2560x1440 (S3_stuq), 1920x1080 -> 3840x2160
+ * F4c: a second family, the TEACHER - FSR4-Lite FP16, chain fp16P5h, 14 kernels (Upscaler > FSR4 FULL,
+ * /data/ps5-fg-upscaler-fsr4full) - for the same three pairs (P5h_q, P5h_4, P5h_4q), through the same insertion, the
+ * same exposure kernels and the same 112-byte UBO (the two generators write the same struct). Only the chain picked
+ * holds memory; FSR4 <-> FSR4 FULL frees one and builds the other (GAME TAA shows for those seconds). And a test
+ * switch, /data/ps5-fg-fsr4-jitflip (menu: FSR4 jitter FLIPPED): the jitter negated in the UBO, for both families.
+ *
+ * Three chains a family, by the live (render, output) pair: 1920x1080 -> 2560x1440 (S3_stuq), 1920x1080 -> 3840x2160
  * (S3_stu4) and 2560x1440 -> 3840x2160 (S3_stu4q; today's live upscaler switch renders 1080p or 720p at a 4K output,
  * upscale_live.inc's ul_switch_mode, so this pair only shows up once that offers 1440p). Any other pair: nothing is
  * inserted (the TAA shows). Only the pair in use holds memory; a change of pair frees the old chain (after the GPU ran
@@ -43,16 +49,18 @@
 #define F4_LOG "/data/ps5-framegen-logs/ps5-fsr4-f4.txt"
 #define F4_STATUS "/data/ps5-fg-status.txt"
 #define F4_FLAG "/data/ps5-fg-upscaler-fsr4" /* the menu's Upscaler row: FSR4 (with /data/ps5-fg-upscaler-taa) */
+#define F4_FLAG_FULL "/data/ps5-fg-upscaler-fsr4full" /* F4c: FSR4 FULL, the teacher chain (with ...-upscaler-taa) */
+#define F4_FLAG_JITFLIP "/data/ps5-fg-fsr4-jitflip"   /* F4c test: both jitter components negated in the UBO */
 #define F4_FLAG_NOTS "/data/ps5-fsr4-nots"   /* no GPU timestamps around the block */
 #define F4L(...) flog(F4_LOG, __VA_ARGS__)
 #define F4_RING 8u
 #define F4_MAX_WORDS 16384u
 #define F4_HEAD 25u /* a timestamp (8) + the opening barrier (17) */
 #define F4_TAIL 8u  /* a timestamp */
-#define F4_KERNELS 13
-#define F4_NDISP (F4_KERNELS + 2) /* + the two exposure kernels */
-#define F4_PIPE_EXPA F4_KERNELS
-#define F4_PIPE_EXPB (F4_KERNELS + 1)
+#define F4_KMAX 14 /* a chain's kernels at the most: the student has 13, the teacher 14 (pre, 12 passes, post) */
+#define F4_NPIPE (F4_KMAX + 2) /* + the two exposure kernels; a block is the chain's kernels + 2 dispatches */
+#define F4_PIPE_EXPA F4_KMAX
+#define F4_PIPE_EXPB (F4_KMAX + 1)
 #define F4_NOP1 0xffff1000u /* a one-word type-3 NOP */
 
 enum { F4K_SSBO, F4K_UBO, F4K_SIMG, F4K_TEX, F4K_SAMP };
@@ -92,11 +100,13 @@ struct f4_kern
 struct f4_variant
 {
     const char *name, *what;
+    int family; /* 0: the student (menu FSR4), 1: the teacher (menu FSR4 FULL) */
     uint32_t ow, oh, lw, lh, scratch;
-    f4_kern k[F4_KERNELS];
+    int nk;
+    f4_kern k[F4_KMAX];
 };
 #include "fsr4_f4_data.h"
-static_assert(F4_NKERN == F4_KERNELS, "fsr4_f4_data.h: not the 13-kernel chain");
+static_assert(F4_MAXK <= F4_KMAX, "fsr4_f4_data.h: a chain with more kernels than F4_KMAX");
 
 /* the four game images a block is built for, and the sizes the upscaler runs at */
 struct f4_key
@@ -135,20 +145,21 @@ static struct
     VkImage ximg[2]; /* the exposure: 32x32 partial sums, the 4x1 state */
     VmaAllocation ximg_a[2];
     VkImageView xview[2];
-    VkPipeline pipe[F4_NDISP];
-    VkPipelineLayout pl[F4_NDISP];
-    VkDescriptorSetLayout dsl[F4_NDISP];
-    VkShaderModule sm[F4_NDISP];
+    VkPipeline pipe[F4_NPIPE];
+    VkPipelineLayout pl[F4_NPIPE];
+    VkDescriptorSetLayout dsl[F4_NPIPE];
+    VkShaderModule sm[F4_NPIPE];
     /* the chain in use */
     int var, phase, step;
     bool failed[F4_NVAR];
+    bool left_out[F4_NVAR]; /* F4c: a teacher pair the reservation has no room for (f4_defer) */
     VkImage vimg[3]; /* history, reprojected, recurrent */
     VmaAllocation vimg_a[3];
     VkImageView vview[3];
     VkBuffer scratch, wbuf[F4_NW], ubo[F4_RING];
     VmaAllocation scratch_a, wbuf_a[F4_NW], ubo_a[F4_RING];
     void *ubo_map[F4_RING];
-    VkDescriptorSet set_mid[F4_KERNELS], set_slot[F4_RING][3], set_expa; /* per block: pre, head, exposure step 2 */
+    VkDescriptorSet set_mid[F4_KMAX], set_slot[F4_RING][3], set_expa; /* per block: pre, head, exposure step 2 */
     uint64_t bytes, drain_t0, drain_calls;
     uint32_t build_id, fence_val;
     uint64_t next_call;
@@ -159,11 +170,13 @@ static struct
     /* F4b: the memory reserved at module start (one block, every chain's images and buffers are cut from it) */
     VmaPool pool;
     uint64_t pool_bytes, last_want;
-    bool flag_prev;
+    int mode_prev;
 } g_f4;
 
 static f4_slot g_f4_slots[F4_RING];
-static volatile int g_f4_flag = 0;      /* FSR4 picked (the worker's poll) */
+static volatile int g_f4_flag = 0;      /* the worker's poll: 0 no FSR4, 1 FSR4 (the student), 2 FSR4 FULL (the teacher) */
+static volatile int g_f4_jitflip = 0;   /* F4c test: the jitter negated (F4_FLAG_JITFLIP) */
+static volatile uint32_t g_f4_jit[2] = {0u, 0u}; /* the jitter last written into a UBO (float bits), for the log */
 static volatile int g_f4_live_var = -1; /* the chain whose blocks the render thread may insert */
 static volatile int g_f4_layout = 0;    /* the game's command buffer: 0 not checked yet, 1 as expected, -1 not: off */
 static volatile int g_f4_nots = 0;
@@ -347,8 +360,18 @@ static void f4_apply_after(uint64_t a, uint64_t b, bool inputs_ok, bool cut)
         float jx, jy;
         memcpy(&jx, &jb[0], 4);
         memcpy(&jy, &jb[1], 4);
-        const float jxu = (jx == jx && jx > -1.0f && jx < 1.0f) ? jx : 0.0f;
-        const float jyu = (jy == jy && jy > -1.0f && jy < 1.0f) ? jy : 0.0f;
+        /* F4c test (menu: FSR4 jitter FLIPPED): both components negated - the sign the chains expect was never
+         * checked against this game's */
+        const float jsign = __atomic_load_n(&g_f4_jitflip, __ATOMIC_ACQUIRE) ? -1.0f : 1.0f;
+        const float jxu = (jx == jx && jx > -1.0f && jx < 1.0f) ? jsign * jx : 0.0f;
+        const float jyu = (jy == jy && jy > -1.0f && jy < 1.0f) ? jsign * jy : 0.0f;
+        {
+            uint32_t jb2[2];
+            memcpy(&jb2[0], &jxu, 4);
+            memcpy(&jb2[1], &jyu, 4);
+            g_f4_jit[0] = jb2[0];
+            g_f4_jit[1] = jb2[1];
+        }
         const float OW = (float)K.ow, OH = (float)K.oh, LW = (float)K.lw, LH = (float)K.lh;
         const float sx = OW / LW, sy = OH / LH;
         const float u16[16] = {1.0f / OW, 1.0f / OH, sx, sy, 1.0f / sx, 1.0f / sy, jxu, jyu,
@@ -692,7 +715,7 @@ static VkDescriptorSet f4_set(int k, const f4_bind *b, uint32_t nb, uint32_t blo
                 bi[i] = {g_f4.scratch, 0, V.scratch};
             else if (role == F4R_UBO)
                 bi[i] = {g_f4.ubo[block], 0, 112};
-            else if (role >= F4R_W && role < F4R_W + F4_NW)
+            else if (role >= F4R_W && role < F4R_W + F4_NW && g_f4.wbuf[role - F4R_W] != VK_NULL_HANDLE)
                 bi[i] = {g_f4.wbuf[role - F4R_W], 0, f4_w_tab[role - F4R_W].bytes};
             else
                 return VK_NULL_HANDLE;
@@ -731,7 +754,7 @@ static VkDescriptorSet f4_set(int k, const f4_bind *b, uint32_t nb, uint32_t blo
     return set;
 }
 
-/* the sets of one chain: 11 shared + 3 per block (pre, head, exposure step 2) + the exposure's step 1 = 36 */
+/* the sets of one chain: up to 12 shared + 3 per block (pre, head / post, exposure step 2) + the exposure's step 1 = 37 */
 static VkResult f4_dpool_make(void)
 {
     VkDescriptorPoolSize ps[5] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 96}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32},
@@ -753,7 +776,7 @@ static void f4_base_step(void)
     if (g_f4.base_step == 0)
     {
         F4L("F4 (FSR4 fork): FSR4 picked for the first time - the shared part (frame generation is OFF in this build); "
-            "weights: %s\n", F4_WEIGHTS);
+            "student weights: %s; teacher: %s\n", F4_WEIGHTS, F4_TEACHER);
         f4_mem_report("FSR4 first picked", 0, false);
         VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
         pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -819,7 +842,7 @@ static void f4_variant_destroy(void)
             F4L("F4: the descriptor pool could not be made again - FSR4 is off for this session\n");
         }
     }
-    for (int k = 0; k < F4_KERNELS; k++)
+    for (int k = 0; k < F4_KMAX; k++)
         f4_pipeline_destroy(k);
     for (int i = 0; i < 3; i++)
     {
@@ -846,9 +869,12 @@ static void f4_variant_destroy(void)
         g_f4.ubo[i] = VK_NULL_HANDLE;
         g_f4.ubo_map[i] = nullptr;
     }
-    if (g_f4.var >= 0)
+    const bool had = g_f4.var >= 0;
+    if (had)
         F4L("chain %s: freed (%.1f MiB)\n", f4_var_tab[g_f4.var].name, (double)g_f4.bytes / 1048576.0);
     g_f4.bytes = 0;
+    if (had)
+        f4_mem_report("after a chain was freed", 0, false); /* F4c: what the game itself holds now */
     g_f4.var = -1;
     g_f4.phase = F4P_NONE;
     g_f4.step = 0;
@@ -863,13 +889,23 @@ static void f4_variant_fail(const char *why, bool mem = false)
     f4_variant_destroy();
     g_f4.failed[v] = true;
 }
-/* one step a tick: 13 compiles, the memory, the sets */
+/* does chain V read weight buffer i */
+static bool f4_w_used(const f4_variant &V, int i)
+{
+    for (int k = 0; k < V.nk; k++)
+        for (uint32_t j = 0; j < V.k[k].nb; j++)
+            if (V.k[k].b[j].role == (uint32_t)(F4R_W + i))
+                return true;
+    return false;
+}
+/* one step a tick: the chain's compiles (13 or 14), the memory, the sets */
 static void f4_build_step(void)
 {
     const f4_variant &V = f4_var_tab[g_f4.var];
     if (g_f4.step == 0)
-        F4L("chain %s (%s): building - %d kernels, one a step; GAME TAA shows meanwhile\n", V.name, V.what, F4_KERNELS);
-    if (g_f4.step < F4_KERNELS)
+        F4L("chain %s (%s, %s): building - %d kernels, one a step; GAME TAA shows meanwhile\n", V.name,
+            V.family ? "FSR4 FULL, the teacher" : "FSR4, the student", V.what, V.nk);
+    if (g_f4.step < V.nk)
     {
         const f4_kern &K = V.k[g_f4.step];
         if (!f4_pipeline(g_f4.step, K.name, K.spv, K.words, K.b, K.nb))
@@ -880,7 +916,7 @@ static void f4_build_step(void)
         g_f4.step++;
         return;
     }
-    if (g_f4.step == F4_KERNELS)
+    if (g_f4.step == V.nk)
     {
         bool ok = f4_image(V.ow, V.oh, VK_FORMAT_R16G16B16A16_SFLOAT, true, true, &g_f4.vimg[0], &g_f4.vimg_a[0],
                            &g_f4.vview[0], "history");
@@ -897,6 +933,8 @@ static void f4_build_step(void)
         }
         for (int i = 0; i < F4_NW && ok; i++)
         {
+            if (!f4_w_used(V, i))
+                continue; /* the other family's */
             ok = f4_buffer(f4_w_tab[i].bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &g_f4.wbuf[i], &g_f4.wbuf_a[i], &m,
                            f4_w_tab[i].name);
             if (ok)
@@ -927,12 +965,12 @@ static void f4_build_step(void)
      * block resets the chain (the render thread's reset on a gap, and f4_exp_b.comp's on a state without this
      * build's tag), and a reset reads neither */
     bool ok = true;
-    for (int k = 1; k < F4_KERNELS - 1 && ok; k++)
+    for (int k = 1; k < V.nk - 1 && ok; k++)
         ok = (g_f4.set_mid[k] = f4_set(k, V.k[k].b, V.k[k].nb, 0)) != VK_NULL_HANDLE;
     for (uint32_t i = 0; i < F4_RING && ok; i++)
     {
         g_f4.set_slot[i][0] = f4_set(0, V.k[0].b, V.k[0].nb, i);
-        g_f4.set_slot[i][1] = f4_set(F4_KERNELS - 1, V.k[F4_KERNELS - 1].b, V.k[F4_KERNELS - 1].nb, i);
+        g_f4.set_slot[i][1] = f4_set(V.nk - 1, V.k[V.nk - 1].b, V.k[V.nk - 1].nb, i);
         /* the exposure's step 2: the sums, the state, this block's UBO as a storage buffer (written directly) */
         VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         ai.descriptorPool = g_f4.dpool;
@@ -1004,6 +1042,7 @@ static void f4_build_step(void)
     F4L("chain %s (%s): READY, build %u - %.1f MiB of its own (history, reprojected, recurrent, scratch, weights, %u "
         "UBOs); the output goes straight into the game's TAA image\n",
         V.name, V.what, g_f4.build_id, (double)g_f4.bytes / 1048576.0, F4_RING);
+    f4_mem_report("after a chain became READY", 0, false); /* F4c: what the game itself holds at this size */
 }
 
 /* the descriptors a block may be built for: what F2b measured (formats 71 / 22 / 29 / 71, the render and output
@@ -1056,14 +1095,15 @@ static bool f4_build_slot(uint64_t seq, const f4_key &K)
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     if (vkResetCommandBuffer(cmd, 0) != VK_SUCCESS || vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS)
         return false;
-    for (int d = 0; d < F4_NDISP; d++)
+    const int ndisp = V.nk + 2;
+    for (int d = 0; d < ndisp; d++)
     {
         /* the exposure first (the chain's pre and head read it), then the chain in order */
         const int k = d == 0 ? F4_PIPE_EXPA : d == 1 ? F4_PIPE_EXPB : d - 2;
         const VkDescriptorSet set = d == 0   ? g_f4.set_expa
                                     : d == 1 ? g_f4.set_slot[i][2]
                                     : k == 0 ? g_f4.set_slot[i][0]
-                                    : k == F4_KERNELS - 1 ? g_f4.set_slot[i][1]
+                                    : k == V.nk - 1 ? g_f4.set_slot[i][1]
                                                           : g_f4.set_mid[k];
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_f4.pipe[k]);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_f4.pl[k], 0, 1, &set, 0, nullptr);
@@ -1111,13 +1151,13 @@ static bool f4_build_slot(uint64_t seq, const f4_key &K)
         found++;
         p += 17u;
     }
-    if (found != (uint32_t)F4_NDISP)
+    if (found != (uint32_t)ndisp)
     {
         /* ps5vk's in-stream barrier is off, or not the packets this code knows: without them the kernels would read
          * each other's unfinished work */
         if (!g_f4.said_barriers)
             F4L("block %llu: %u in-stream barriers found in %u words, %d expected - FSR4 is off for this session\n",
-                (unsigned long long)seq, found, n, F4_NDISP);
+                (unsigned long long)seq, found, n, ndisp);
         g_f4.said_barriers = true;
         g_f4.dead = true;
         return false;
@@ -1167,7 +1207,7 @@ static bool f4_build_slot(uint64_t seq, const f4_key &K)
         g_f4.said_first = true;
         F4L("block %llu: %u words (%d dispatches, %u barriers on our fence %p from value %u, wait word %08x poll %u, "
             "timestamps %s)\n",
-            (unsigned long long)seq, s.words, F4_NDISP, found + 1u, (void *)f4_fence(), v0, w9, w16, ts ? "on" : "off");
+            (unsigned long long)seq, s.words, ndisp, found + 1u, (void *)f4_fence(), v0, w9, w16, ts ? "on" : "off");
     }
     return true;
 }
@@ -1226,23 +1266,33 @@ static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
         if (fd >= 0)
             close(fd);
     }
-    F4L("F4b (FSR4 fork): module start; weights: %s\n", F4_WEIGHTS);
+    F4L("F4b (FSR4 fork) F4c: module start; student weights: %s; teacher: %s\n", F4_WEIGHTS, F4_TEACHER);
     f4_mem_report("module start, before FSR4's reservation", 0, true);
     /* F4b: FSR4's memory NOW, while the kernel still has it (on the console every chain failed for memory when it was
      * asked for at the first pick, after the game's resets): one block for the largest chain - both its output-size
      * images, the recurrent state, the scratch buffer - plus the weights, the UBOs, the shared small images and a
      * margin; kept for the session, every chain cut from it (a VMA pool of exactly one block). */
     {
-        uint64_t need = 0;
+        /* F4c: each chain's own need - its three output-size images, its scratch, its weights - and the block is the
+         * largest of them + a margin (alignment between images and buffers, the UBOs, the 8x8 / exposure images),
+         * if that is 400 MiB at the most; else the teacher pairs that do not fit are left out (their size pair then
+         * shows GAME TAA under FSR4 FULL) and the block is the largest of the rest */
+        const uint64_t margin = 16ull << 20, cap = 400ull << 20;
+        uint64_t one[F4_NVAR], need = 0;
         for (int v = 0; v < F4_NVAR; v++)
         {
-            const uint64_t px = (uint64_t)f4_var_tab[v].ow * f4_var_tab[v].oh;
-            const uint64_t one = px * (8u + 8u + 4u) + f4_var_tab[v].scratch;
-            need = one > need ? one : need;
+            const f4_variant &V = f4_var_tab[v];
+            one[v] = (uint64_t)V.ow * V.oh * (8u + 8u + 4u) + V.scratch;
+            for (int i = 0; i < F4_NW; i++)
+                if (f4_w_used(V, i))
+                    one[v] += f4_w_tab[i].bytes + 0x10000u;
+            g_f4.left_out[v] = V.family == 1 && ((one[v] + margin + 0x1fffffull) & ~0x1fffffull) > cap;
+            F4L("  chain %-8s (%s, %s): %d kernels, needs %.1f MiB%s\n", V.name, V.family ? "FSR4 FULL" : "FSR4", V.what, V.nk,
+                (double)one[v] / 1048576.0, g_f4.left_out[v] ? " - LEFT OUT: over the 400 MiB the reservation may take" : "");
+            if (!g_f4.left_out[v])
+                need = one[v] > need ? one[v] : need;
         }
-        for (int i = 0; i < F4_NW; i++)
-            need += f4_w_tab[i].bytes + 0x10000u;
-        need += 16ull << 20; /* alignment between images and buffers, the UBOs, the 8x8 / exposure images */
+        need += margin;
         need = (need + 0x1fffffull) & ~0x1fffffull;
         VmaAllocationCreateInfo aci = {};
         aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
@@ -1285,14 +1335,17 @@ static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
         pthread_attr_destroy(&attr);
     }
     flog("/data/ps5-framegen-logs/ps5-worker.txt",
-         "fsr4 F4b: Upscaler > FSR4 (%s) builds the student chain when first picked; frame generation is OFF in this "
-         "build and its resources are not made; reserved %.1f MiB; weights: %s; status thread %d\n",
-         F4_FLAG, (double)g_f4.pool_bytes / 1048576.0, F4_WEIGHTS, rc);
+         "fsr4 F4c: Upscaler > FSR4 (%s, the student) / FSR4 FULL (%s, the teacher) build their chain when first "
+         "picked; frame generation is OFF in this build and its resources are not made; reserved %.1f MiB; student "
+         "weights: %s; teacher: %s; status thread %d\n",
+         F4_FLAG, F4_FLAG_FULL, (double)g_f4.pool_bytes / 1048576.0, F4_WEIGHTS, F4_TEACHER, rc);
 }
 /* twice a second, with the other switches */
 static void f4_poll(void)
 {
-    __atomic_store_n(&g_f4_flag, sw_on(F4_FLAG) && sw_on(UL_FLAG_TAA) ? 1 : 0, __ATOMIC_RELEASE);
+    const bool taa = sw_on(UL_FLAG_TAA);
+    __atomic_store_n(&g_f4_flag, !taa ? 0 : sw_on(F4_FLAG_FULL) ? 2 : sw_on(F4_FLAG) ? 1 : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_f4_jitflip, sw_on(F4_FLAG_JITFLIP) ? 1 : 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_f4_nots, sw_on(F4_FLAG_NOTS) ? 1 : 0, __ATOMIC_RELEASE);
 }
 /* every loop of the frame worker: one slow step at the most, then this frame's blocks */
@@ -1300,16 +1353,18 @@ static void f4_tick(void)
 {
     if (!g_f4.deferred || g_label == nullptr)
         return;
-    const bool flag = __atomic_load_n(&g_f4_flag, __ATOMIC_ACQUIRE) != 0;
-    /* F4b: FSR4 picked again (off -> on): a chain that failed may be tried once more - one try a pick, never a loop */
-    if (flag && !g_f4.flag_prev)
+    const int mode = __atomic_load_n(&g_f4_flag, __ATOMIC_ACQUIRE); /* 0 off, 1 FSR4, 2 FSR4 FULL */
+    const bool flag = mode != 0;
+    /* F4b: FSR4 picked again (off -> on, or the other of FSR4 / FSR4 FULL): a chain that failed may be tried once
+     * more - one try a pick, never a loop */
+    if (flag && mode != g_f4.mode_prev)
         for (int v = 0; v < F4_NVAR; v++)
             if (g_f4.failed[v])
             {
                 g_f4.failed[v] = false;
                 F4L("chain %s: FSR4 picked again - one more try\n", f4_var_tab[v].name);
             }
-    g_f4.flag_prev = flag;
+    g_f4.mode_prev = mode;
     f4_key K;
     uint64_t call = 0, t = 0;
     const bool have = f4_pub_read(&K, &call, &t) && TSC_NS(t, tsc()) < 1000000000ull;
@@ -1333,7 +1388,8 @@ static void f4_tick(void)
     else if (!g_f4.dead && __atomic_load_n(&g_ul_on, __ATOMIC_ACQUIRE))
         for (int v = 0; v < F4_NVAR; v++)
             if (K.lw == f4_var_tab[v].lw && K.lh == f4_var_tab[v].lh && K.ow == f4_var_tab[v].ow &&
-                K.oh == f4_var_tab[v].oh && !g_f4.failed[v] && (flag || g_f4.var == v))
+                K.oh == f4_var_tab[v].oh && !g_f4.failed[v] && !g_f4.left_out[v] &&
+                (flag ? f4_var_tab[v].family == mode - 1 : g_f4.var == v))
                 want = v;
     switch (g_f4.phase)
     {
@@ -1362,8 +1418,9 @@ static void f4_tick(void)
     case F4P_READY:
         if (want >= 0 && want != g_f4.var && f4_var_tab[want].ow == f4_var_tab[g_f4.var].ow &&
             f4_var_tab[want].oh == f4_var_tab[g_f4.var].oh && f4_var_tab[want].scratch == f4_var_tab[g_f4.var].scratch &&
+            f4_var_tab[want].family == f4_var_tab[g_f4.var].family && f4_var_tab[want].nk == f4_var_tab[g_f4.var].nk &&
             f4_var_tab[want].k[0].spv == f4_var_tab[g_f4.var].k[0].spv &&
-            f4_var_tab[want].k[F4_KERNELS - 1].spv == f4_var_tab[g_f4.var].k[F4_KERNELS - 1].spv)
+            f4_var_tab[want].k[f4_var_tab[want].nk - 1].spv == f4_var_tab[g_f4.var].k[f4_var_tab[want].nk - 1].spv)
         {
             /* the other 4K chain: the same kernels, images and scratch - only the render size differs, and that is in
              * each block's key and UBO. Blocks built for the old pair are dropped by their key. */
@@ -1438,12 +1495,14 @@ static void *f4_status_thread(void *)
         uint64_t call = 0, t = 0;
         const bool have = f4_pub_read(&K, &call, &t);
         const bool fsr4 = di != 0 && di * 2u >= dc;
+        const int lv = __atomic_load_n(&g_f4_live_var, __ATOMIC_ACQUIRE);
+        const bool full = lv >= 0 && lv < F4_NVAR && f4_var_tab[lv].family == 1;
         const unsigned c100 = (unsigned)(fps * 100.0 + 0.5);
         char line[256];
         const int n = snprintf(line, sizeof(line),
                                "v=1 seq=%llu fg=0 eng=- gens=0 base=%u out=%u hz=- ups=%s rin=%ux%u rout=%ux%u\n",
                                (unsigned long long)++seq, c100, c100,
-                               fsr4 ? "fsr4" : __atomic_load_n(&g_ul_on, __ATOMIC_ACQUIRE) ? "taa" : "off",
+                               fsr4 ? (full ? "fsr4full" : "fsr4") : __atomic_load_n(&g_ul_on, __ATOMIC_ACQUIRE) ? "taa" : "off",
                                have ? K.lw : 0u, have ? K.lh : 0u, have ? K.ow : 0u, have ? K.oh : 0u);
         const int fd = open(F4_STATUS ".tmp", O_WRONLY | O_CREAT | O_TRUNC, 0777);
         if (fd >= 0)
@@ -1474,12 +1533,15 @@ static void *f4_status_thread(void *)
         }
         const uint64_t c1[6] = {calls, ins, g_f4c.notready, g_f4c.keymiss, g_f4c.noroom, g_f4c.resets};
         const int var = g_f4.var, phase = g_f4.phase;
+        const uint32_t jbits[2] = {g_f4_jit[0], g_f4_jit[1]};
+        float jlog[2];
+        memcpy(jlog, jbits, 8);
         static const char *const pn[4] = {"none", "building", "ready", "draining"};
         F4L("15 s: chain %s (%s%s) render %ux%u output %ux%u | applies %llu, inserted %llu, skipped: not ready %llu, "
             "other images %llu, no room %llu | history resets %llu | totals: inserted %llu of %llu, not ready %llu, "
             "other images %llu, no room %llu, not in the buffer %llu, layout bad %llu | blocks built %llu, build "
             "fails %llu, images refused %llu, chain builds %llu | block %llu words, GPU %s%.2f ms min %.2f ms avg "
-            "(%d blocks) | marker %u of %llu, fence %u of %u\n",
+            "(%d blocks) | marker %u of %llu, fence %u of %u | jitter in the UBO %+.4f %+.4f (%s)\n",
             var >= 0 ? f4_var_tab[var].name : "-", pn[phase & 3], g_f4.dead ? ", OFF for the session" : "", have ? K.lw : 0u,
             have ? K.lh : 0u, have ? K.ow : 0u, have ? K.oh : 0u, (unsigned long long)(c1[0] - c0[0]),
             (unsigned long long)(c1[1] - c0[1]), (unsigned long long)(c1[2] - c0[2]), (unsigned long long)(c1[3] - c0[3]),
@@ -1489,7 +1551,8 @@ static void *f4_status_thread(void *)
             (unsigned long long)g_f4c.builds, (unsigned long long)g_f4c.build_fails, (unsigned long long)g_f4c.key_bad,
             (unsigned long long)g_f4c.rebuilds, (unsigned long long)g_f4c.words, ms_n ? "" : "(no timestamps) ",
             ms_n ? ms_min : 0.0, ms_n ? ms_sum / ms_n : 0.0, ms_n, (unsigned)*f4_marker(),
-            (unsigned long long)g_f4c.last_seq, (unsigned)*f4_fence(), g_f4.fence_val);
+            (unsigned long long)g_f4c.last_seq, (unsigned)*f4_fence(), g_f4.fence_val, (double)jlog[0], (double)jlog[1],
+            __atomic_load_n(&g_f4_jitflip, __ATOMIC_ACQUIRE) ? "FLIPPED" : "as the game holds it");
         memcpy(c0, c1, sizeof(c0));
     }
     return nullptr;

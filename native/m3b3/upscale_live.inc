@@ -296,6 +296,7 @@ static void ul_start_native(void)
         return;
     sw_set(UL_FLAG_TAA, false);
     sw_set("/data/ps5-fg-upscaler-fsr4", false); /* F4 (fsr4/fsr4_f4.inc): FSR4 rides on GAME TAA, off with it */
+    sw_set("/data/ps5-fg-upscaler-fsr4full", false); /* F4c: FSR4 FULL too */
     sw_set(UL_FLAG_OUT4K, false);
     sw_set(UL_FLAG_1080, false);
     sw_set(UL_FLAG_720, false);

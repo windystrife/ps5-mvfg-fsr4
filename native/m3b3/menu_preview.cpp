@@ -75,11 +75,11 @@ static void page_samples(const int *v, bool hdr, int out_now, int render_top)
     s.save_help = "Saves these settings as a .txt file in /data/ps5-fg-\npresets/: it joins the Preset row. Share it with others.";
     s.out_now = out_now >= 0 ? out_now : v[IT_OUTPUT];
     s.render_top = render_top;
-    s.render_off = !(v[IT_UPSCALER] == UPS_TAA || v[IT_UPSCALER] == UPS_FSR4); /* the Render resolution row greyed while the Upscaler is OFF */
-    s.out_off = !(v[IT_UPSCALER] == UPS_TAA || v[IT_UPSCALER] == UPS_FSR4); /* the Output row greyed while the Upscaler is OFF */
+    s.render_off = !(v[IT_UPSCALER] == UPS_TAA || v[IT_UPSCALER] == UPS_FSR4 || v[IT_UPSCALER] == UPS_FSR4FULL); /* the Render resolution row greyed while the Upscaler is OFF */
+    s.out_off = !(v[IT_UPSCALER] == UPS_TAA || v[IT_UPSCALER] == UPS_FSR4 || v[IT_UPSCALER] == UPS_FSR4FULL); /* the Output row greyed while the Upscaler is OFF */
     s.ups_stuck = false;
     /* the Upscaling rows' live help (menu.inc menu_ups_helps builds it from the sizes running now): samples */
-    if (v[IT_UPSCALER] == UPS_TAA || v[IT_UPSCALER] == UPS_FSR4)
+    if (v[IT_UPSCALER] == UPS_TAA || v[IT_UPSCALER] == UPS_FSR4 || v[IT_UPSCALER] == UPS_FSR4FULL)
     {
         s.ups_help = "The game’s own TAA upscales from the render below.\nNow: 1920x1080 → 2560x1440.";
         s.render_help = "Below the output: more fps, a softer picture.\nNow: 1920x1080 → 2560x1440.";

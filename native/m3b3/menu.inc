@@ -478,7 +478,7 @@ static int g_out_pick = OUT_1440;   /* the Output picked (OUT_1440 / OUT_4K) */
 /* the Upscaler row: OFF / GAME TAA from /data/ps5-fg-upscaler-taa (upscale_live.inc puts its slot-10 hook in or
  * out); PSSR, when the game runs it (mvview.inc hooked its apply), is shown only */
 /* GAME TAA's machinery runs (the live render / output rows apply): GAME TAA itself, or FSR4 on top of it (F4) */
-#define MENU_UPS_LIVE(v) ((v) == UPS_TAA || (v) == UPS_FSR4)
+#define MENU_UPS_LIVE(v) ((v) == UPS_TAA || (v) == UPS_FSR4 || (v) == UPS_FSR4FULL)
 static int menu_upscaler_now(void)
 {
 #if G6_MVVIEW
@@ -580,14 +580,15 @@ static void menu_ups_helps(int ups, bool greyed, const char **ups_help, const ch
     else if (st == 2)
         l1 = MENU_UPS_LIVE(ups) ? "Applies at the game’s next reset, or a restart."
                                 : "OFF applies at the game’s next reset, or a restart.";
-    else if (ups == UPS_FSR4)
+    else if (ups == UPS_FSR4 || ups == UPS_FSR4FULL)
     {
         /* fsr4/fsr4_f4.inc's three chains; any other pair shows GAME TAA's picture */
         const bool pair = known && ((sz[0] == 1920 && sz[1] == 1080 && sz[2] == 2560 && sz[3] == 1440) ||
                                     (sz[2] == 3840 && sz[3] == 2160 &&
                                      ((sz[0] == 1920 && sz[1] == 1080) || (sz[0] == 2560 && sz[1] == 1440))));
-        l1 = pair || !known ? "FSR4 (student): 1080p→1440p, 1080p→4K, 1440p→4K."
-                            : "FSR4 has no chain for this pair: GAME TAA shows.";
+        l1 = !(pair || !known)   ? "FSR4 has no chain for this pair: GAME TAA shows."
+             : ups == UPS_FSR4FULL ? "FSR4 FULL (teacher): 1080p→1440p, 1080p→4K, 1440p→4K."
+                                   : "FSR4 (student): 1080p→1440p, 1080p→4K, 1440p→4K.";
     }
     else
         l1 = ups == UPS_TAA ? "The game’s own TAA upscales from the render below."
@@ -961,8 +962,11 @@ static void menu_read_switches(void)
      * reset); otherwise the game's own 1440p */
     g_ival[IT_UPSCALER] = flag_on("upscaler-taa") ? UPS_TAA : UPS_OFF; /* OFF unless picked */
 #if G6_FSR4_F4
-    if (g_ival[IT_UPSCALER] == UPS_TAA && flag_on("upscaler-fsr4")) /* F4: FSR4 = GAME TAA's switch + its own */
+    if (g_ival[IT_UPSCALER] == UPS_TAA && flag_on("upscaler-fsr4full")) /* F4c: the teacher (it wins over FSR4's) */
+        g_ival[IT_UPSCALER] = UPS_FSR4FULL;
+    else if (g_ival[IT_UPSCALER] == UPS_TAA && flag_on("upscaler-fsr4")) /* F4: FSR4 = GAME TAA's switch + its own */
         g_ival[IT_UPSCALER] = UPS_FSR4;
+    g_ival[IT_F4JIT] = flag_on("fsr4-jitflip") ? 1 : 0;
 #endif
     g_out_pick = flag_on("output-4k") ? OUT_4K : OUT_1440;
     g_render_size = flag_on("render-720") ? 2 : flag_on("render-1080") ? 1 : 0; /* MD_RENDER_VALS */
@@ -1035,6 +1039,8 @@ static void menu_write_switches(void)
         flag_set("upscaler-taa", MENU_UPS_LIVE(g_ival[IT_UPSCALER]));
 #if G6_FSR4_F4
         flag_set("upscaler-fsr4", g_ival[IT_UPSCALER] == UPS_FSR4); /* fsr4/fsr4_f4.inc: live, no reset */
+        flag_set("upscaler-fsr4full", g_ival[IT_UPSCALER] == UPS_FSR4FULL);
+        flag_set("fsr4-jitflip", g_ival[IT_F4JIT] == 1); /* F4c test: read twice a second (f4_poll) */
 #endif
     }
     menu_render_write(); /* live: upscale_live.inc asks for the game's reset */

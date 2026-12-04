@@ -1,23 +1,30 @@
 #!/usr/bin/env python3
-"""F4 (FSR4 fork): build fsr4_f4_data.h - the student S3 as three chains: 1920x1080 -> 2560x1440 (S3_stuq, the
-kernels F1c/F2b proved against lavapipe and on the game's frames), 1920x1080 -> 3840x2160 (S3_stu4) and 2560x1440 ->
-3840x2160 (S3_stu4q) - the same network and weights with the sizes of a 4K output: generated, never run before F4.
-The two 4K chains come out as the same SPIR-V (the render size reaches the kernels through the UBO and the
-descriptors), so it is embedded once. Plus the two exposure kernels. All as C tables for fsr4_f4.inc.
+"""F4 / F4c (FSR4 fork): build fsr4_f4_data.h - the chains fsr4_f4.inc can put on screen, as C tables.
 
-usage: python3 -I gen_f4_h.py <chain dir> <exposure spv dir> <out .h>
-  <chain dir>: m3/make_student_chain.py <dir> runs/s3_t7/best.pt --res stuq,stu4,stu4q --nf 1  (jobs.txt, spv/, in/w_*.bin)
+The STUDENT S3 (menu: FSR4), 13 kernels: 1920x1080 -> 2560x1440 (S3_stuq, the kernels F1c/F2b proved against lavapipe
+and on the game's frames), 1920x1080 -> 3840x2160 (S3_stu4) and 2560x1440 -> 3840x2160 (S3_stu4q).
+The TEACHER, FSR4-Lite FP16 fp16P5h (menu: FSR4 FULL), 14 kernels: the same three pairs (P5h_q, P5h_4, P5h_4q).
+In both families the two 4K chains come out as the same SPIR-V (the render size reaches the kernels through the UBO
+and the descriptors), and identical SPIR-V is embedded once. Plus the two exposure kernels.
 
-Embedded: the SPIR-V kernels (26 distinct) and the 12 weight buffers (shared by both chains). NOT embedded: the frame inputs, the
-UBO and the exposure - in F4 they are the game's own images, a UBO written per frame and a texture the exposure kernels
-write. Each binding is named by its role, not by a file.
-The generated header holds pieces of the owner's student network: it is gitignored, never committed.
+usage: python3 -I gen_f4_h.py <student dir> <teacher dir> <exposure spv dir> <out .h>
+  <student dir>: m3/make_student_chain.py <dir> runs/s3_t7/best.pt --res stuq,stu4,stu4q --nf 1  (jobs.txt, spv/, in/w_*.bin)
+  <teacher dir>: fsr4/make_teacher_chain.py <dir>                                                 (the same three)
+
+Embedded: the SPIR-V kernels and the weight buffers of both families. NOT embedded: the frame inputs, the UBO and the
+exposure - in F4 they are the game's own images, a UBO written per frame and a texture the exposure kernels write.
+Each binding is named by its role, not by a file; a binding of a job line that the kernel itself does not declare is
+left out, one the kernel declares without a job token stops the build.
+The generated header holds pieces of the owner's student network and of FSR4: it is gitignored, never committed.
 """
 import os
 import sys
 
-CHAINS = (("S3_stuq", "1080p -> 1440p"), ("S3_stu4", "1080p -> 2160p"), ("S3_stu4q", "1440p -> 2160p"))
-KERNELS = ("pre", "d1", "l2a0", "l2a1", "d2", "l30", "l31", "l32", "u3", "l2b0", "l2b1", "u2", "head")
+SK = ("pre", "d1", "l2a0", "l2a1", "d2", "l30", "l31", "l32", "u3", "l2b0", "l2b1", "u2", "head")
+TK = ("pre",) + tuple("p%d" % i for i in range(1, 13)) + ("post",)
+# family (0 student, 1 teacher), chain, what, its kernels in run order
+CHAINS = ((0, "S3_stuq", "1080p -> 1440p", SK), (0, "S3_stu4", "1080p -> 2160p", SK), (0, "S3_stu4q", "1440p -> 2160p", SK),
+          (1, "P5h_q", "1080p -> 1440p", TK), (1, "P5h_4", "1080p -> 2160p", TK), (1, "P5h_4q", "1440p -> 2160p", TK))
 
 
 def die(msg):
@@ -29,6 +36,19 @@ def words(path):
     if len(b) % 4 or b[:4] != b"\x03\x02\x23\x07":
         die("not SPIR-V: " + path)
     return [int.from_bytes(b[i:i + 4], "little") for i in range(0, len(b), 4)]
+
+
+def spv_bindings(w):
+    """the binding numbers a SPIR-V module declares (OpDecorate ... Binding n)"""
+    out, i = set(), 5
+    while i < len(w):
+        n, op = w[i] >> 16, w[i] & 0xffff
+        if n == 0:
+            die("bad SPIR-V")
+        if op == 71 and n >= 4 and w[i + 2] == 33:
+            out.add(w[i + 3])
+        i += n
+    return out
 
 
 def c_words(name, w):
@@ -47,7 +67,7 @@ def c_bytes(name, b):
     return "\n".join(out)
 
 
-def role(chain, p, wt):
+def role(run, p, wt):
     """one binding token of a job line -> (number, kind, role, facts)"""
     n = int(p[0])
     if p[1] == "U":
@@ -72,21 +92,22 @@ def role(chain, p, wt):
     if tok.endswith(".scr"):
         return n, "SSBO", "F4R_SCRATCH", size
     if tok.startswith("in/w_"):
-        if tok not in wt:
-            wt.append(tok)
-        return n, "SSBO", "F4R_W + %d" % wt.index(tok), None
+        if (run, tok) not in wt:
+            wt.append((run, tok))
+        return n, "SSBO", "F4R_W + %d" % wt.index((run, tok)), None
     die("unknown buffer " + tok)
 
 
 def main():
-    if len(sys.argv) != 4:
+    if len(sys.argv) != 5:
         die(__doc__)
-    run, toy, out_h = sys.argv[1:]
-    lines = open(os.path.join(run, "jobs.txt")).read().splitlines()
+    runs, toy, out_h = sys.argv[1:3], sys.argv[3], sys.argv[4]
+    jobs = [open(os.path.join(r, "jobs.txt")).read().splitlines() for r in runs]
     wt, spv_c, variants, seen = [], [], [], {}
-    for chain, what in CHAINS:
+    for fam, chain, what, kernels in CHAINS:
+        run, lines = runs[fam], jobs[fam]
         kern, dims, scratch = [], {}, 0
-        for k in KERNELS:
+        for k in kernels:
             label = "%s_%s_f0" % (k, chain)
             ln = [x.split() for x in lines if x.startswith("run " + label + " ")]
             if len(ln) != 1:
@@ -94,22 +115,32 @@ def main():
             t = ln[0]
             if t[2] != "1" or t[4] != "main" or t[7] != "1":
                 die("unexpected job line " + label)
+            w = words(os.path.join(run, t[3]))
+            declared = spv_bindings(w)
             bl = []
             for tok in t[8:]:
-                n, kind, r, fact = role(chain, tok.split(":"), wt)
+                if int(tok.split(":")[0]) not in declared:
+                    continue  # a bench binding the kernel does not use
+                n, kind, r, fact = role(run, tok.split(":"), wt)
                 if r == "F4R_SCRATCH" and fact:
                     scratch = max(scratch, fact)
                 if isinstance(fact, tuple):
                     if dims.setdefault(r, fact) != fact:
                         die("%s: %s is %s and %s" % (chain, r, dims[r], fact))
                 bl.append((n, kind, r))
+            if declared != set(b[0] for b in bl):
+                die("%s: the kernel declares bindings %s, the job line gives %s" % (label, sorted(declared),
+                                                                                  sorted(b[0] for b in bl)))
             if len(bl) > 12:
                 die("more than 12 bindings in " + label)
-            w = words(os.path.join(run, t[3]))
             name = seen.setdefault(tuple(w), "f4_spv_%s_%s" % (chain, k))  # the same words: one array
             if name == "f4_spv_%s_%s" % (chain, k):
                 spv_c.append(c_words(name, w))
             kern.append((k, name, len(w), int(t[5]), int(t[6]), bl))
+        # only the first and the last kernel may touch the images and the UBO (fsr4_f4.inc: their sets are per block)
+        for k, name, nw, gx, gy, bl in kern[1:-1]:
+            if any(not (b[2] == "F4R_SCRATCH" or b[2].startswith("F4R_W")) for b in bl):
+                die("%s %s: a middle kernel with more than scratch and weights" % (chain, k))
         ow, oh = dims["F4R_HIST"]
         lw, lh = dims["F4R_COLOR"]
         for r, want in (("F4R_REPROJ", (ow, oh)), ("F4R_RECUR", (ow, oh)), ("F4R_OUT", (ow, oh)), ("F4R_VEL", (lw, lh)),
@@ -118,38 +149,43 @@ def main():
                 die("%s: %s is %s, expected %s" % (chain, r, dims.get(r), want))
         if scratch == 0:
             die(chain + ": no scratch size")
-        variants.append((chain, what, ow, oh, lw, lh, scratch, kern))
-    if len(wt) != 12:
-        die("expected 12 weight buffers, found %d" % len(wt))
+        variants.append((chain, what, fam, ow, oh, lw, lh, scratch, kern))
+    nstu = len([1 for run, t in wt if run == runs[0]])
+    if nstu != 12:
+        die("expected 12 student weight buffers, found %d" % nstu)
+    maxk = max(len(v[8]) for v in variants)
 
-    o = ["/* generated by native/m3b3/fsr4/gen_f4_h.py from the student S3 (chains S3_stuq and S3_stu4) - do not edit.",
-         " * Holds pieces of the owner's student network: gitignored, never committed. */",
+    o = ["/* generated by native/m3b3/fsr4/gen_f4_h.py from the student S3 and the FSR4-Lite FP16 teacher - do not edit.",
+         " * Holds pieces of the owner's student network and of FSR4: gitignored, never committed. */",
          "#pragma once", ""]
     o.append(c_words("f4_spv_exp_a", words(os.path.join(toy, "f4_exp_a.spv"))))
     o.append(c_words("f4_spv_exp_b", words(os.path.join(toy, "f4_exp_b.spv"))))
     o += spv_c
-    wsum = 0
-    for i, t in enumerate(wt):
+    wsum = [0, 0]
+    for i, (run, t) in enumerate(wt):
         data = open(os.path.join(run, t), "rb").read()
-        wsum += len(data)
+        wsum[runs.index(run)] += len(data)
         o.append(c_bytes("f4_w_%d" % i, data))
     o.append("")
-    # which student this is: make_student_chain.py's own comment lines ("# S3: <best.pt>, step N")
-    src = [x[2:].strip() for x in lines if x.startswith("# ") and ".pt" in x]
-    if not src:
-        die("jobs.txt does not name its checkpoint")
-    note = "; ".join(src).replace(chr(92), "/").replace(chr(34), "'")
-    o.append("#define F4_WEIGHTS %s%s%s" % (chr(34), note, chr(34)))
+    # which networks these are: the generators' own comment lines ("# S3: <best.pt>, step N", "# FULL: ...")
+    notes = []
+    for lines, key in ((jobs[0], ".pt"), (jobs[1], "# FULL:")):
+        src = [x[2:].strip() for x in lines if x.startswith("# ") and key in x]
+        if not src:
+            die("jobs.txt does not name its source")
+        notes.append("; ".join(src).replace(chr(92), "/").replace(chr(34), "'"))
+    o.append("#define F4_WEIGHTS %s%s%s" % (chr(34), notes[0], chr(34)))
+    o.append("#define F4_TEACHER %s%s%s" % (chr(34), notes[1], chr(34)))
     o.append("#define F4_NW %d" % len(wt))
-    o.append("#define F4_NKERN %d" % len(KERNELS))
+    o.append("#define F4_MAXK %d" % maxk)
     o.append("#define F4_NVAR %d" % len(variants))
     o.append("static const f4_blob f4_w_tab[F4_NW] = {")
-    for i, t in enumerate(wt):
+    for i, (run, t) in enumerate(wt):
         o.append('    {"%s", f4_w_%d, (uint32_t)sizeof(f4_w_%d)},' % (os.path.basename(t), i, i))
     o.append("};")
     o.append("static const f4_variant f4_var_tab[F4_NVAR] = {")
-    for chain, what, ow, oh, lw, lh, scratch, kern in variants:
-        o.append('    {"%s", "%s", %du, %du, %du, %du, %du, {' % (chain, what, ow, oh, lw, lh, scratch))
+    for chain, what, fam, ow, oh, lw, lh, scratch, kern in variants:
+        o.append('    {"%s", "%s", %d, %du, %du, %du, %du, %du, %d, {' % (chain, what, fam, ow, oh, lw, lh, scratch, len(kern)))
         for k, name, nw, gx, gy, bl in kern:
             bs = ", ".join("{%d, F4K_%s, %s}" % b for b in bl)
             o.append('        {"%s", %s, %du, %du, %du, %du, {%s}},' % (k, name, nw, gx, gy, len(bl), bs))
@@ -157,12 +193,14 @@ def main():
     o.append("};")
     o.append("")
     open(out_h, "w").write("\n".join(o))
-    print("gen_f4_h: %d chains x %d kernels (%d distinct SPIR-V), %d weight buffers (%d bytes) -> %s" % (
-        len(variants), len(KERNELS), len(spv_c), len(wt), wsum, out_h))
-    print("  weights: " + note)
-    for chain, what, ow, oh, lw, lh, scratch, kern in variants:
+    print("gen_f4_h: %d chains (%d distinct SPIR-V), weight buffers: student %d (%d bytes), teacher %d (%d bytes) -> %s" % (
+        len(variants), len(spv_c), nstu, wsum[0], len(wt) - nstu, wsum[1], out_h))
+    print("  student weights: " + notes[0])
+    print("  teacher: " + notes[1])
+    for chain, what, fam, ow, oh, lw, lh, scratch, kern in variants:
         own = ow * oh * (8 + 8 + 4) + scratch
-        print("  %-8s %s: scratch %d bytes, own images + scratch %.1f MB" % (chain, what, scratch, own / 1e6))
+        print("  %-8s %s: %d kernels, scratch %d bytes, own images + scratch %.1f MB (%.1f MiB)" % (
+            chain, what, len(kern), scratch, own / 1e6, own / 1048576.0))
 
 
 main()
