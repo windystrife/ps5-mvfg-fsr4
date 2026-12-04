@@ -80,6 +80,8 @@ enum
     IT_F4LUP,    /* game patches, F4 builds only (F4g): the launch render (BALANCED / FAST / PERF 1116P) goes into the
                   * game's own 1440p post chain, so the game's TAA has an upscale step FSR4 can replace
                   * (/data/ps5-fg-launch-upscale, next launch; native/one/patches.inc) */
+    IT_F4FG,     /* the main page, F4 builds only (F4i), in the Generator row's place: MOTION frame generation x2 beside
+                  * FSR4 (/data/ps5-fg-f4-fg, next launch; fsr4/fsr4_f4.inc f4fg_build) */
     IT_COUNT
 };
 /* the rows' values (a row's last name, past the ones a press steps through, is shown only: switches set by hand that
@@ -245,6 +247,7 @@ static const md_item MD_IT[IT_COUNT] = {
      "Test. SKIP: the game’s TAA is not computed under FSR4.\nAlpha stays old; TAA ghosts briefly after. At once."},
     {"▦", "Launch upscale", 2, {"OFF", "TO 1440P"},
      "TO 1440P: 1260P / 1188P / 1116P render into a 1440p\noutput, so FSR4 can run (untested). At the next launch."},
+    {"✦", "Frame gen", 2, {"OFF", "ON"}, ""}, /* F4i; help: MD_F4FG_HELP (md_page_set) */
 };
 /* the Render resolution row's values, the highest first: the row starts at the one the game launched with */
 static const char *const MD_RENDER_VALS[3] = {"1440P", "1080P", "720P"};
@@ -266,6 +269,21 @@ static const char *const MD_MODE_HELP[6] = {
     "No frame generation: the game’s own 30 fps, real\nframes only. The frame rate: at the next launch.",
     "Your /data switches make a mix no mode stands for.\nLeft / right picks a mode."};
 #endif
+/* F4i: the Frame gen row's help - [its value][MOTION runs beside FSR4 this session] - and, while it runs, the Mode
+ * row's names and help (one generated frame a real frame; none in 40 -> 120: two do not fit beside FSR4) */
+static const char *const MD_F4FG_HELP[2][2] = {
+    {"MOTION frame generation beside FSR4, 30→60. ON: at the\nnext launch, with PERF 1080P / PERF 720P.",
+     "OFF at the next launch: real frames only then.\nIt runs this session until the game closes."},
+    {"ON at the next launch (PERF 1080P / PERF 720P). If\nit cannot fit beside FSR4, the FSR4 log says why.",
+     "MOTION beside FSR4: one generated frame after each\nreal one (Mode 30→60 or 60→120). OFF: next launch."}};
+static const char *const MD_MODE_FG_NAMES[6] = {"40 LOCK 120HZ", "60→120", "30→60", "UNLOCK 60HZ", "OFF (30)", "OTHER"};
+static const char *const MD_MODE_FG_HELP[6] = {
+    "No generated frames: two do not fit beside FSR4.\n40 real fps; 120 Hz at once where the screen offers it.",
+    "Up to 60 real fps, 1 generated after each: 120 Hz.\nFSR4 rarely holds 60 fps: expect uneven pacing.",
+    "30 real fps, 1 generated after each: 60 on screen.\nThe pair for FSR4. Applies at once.",
+    "No generated frames. No 30 fps cap, at once:\nup to the output’s rate. FPS: Overlay → GAME FPS.",
+    "No generated frames. The game’s own 30 fps.\nThe frame rate: at the next launch.",
+    "Your /data switches make a mix no mode stands for.\nLeft / right picks a mode."};
 static const char *const MD_GEN_HELP[3] = {
     "The game’s own motion vectors: the sharpest picture.\nThe character guard (Tuning) keeps the player clean.",
     "Lossless Scaling’s frame generation: the cleanest HUD\nand menus. Its flow scale (Tuning) sets its cost.",
@@ -313,6 +331,7 @@ struct md_state
     bool ups_greyed; /* the Upscaler row can change nothing (no live upscaler, or another launch render) */
     /* when set (menu.inc, with what runs now): the Upscaler and Render rows' help, the greyed Output row's help */
     const char *ups_help = nullptr, *render_help = nullptr, *out_off_help = nullptr;
+    bool f4fg_now = false; /* F4i: MOTION runs beside FSR4 this session (menu.inc: g_f4fg_on) */
 };
 /* pages 0-2 and 4: the rows that apply now (md_build_pages), with the item each one is (page 3 is built in menu.inc) */
 static md_item g_md_rows[MD_PAGES][MD_MAX_ITEMS];
@@ -338,7 +357,17 @@ static void md_page_set(int page, const int *ids, int n, const md_state &s)
             it.help = s.preset_help ? s.preset_help : "";
         }
         else if (id == IT_MODE)
+        {
             it.help = MD_MODE_HELP[v >= 0 && v <= MODE_OTHER ? v : 0];
+            if (s.f4fg_now) /* F4i */
+            {
+                it.help = MD_MODE_FG_HELP[v >= 0 && v <= MODE_OTHER ? v : 0];
+                for (int j = 0; j < 6; j++)
+                    it.vals[j] = MD_MODE_FG_NAMES[j];
+            }
+        }
+        else if (id == IT_F4FG)
+            it.help = MD_F4FG_HELP[v == 1 ? 1 : 0][s.f4fg_now ? 1 : 0];
         else if (id == IT_GEN)
             it.help = MD_GEN_HELP[v >= 0 && v <= GEN_FSR3 ? v : 0];
         else if (id == IT_HUD)
@@ -382,7 +411,9 @@ static void md_page_set(int page, const int *ids, int n, const md_state &s)
  * LSFG in SDR, LSFG's rows show with LSFG, "LSFG in HDR" in HDR only) */
 static void md_build_pages(const md_state &s)
 {
-    static const int MAIN[] = {IT_PRESET, IT_MODE, IT_GEN, IT_RCAS, IT_COLOR, IT_TUNING, IT_UPSCALE, IT_PATCHES};
+    /* F4i: an FSR4 build runs MOTION only (or nothing): its Frame gen row takes the Generator row's place */
+    static const int MAIN[] = {IT_PRESET, IT_MODE, G6_FSR4_F4 ? IT_F4FG : IT_GEN, IT_RCAS, IT_COLOR, IT_TUNING, IT_UPSCALE,
+                               IT_PATCHES};
     static const int PATCHES[] = {IT_RES, IT_OVERLAY, IT_BLUR, IT_SKIPINTRO, IT_WEATHER, IT_AUTO, IT_XML};
     const int gen = s.v[IT_GEN];
     int tuning[MD_MAX_ITEMS], n = 0;

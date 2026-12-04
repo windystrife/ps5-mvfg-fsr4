@@ -685,6 +685,7 @@ static void menu_refresh(void)
                      : g_ival[IT_UPSCALER] == UPS_PSSR        ? MD_OUT_PSSR_HELP
                      : menu_ul_ready() && !menu_out_live() ? MD_OUT_NOLIVE_HELP
                                                               : MD_OUT_OFF_HELP;
+    s.f4fg_now = __atomic_load_n(&g_f4fg_on, __ATOMIC_ACQUIRE); /* F4i */
     md_build_pages(s);
     g_menu_change++;
 }
@@ -999,6 +1000,7 @@ static void menu_read_switches(void)
     if (g_ival[IT_RES] == 0)
         g_ival[IT_RES] = flag_on("profile-1080") ? 4 : flag_on("profile-720") ? 5 : 0;
     g_ival[IT_F4LUP] = flag_on("launch-upscale") ? 1 : 0;
+    g_ival[IT_F4FG] = flag_on("f4-fg") ? 1 : 0; /* F4i: MOTION beside FSR4 at the next launch */
 #endif
     g_ival[IT_AUTO] = flag_on("noauto") ? 1 : 0; /* ON unless /data/ps5-fg-noauto (native/auto) */
     /* the output: 4K only with GAME TAA and /data/ps5-fg-output-4k (upscale_live.inc switches it through the game's
@@ -1083,6 +1085,7 @@ static void menu_write_switches(void)
     flag_set("profile-1080", g_ival[IT_RES] == 4);
     flag_set("profile-720", g_ival[IT_RES] == 5);
     flag_set("launch-upscale", g_ival[IT_F4LUP] == 1);
+    flag_set("f4-fg", g_ival[IT_F4FG] == 1); /* F4i: read at module start (fsr4/fsr4_f4.inc f4_defer) */
 #endif
     flag_set("noauto", g_ival[IT_AUTO] == 1);
     if (g_ival[IT_UPSCALER] != UPS_PSSR) /* live: upscale_live.inc puts its hook in / out */

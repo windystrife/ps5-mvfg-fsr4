@@ -1646,6 +1646,278 @@ static void f4_log_profile(const char *when, uint32_t lw, uint32_t lh, uint32_t 
     flog("/data/ps5-framegen-logs/ps5-worker.txt", "fsr4 F4d: %s\n", s);
 }
 
+#if G6_FSR4_FG
+/* ================================================================ F4i: MOTION frame generation x2 beside FSR4 */
+/* The menu's Frame gen row (menu.inc, flag "f4-fg") asks for it at the next launch. Then, at module start:
+ *  - FSR4's reservation leaves out the 4K-output pairs, and the Output row stays at 1440P: that memory goes to MOTION;
+ *  - f4fg_build sizes one VMA pool exactly - the frame ring (3 x 32 MiB), two output images (2 x 32 MiB) and MOTION's
+ *    buffers and images at its 1920x1080 ring (mvfg_spv_f4i.h, ~128 MiB), each as the driver sizes it, placed in the
+ *    order they are made - and makes it only if the kernel has it with F4FG_HEADROOM left for the game (Fable's F4i
+ *    design: 552 MiB free at a PERF 1080P launch, ~456 MiB for FSR4 + MOTION, ~96 MiB left);
+ *  - the LSFG backend as a store only (patch_lsfg_store.py), then MOTION's 13 pipelines and its resources on the frame
+ *    worker, every allocation into that pool; then g_f4fg_on: one generated frame a real frame at the most
+ *    (loop_label_inline.inc), none in 40 -> 120.
+ * Anything short of that: real frames only, as F4h, and the F4 log says why. */
+#define F4FG_FLAG "/data/ps5-fg-f4-fg"
+#define F4FG_HEADROOM (80ull << 20) /* left free for the game after both pools (the kernel's free blocks, summed) */
+#define F4FG_MARGIN (4ull << 20)    /* on top of the placed sizes */
+static bool worker_run(void (*fn)(void *), void *arg, uint32_t timeout_ms); /* loop_label_inline.inc (below) */
+static bool g_f4fg_asked = false; /* Frame gen ON at launch */
+static VmaPool g_f4fg_pool = VK_NULL_HANDLE;
+static uint64_t g_f4fg_pool_bytes = 0;
+
+/* the kernel's free direct memory: the largest block (2 MiB aligned) and the free blocks summed walking up from 0 (a
+ * lower bound, as f4_mem_report says) */
+static void f4fg_free(uint64_t *big, uint64_t *sum)
+{
+    *big = *sum = 0;
+    if (!sceKernelAvailableDirectMemorySize)
+        return;
+    const int64_t total = sceKernelGetDirectMemorySize();
+    int64_t at = 0;
+    size_t z = 0;
+    if (sceKernelAvailableDirectMemorySize(0, total, 0x200000, &at, &z) == 0)
+        *big = z;
+    int blocks = 0;
+    int64_t from = 0;
+    while (blocks < 128 && from < total)
+    {
+        int64_t a2 = 0;
+        size_t z2 = 0;
+        if (sceKernelAvailableDirectMemorySize(from, total, 0x4000, &a2, &z2) != 0 || z2 == 0 || a2 < from)
+            break;
+        *sum += z2;
+        blocks++;
+        from = a2 + (int64_t)z2;
+    }
+}
+static uint64_t f4fg_align(uint64_t v, uint64_t a)
+{
+    return a > 1u ? (v + a - 1u) / a * a : v;
+}
+/* one image as the driver sizes it (a throw-away image of the same create info), placed at the next free byte past
+ * *at that its alignment and the buffer-image granularity allow */
+static bool f4fg_place_image(VkDevice device, uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage, uint64_t gran,
+                             uint64_t *at)
+{
+    VkImageCreateInfo ici = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = fmt;
+    ici.extent = {w, h, 1};
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = usage;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImage img = VK_NULL_HANDLE;
+    if (vkCreateImage(device, &ici, nullptr, &img) != VK_SUCCESS || img == VK_NULL_HANDLE)
+        return false;
+    VkMemoryRequirements r = {};
+    vkGetImageMemoryRequirements(device, img, &r);
+    vkDestroyImage(device, img, nullptr);
+    *at = f4fg_align(*at, r.alignment > gran ? r.alignment : gran) + r.size;
+    return true;
+}
+static bool f4fg_place_buffer(VkDevice device, uint64_t bytes, uint64_t gran, uint64_t *at)
+{
+    VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = bytes;
+    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT; /* mvfg.inc fg_buffer */
+    VkBuffer b = VK_NULL_HANDLE;
+    if (vkCreateBuffer(device, &bci, nullptr, &b) != VK_SUCCESS || b == VK_NULL_HANDLE)
+        return false;
+    VkMemoryRequirements r = {};
+    vkGetBufferMemoryRequirements(device, b, &r);
+    vkDestroyBuffer(device, b, nullptr);
+    *at = f4fg_align(*at, r.alignment > gran ? r.alignment : gran) + r.size;
+    return true;
+}
+static void f4fg_refuse(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void f4fg_refuse(const char *fmt, ...)
+{
+    char s[600];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(s, sizeof(s), fmt, ap);
+    va_end(ap);
+    F4L("F4i: Frame gen NOT built: %s - real frames only this session (FSR4 as F4h)\n", s);
+    flog("/data/ps5-framegen-logs/ps5-worker.txt", "fsr4 F4i: Frame gen NOT built: %s\n", s);
+}
+/* module start, after FSR4's reservation (f4_defer): the FG pool, the store and MOTION - or nothing */
+static void f4fg_build(VkDevice device, VmaAllocator allocator)
+{
+    /* 1. the launch render must fit MOTION's ring, or be the game's own 1440p (its Render row then offers 1080P / 720P:
+     *    a larger render is never snapshotted - fg_render_size - so those frames go out real) */
+    uint32_t z[4] = {0u, 0u, 0u, 0u};
+    if (mv_plausible(MV_OBJ_FALLBACK))
+        for (int i = 0; i < 4; i++)
+            z[i] = ul_ld32(MV_OBJ_FALLBACK, 0x44 + 4 * i);
+    bool sized = true;
+    for (int i = 0; i < 4; i++)
+        sized = sized && z[i] >= 180u && z[i] <= 7680u;
+    if (!sized)
+    {
+        f4fg_refuse("the game's upscaler holds no plausible sizes at module start (%u x %u -> %u x %u)", z[0], z[1], z[2],
+                    z[3]);
+        return;
+    }
+    const bool fits = z[0] <= FG_RW && z[1] <= FG_RH;
+    const bool quality = z[0] == 2560u && z[1] == 1440u && z[2] == 2560u && z[3] == 1440u;
+    if (!fits && !quality)
+    {
+        f4fg_refuse("this launch renders %u x %u, above MOTION's %u x %u ring beside FSR4 - Launch resolution PERF 1080P or "
+                    "PERF 720P (or QUALITY 1440P with the Render row at 1080P / 720P)",
+                    z[0], z[1], FG_RW, FG_RH);
+        return;
+    }
+    if (z[2] != 2560u || z[3] != 1440u)
+    {
+        f4fg_refuse("the game's upscaler outputs %u x %u, not the 1440p FSR4 runs at beside Frame gen", z[2], z[3]);
+        return;
+    }
+    /* 2. the pool's size: everything the store and mvfg_init make, as the driver sizes it, in that order */
+    VmaAllocatorInfo vai = {};
+    vmaGetAllocatorInfo(allocator, &vai);
+    VkPhysicalDeviceProperties pp = {};
+    vkGetPhysicalDeviceProperties(vai.physicalDevice, &pp);
+    const uint64_t gran = pp.limits.bufferImageGranularity ? pp.limits.bufferImageGranularity : 1u;
+    const VkImageUsageFlags ring_use = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    const VkImageUsageFlags out_use = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    const VkImageUsageFlags fg_use = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT; /* mvfg.inc fg_image */
+    uint64_t at = 0;
+    bool ok = true;
+    for (int i = 0; i < 3 && ok; i++)
+        ok = f4fg_place_image(device, LSFG_W, LSFG_H, LSFG_FORMAT, ring_use, gran, &at);
+    for (int i = 0; i < 2 && ok; i++)
+        ok = f4fg_place_image(device, LSFG_W, LSFG_H, VK_FORMAT_R8G8B8A8_UNORM, out_use, gran, &at);
+    const uint64_t store_bytes = at;
+    const uint64_t rn = (uint64_t)FG_RW * FG_RH;
+    ok = ok && f4fg_place_buffer(device, rn * 8u * 3u, gran, &at) && f4fg_place_buffer(device, rn * 4u * 2u, gran, &at) &&
+         f4fg_place_buffer(device, FG_TAGS_BYTES, gran, &at) && f4fg_place_buffer(device, FG_MASK_BYTES, gran, &at) &&
+         f4fg_place_image(device, FG_RW, FG_RH, VK_FORMAT_R16G16B16A16_SFLOAT, fg_use, gran, &at);
+    {
+        uint32_t lw = FG_RW, lh = FG_RH;
+        for (int l = 0; l <= FG_LEVELS && ok; l++)
+        {
+            if (l > 0)
+                lw = (lw + 1u) / 2u, lh = (lh + 1u) / 2u;
+            for (int h = 0; h < 2 && ok; h++)
+                ok = f4fg_place_image(device, lw, lh, VK_FORMAT_R16G16B16A16_SFLOAT, fg_use, gran, &at);
+        }
+    }
+    if (!ok)
+    {
+        f4fg_refuse("the driver refused a throw-away image or buffer while sizing the pool");
+        return;
+    }
+    const uint64_t need = f4fg_align(at + F4FG_MARGIN, 2ull << 20);
+    /* 3. the kernel must have it in one block, and the game keep F4FG_HEADROOM after it */
+    uint64_t big = 0, sum = 0;
+    f4fg_free(&big, &sum);
+    F4L("F4i: Frame gen pool: %.1f MiB (the store %.1f - frame ring 3 x %ux%u + outputs 2 x %ux%u; MOTION %.1f at its %ux%u "
+        "ring; + %.0f margin); the kernel has %.1f MiB in its largest block, %.1f MiB free in all; after the pool the game "
+        "would keep %.1f MiB (at least %.0f wanted)\n",
+        (double)need / 1048576.0, (double)store_bytes / 1048576.0, LSFG_W, LSFG_H, LSFG_W, LSFG_H,
+        (double)(at - store_bytes) / 1048576.0, FG_RW, FG_RH, (double)F4FG_MARGIN / 1048576.0, (double)big / 1048576.0,
+        (double)sum / 1048576.0, sum > need ? (double)(sum - need) / 1048576.0 : 0.0, (double)F4FG_HEADROOM / 1048576.0);
+    if (big < need || sum < need + F4FG_HEADROOM)
+    {
+        f4fg_refuse("not enough memory beside FSR4: the pool needs %.1f MiB in one block (the largest is %.1f) and %.0f MiB "
+                    "must stay free for the game (%.1f would)",
+                    (double)need / 1048576.0, (double)big / 1048576.0, (double)F4FG_HEADROOM / 1048576.0,
+                    sum > need ? (double)(sum - need) / 1048576.0 : 0.0);
+        return;
+    }
+    /* 4. the pool: one block, made now, kept for the session (FSR4's way) */
+    VmaAllocationCreateInfo aci = {};
+    aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
+    uint32_t type = 0;
+    VkResult r = vmaFindMemoryTypeIndex(allocator, ~0u, &aci, &type);
+    VmaPoolCreateInfo pci = {};
+    pci.memoryTypeIndex = type;
+    pci.blockSize = need;
+    pci.minBlockCount = 1;
+    pci.maxBlockCount = 1;
+    VmaPool pool = VK_NULL_HANDLE;
+    if (r == VK_SUCCESS)
+        r = vmaCreatePool(allocator, &pci, &pool);
+    if (r != VK_SUCCESS || pool == VK_NULL_HANDLE)
+    {
+        f4fg_refuse("the pool of %.1f MiB could not be made (%d)", (double)need / 1048576.0, (int)r);
+        f4_mem_report("after the failed Frame gen pool", need, true);
+        return;
+    }
+    /* 5. the store, from the pool */
+    g_alloc_pool = pool;
+    lsfg::Backend *const b = new lsfg::Backend();
+    std::string err;
+    bool store_ok = b->CreateStore(vai.physicalDevice, device, allocator, LSFG_W, LSFG_H, LSFG_FORMAT, err);
+    if (store_ok)
+    {
+        /* the copy-out is a plain memcpy into the display buffers only when the output is tiled as they are (ps5vk:
+         * 2 MiB alignment, lsfg_test.cpp's output check) - an F4 build made no present image to tile it through */
+        VkMemoryRequirements oreq = {};
+        vkGetImageMemoryRequirements(device, b->OutputImage(), &oreq);
+        if (oreq.alignment < 0x200000u)
+        {
+            store_ok = false;
+            err = "the output image is not tiled (alignment " + std::to_string((unsigned long long)oreq.alignment) + ")";
+        }
+    }
+    if (store_ok)
+    {
+        /* 6. MOTION: its pipelines and resources on the frame worker's stack (as lsfg_test.cpp builds it in other
+         *    builds), every allocation into the pool */
+        g_backend = b;
+        struct f4fg_boot
+        {
+            VkDevice device;
+            VmaAllocator allocator;
+        } boot = {device, allocator};
+        lsfg_heap_scope(1); /* the compiler's small blocks from our own arena, not the game's heap (heap.cpp) */
+        if (!worker_run([](void *p) { mvfg_init(((f4fg_boot *)p)->device, ((f4fg_boot *)p)->allocator); }, &boot, 3000))
+        {
+            flog("/data/ps5-framegen-logs/ps5-worker.txt",
+                 "fsr4 F4i: the frame worker did not take MOTION's start-up job - built on the start-up thread\n");
+            mvfg_init(device, allocator);
+        }
+        lsfg_heap_scope(-1);
+    }
+    g_alloc_pool = VK_NULL_HANDLE;
+    VmaDetailedStatistics st = {};
+    vmaCalculatePoolStatistics(allocator, pool, &st);
+    if (!store_ok || !g_fg_ready)
+    {
+        /* give back what can be: the store's images; the pool too when nothing of MOTION's is left in it (a pipeline
+         * that failed returns before any resource is made) */
+        g_backend = nullptr;
+        delete b;
+        vmaCalculatePoolStatistics(allocator, pool, &st);
+        const uint32_t left = st.statistics.allocationCount;
+        if (left == 0)
+            vmaDestroyPool(allocator, pool);
+        f4fg_refuse("%s; the pool %s", store_ok ? "MOTION could not be built (ps5-worker.txt: the mvfg: lines)" : err.c_str(),
+                    left == 0 ? "given back" : "KEPT: MOTION's resources are left in it");
+        return;
+    }
+    g_f4fg_pool = pool;
+    g_f4fg_pool_bytes = need;
+    __atomic_store_n(&g_f4fg_on, true, __ATOMIC_RELEASE);
+    F4L("F4i: Frame gen READY - MOTION x2 beside FSR4 (render up to %ux%u -> 4K display buffers): pool %.1f MiB, %.1f MiB "
+        "of it used by %u allocations; one generated frame a real frame (Mode 30->60 / 60->120; none in 40->120 / "
+        "UNLOCKED / OFF)\n",
+        FG_RW, FG_RH, (double)need / 1048576.0, (double)st.statistics.allocationBytes / 1048576.0,
+        st.statistics.allocationCount);
+    flog("/data/ps5-framegen-logs/ps5-worker.txt", "fsr4 F4i: Frame gen READY (MOTION beside FSR4, pool %.1f MiB)\n",
+         (double)need / 1048576.0);
+    f4_mem_report("after F4i's Frame gen pool", 0, true);
+}
+#endif /* G6_FSR4_FG */
+
 /* module_start: the device and the allocator are left here, and (F4b) FSR4's memory is reserved; the rest is made when
  * FSR4 is first picked */
 static void *f4_status_thread(void *);
@@ -1661,7 +1933,20 @@ static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
         if (fd >= 0)
             close(fd);
     }
-    F4L("F4b (FSR4 fork) F4h: module start; student weights: %s; teacher: %s\n", F4_WEIGHTS, F4_TEACHER);
+    F4L("F4b (FSR4 fork) F4i: module start; student weights: %s; teacher: %s\n", F4_WEIGHTS, F4_TEACHER);
+#if G6_FSR4_FG
+    /* F4i: Frame gen asked at launch - FSR4 keeps its 1440p-output pairs only and the Output row stays at 1440P, so
+     * that memory goes to MOTION (f4fg_build, after the reservation) */
+    g_f4fg_asked = sw_on(F4FG_FLAG);
+    if (g_f4fg_asked)
+    {
+        __atomic_store_n(&g_ul_out_ok, false, __ATOMIC_RELEASE);
+        F4L("F4i: Frame gen ON at launch (" F4FG_FLAG "): FSR4's 4K-output pairs are left out of its reservation and "
+            "the Output row stays at 1440P - their memory is MOTION's\n");
+    }
+    else
+        F4L("F4i: Frame gen OFF at launch (the menu's Frame gen row, then restart the game): real frames only\n");
+#endif
     f4_mem_report("module start, before FSR4's reservation", 0, true);
     /* F4b: FSR4's memory NOW, while the kernel still has it (on the console every chain failed for memory when it was
      * asked for at the first pick, after the game's resets): one block for the largest chain - both its output-size
@@ -1681,9 +1966,18 @@ static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
             for (int i = 0; i < F4_NW; i++)
                 if (f4_w_used(V, i))
                     one[v] += f4_w_tab[i].bytes + 0x10000u;
-            g_f4.left_out[v] = V.family == 1 && ((one[v] + margin + 0x1fffffull) & ~0x1fffffull) > cap;
+            const bool over = V.family == 1 && ((one[v] + margin + 0x1fffffull) & ~0x1fffffull) > cap;
+#if G6_FSR4_FG
+            const bool fg_out = g_f4fg_asked && V.oh == 2160u; /* F4i: Frame gen holds the 4K pairs' memory */
+#else
+            const bool fg_out = false;
+#endif
+            g_f4.left_out[v] = over || fg_out;
             F4L("  chain %-8s (%s, %s): %d kernels, needs %.1f MiB%s%s\n", V.name, V.family ? "FSR4 FULL" : "FSR4", V.what, V.nk,
-                (double)one[v] / 1048576.0, g_f4.left_out[v] ? " - LEFT OUT: over the 400 MiB the reservation may take" : "",
+                (double)one[v] / 1048576.0,
+                over     ? " - LEFT OUT: over the 400 MiB the reservation may take"
+                : fg_out ? " - LEFT OUT: Frame gen is on (F4i), its memory is MOTION's"
+                         : "",
                 f4_untrained(V) ? " - outside the student's trained range (1.333x-2.0x)" : "");
             if (!g_f4.left_out[v])
                 need = one[v] > need ? one[v] : need;
@@ -1732,6 +2026,10 @@ static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
             g_f4.said_profile = true;
         }
     }
+#if G6_FSR4_FG
+    if (g_f4fg_asked)
+        f4fg_build(device, allocator); /* F4i: MOTION beside FSR4, or nothing (the F4 log says why) */
+#endif
     g_f4.deferred = true;
     pthread_attr_t attr;
     pthread_t th = {};
@@ -1745,9 +2043,11 @@ static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
     }
     flog("/data/ps5-framegen-logs/ps5-worker.txt",
          "fsr4 F4c: Upscaler > FSR4 (%s, the student) / FSR4 FULL (%s, the teacher) build their chain when first "
-         "picked; frame generation is OFF in this build and its resources are not made; reserved %.1f MiB; student "
-         "weights: %s; teacher: %s; status thread %d\n",
-         F4_FLAG, F4_FLAG_FULL, (double)g_f4.pool_bytes / 1048576.0, F4_WEIGHTS, F4_TEACHER, rc);
+         "picked; frame generation %s; reserved %.1f MiB; student weights: %s; teacher: %s; status thread %d\n",
+         F4_FLAG, F4_FLAG_FULL,
+         __atomic_load_n(&g_f4fg_on, __ATOMIC_ACQUIRE) ? "ON (F4i: MOTION x2 beside FSR4)"
+                                                        : "OFF this session (its resources are not made)",
+         (double)g_f4.pool_bytes / 1048576.0, F4_WEIGHTS, F4_TEACHER, rc);
 }
 /* twice a second, with the other switches */
 static void f4_poll(void)
@@ -1958,10 +2258,18 @@ static void *f4_status_thread(void *)
         const int lv = __atomic_load_n(&g_f4_live_var, __ATOMIC_ACQUIRE);
         const bool full = lv >= 0 && lv < F4_NVAR && f4_var_tab[lv].family == 1;
         const unsigned c100 = (unsigned)(fps * 100.0 + 0.5);
+        /* F4i: MOTION beside FSR4 - the generated frames a real frame now (the worker's count, held at 1), the output
+         * rate from it, and the display's refresh */
+        const bool fgon = __atomic_load_n(&g_f4fg_on, __ATOMIC_ACQUIRE);
+        const uint32_t gn = fgon ? (g_gens > 1u ? 1u : (uint32_t)g_gens) : 0u;
+        char hz[16] = "-";
+        if (gn != 0u && g_vblank_ticks != 0u)
+            snprintf(hz, sizeof(hz), "%u", (unsigned)((double)g_tsc_hz * 100.0 / (double)g_vblank_ticks + 0.5));
         char line[256];
         const int n = snprintf(line, sizeof(line),
-                               "v=1 seq=%llu fg=0 eng=- gens=0 base=%u out=%u hz=- ups=%s rin=%ux%u rout=%ux%u\n",
-                               (unsigned long long)++seq, c100, c100,
+                               "v=1 seq=%llu fg=%u eng=%s gens=%u base=%u out=%u hz=%s ups=%s rin=%ux%u rout=%ux%u\n",
+                               (unsigned long long)++seq, gn != 0u ? 1u : 0u, fgon ? "mvfg" : "-", gn, c100,
+                               c100 * (1u + gn), hz,
                                fsr4 ? (full ? "fsr4full" : "fsr4") : __atomic_load_n(&g_ul_on, __ATOMIC_ACQUIRE) ? "taa" : "off",
                                have ? K.lw : 0u, have ? K.lh : 0u, have ? K.ow : 0u, have ? K.oh : 0u);
         const int fd = open(F4_STATUS ".tmp", O_WRONLY | O_CREAT | O_TRUNC, 0777);

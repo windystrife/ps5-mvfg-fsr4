@@ -47,8 +47,15 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 /* the ring's layout: 2560x1440, the largest render (the game never renders above the size it launched with, and this
  * is its launch size at a 1440p output). A smaller render fills the top-left pc.rw x pc.rh of each slot, the keys and
- * the images; the stride stays RW. */
-const uint RW = 2560u, RH = 1440u, RN = RW * RH;
+ * the images; the stride stays RW.
+ * F4i (MOTION beside FSR4): the same passes at a 1920x1080 ring (gen_mvfg_spv_h.sh MVFG_RW=1920 MVFG_RH=1080 ->
+ * mvfg_spv_f4i.h), 128 MiB instead of 222: the FSR4 build runs 1080p / 720p renders. mvfg.inc sizes its buffers and
+ * images from the header's MVFG_SPV_RW / MVFG_SPV_RH, so the two always agree. */
+#ifndef MVFG_RW
+#define MVFG_RW 2560u
+#define MVFG_RH 1440u
+#endif
+const uint RW = MVFG_RW, RH = MVFG_RH, RN = RW * RH;
 const float NEAR = 0.05;
 
 layout(push_constant) uniform PC

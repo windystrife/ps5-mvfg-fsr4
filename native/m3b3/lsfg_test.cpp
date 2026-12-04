@@ -250,6 +250,12 @@ extern "C" int setenv(const char *name, const char *value, int overwrite); /* th
 #define REG_MAGIC_MIRROR REG_MAGIC
 
 static lsfg::Backend *g_backend = nullptr;
+/* F4i (fsr4/fsr4_f4.inc f4fg_build): MOTION x2 beside FSR4 was built and runs this session (the menu's Frame gen row at
+ * launch, memory permitting); and the pool every allocation of that build step goes into (patch_lsfg_store.py gives
+ * LSFG's image makers lsfg_alloc_pool(); mvfg.inc's fg_image / fg_buffer read g_alloc_pool). Null outside that step. */
+static volatile bool g_f4fg_on = false;
+static VmaPool g_alloc_pool = VK_NULL_HANDLE;
+extern "C" VmaPool lsfg_alloc_pool(void) { return g_alloc_pool; }
 static VkDevice g_vkdevice = VK_NULL_HANDLE;
 static VmaAllocator g_allocator = VK_NULL_HANDLE;
 static VkQueue g_queue = VK_NULL_HANDLE;
@@ -361,6 +367,9 @@ static inline uint64_t tsc(void)
 #endif
 #ifndef G6_FSR4_F4
 #define G6_FSR4_F4 0 /* FSR4 fork, F4: the full module + the student chain over the game's TAA output (fsr4/fsr4_f4.inc) */
+#endif
+#ifndef G6_FSR4_FG
+#define G6_FSR4_FG 0 /* F4i (with G6_FSR4_F4): MOTION frame generation x2 beside FSR4 (patch_lsfg_store.py, f4fg_build) */
 #endif
 #ifndef G6_FSR4_F1
 #define G6_FSR4_F1 0 /* FSR4 fork, F1: the FP16 + student-chain test instead of frame generation (fsr4/fsr4_f1.inc) */

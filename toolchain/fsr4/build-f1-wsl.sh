@@ -46,8 +46,11 @@ if [ "${G6_FSR4_F4:-0}" = 1 ]; then
   [ -f native/one/ps5-fg.elf ] && [ ! -f native/one/ps5-fg-f0.elf ] && cp native/one/ps5-fg.elf native/one/ps5-fg-f0.elf
   (
     . "$TC/env.sh"
-    export G6_MULTIGEN=1 G6_INLINE=1 G6_MVFG=1 G6_FSR4_F1=0 G6_FSR4_F2=0 G6_FSR4_F4=1
+    export G6_MULTIGEN=1 G6_INLINE=1 G6_MVFG=1 G6_FSR4_F1=0 G6_FSR4_F2=0 G6_FSR4_F4=1 G6_FSR4_FG=${G6_FSR4_FG:-1}
     bash "$M3/gen_mvfg_spv_h.sh"
+    if [ "$G6_FSR4_FG" = 1 ]; then # F4i: MOTION's passes at its 1920x1080 ring beside FSR4
+      MVFG_RW=1920 MVFG_RH=1080 MVFG_OUT=mvfg_spv_f4i.h bash "$M3/gen_mvfg_spv_h.sh"
+    fi
     bash "$M3/setup.sh" > /dev/null
     bash "$M3/build-lsfg.sh" > "$TC/module-build-f4.log" 2>&1 || { tail -60 "$TC/module-build-f4.log"; exit 1; }
     if grep -n "error:" "$TC/module-build-f4.log"; then exit 1; fi

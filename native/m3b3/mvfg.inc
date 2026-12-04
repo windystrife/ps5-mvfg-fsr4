@@ -22,9 +22,14 @@
 #include "mvfg_spv.h"
 
 /* the ring and the images: the largest render (2560x1440, a 1440p launch; the game never renders above its launch
- * size). The live size (the motion texture's own descriptor, each block) is what the passes run at. */
-#define FG_RW 2560u
-#define FG_RH 1440u
+ * size). The live size (the motion texture's own descriptor, each block) is what the passes run at.
+ * F4i: the size the passes were compiled for (mvfg_spv.h: 2560x1440; mvfg_spv_f4i.h, MOTION beside FSR4: 1920x1080) -
+ * the shader's buffer strides are these, so the buffers and images must be exactly as large */
+#ifndef MVFG_SPV_RW
+#error "mvfg_spv.h names no ring size: run gen_mvfg_spv_h.sh"
+#endif
+#define FG_RW MVFG_SPV_RW
+#define FG_RH MVFG_SPV_RH
 #define FG_OW 3840u
 #define FG_OH 2160u
 /* build 23: 9 levels (down to 5x3), was 6 (down to 40x23). A hole wider than the coarsest cell (64 texels) found no
@@ -375,6 +380,7 @@ static VkImageView fg_image(VkDevice device, VmaAllocator allocator, uint32_t w,
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     VmaAllocationCreateInfo aci = {};
     aci.usage = VMA_MEMORY_USAGE_GPU_ONLY;
+    aci.pool = g_alloc_pool; /* F4i: the FG pool while f4fg_build runs (null otherwise: the allocator's own blocks) */
     VkImage image = VK_NULL_HANDLE;
     VmaAllocation alloc = VK_NULL_HANDLE;
     if (vmaCreateImage(allocator, &ici, &aci, &image, &alloc, nullptr) != VK_SUCCESS)
@@ -395,6 +401,7 @@ static VkBuffer fg_buffer(VmaAllocator allocator, VkDeviceSize bytes, bool mappe
     bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
     VmaAllocationCreateInfo aci = {};
     aci.usage = mapped ? VMA_MEMORY_USAGE_CPU_TO_GPU : VMA_MEMORY_USAGE_GPU_ONLY;
+    aci.pool = g_alloc_pool; /* F4i, as fg_image */
     if (mapped)
         aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
     VkBuffer buffer = VK_NULL_HANDLE;
@@ -687,6 +694,8 @@ static void mvfg_init(VkDevice device, VmaAllocator allocator)
                 const VkImageView a = g_backend->FrameView((uint64_t)((r + 2) % 3)); /* frame count - 1 */
                 const VkImageView b = g_backend->FrameView((uint64_t)r);             /* frame count */
                 const VkImageView out = g_backend->OutputView((uint32_t)g, (uint32_t)target);
+                if (a && b && !out && g == 1)
+                    continue; /* F4i: the store has no second generation's outputs (x2 only: gens is held at 1) */
                 if (!a || !b || !out)
                 {
                     sets = false;
@@ -1090,7 +1099,7 @@ static void mvfg_poll(void)
     {
         g_fg_uim_search_want = false;
         /* F4b: the UI masks only serve generated frames - no capture of a game frame for them in an F4 build */
-        if (!G6_FSR4_F4 && g_fg_uimask_want && g_fg_uim_searches < UIM_SEARCHES && dcbp_arm(true))
+        if ((!G6_FSR4_F4 || g_f4fg_on) && g_fg_uimask_want && g_fg_uim_searches < UIM_SEARCHES && dcbp_arm(true))
             flog("/data/ps5-framegen-logs/ps5-worker.txt", "uimask: no check agreed in %u - looking for the game's UI layer in one frame's "
                  "draws (search %d of %d)\n", UIM_SEARCH_AFTER, ++g_fg_uim_searches, UIM_SEARCHES);
     }
@@ -1382,7 +1391,8 @@ static void mvfg_poll(void)
     /* the generator: MOTION by default (2026-11-30: testers without the old opt-in flag were all on LSFG in SDR);
      * /data/ps5-fg-lsfg picks LSFG (the menu's Generator row writes it). The old /data/ps5-fg-mvfg flag only ever meant
      * MOTION, which is now the default anyway. */
-    const bool mvfg_flag = !sw_on("/data/ps5-fg-lsfg");
+    /* F4i: MOTION only in an FSR4 build (its backend is a store: no LSFG chain, and no FSR3) */
+    const bool mvfg_flag = G6_FSR4_F4 || !sw_on("/data/ps5-fg-lsfg");
 #if G6_FSR3
     /* MOTION is off only while FSR3 actually runs: selected but not built (yet), or failed to build, MOTION stays on -
      * falling through to LSFG instead brought back its green frames in HDR (fsr3.inc polls first, fsr3_active) */

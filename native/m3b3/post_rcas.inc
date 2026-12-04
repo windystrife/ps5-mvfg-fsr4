@@ -218,6 +218,12 @@ static void post_rcas_init(VkDevice device, VmaAllocator allocator)
         flog(L, "post: needs g_backend\n");
         return;
     }
+    if (G6_FSR4_F4)
+    {
+        /* F4i: an FSR4 build's backend is MOTION's store, its memory counted to the MiB (f4fg_build) */
+        flog(L, "post: not in an FSR4 build\n");
+        return;
+    }
     const VkDescriptorType SI = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, SB = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                            ST = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, CS = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     const VkDescriptorType t_rcas[] = {SI, SB, ST};

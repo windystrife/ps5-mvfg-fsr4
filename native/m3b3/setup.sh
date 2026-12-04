@@ -79,6 +79,17 @@ fi
 if [ "${G6_FRAMES_DEVICE_LOCAL:-0}" = 1 ]; then
   python3 "$M3/patch_lsfg_frames_devlocal.py"
 fi
+# 2c2. G6_FSR4_FG=1 (F4i, only with G6_FSR4_F4=1): MOTION frame generation beside FSR4 - the LSFG backend as a plain
+#      image store (the frame ring + two output images, no shaders, no chain), every allocation from one exact pool
+#      (patch_lsfg_store.py; fsr4/fsr4_f4.inc f4fg_build)
+G6_FSR4_FG=${G6_FSR4_FG:-0}
+if [ "$G6_FSR4_FG" = 1 ]; then
+  if [ "${G6_FSR4_F4:-0}" != 1 ] || [ "$G6_MVFG" != 1 ]; then
+    echo "setup.sh: G6_FSR4_FG=1 is F4i: it needs G6_FSR4_F4=1 (with G6_MVFG=1)" >&2
+    exit 1
+  fi
+  python3 "$M3/patch_lsfg_store.py"
+fi
 # 2d. G6_LSFG_QUALITY=1: LSFG 3.1's quality shader set (four channels through alpha..delta, less ghosting, more GPU)
 #     in place of the performance set; lsfg_quality/ holds the replaced passes. Must run after every other LSFG patch.
 G6_LSFG_QUALITY=${G6_LSFG_QUALITY:-0}
@@ -122,6 +133,7 @@ echo "#define G6_FSR4_F2 ${G6_FSR4_F2:-0}" >> /tmp/g6_build_config.h
 # F4 (fsr4/fsr4_f4.inc, the FULL module, never with G6_FSR4_F1): the student chain over the game's TAA output, picked in
 # the menu; its data header (fsr4/fsr4_f4_data.h, gitignored) comes from fsr4/gen_f4_h.py
 echo "#define G6_FSR4_F4 ${G6_FSR4_F4:-0}" >> /tmp/g6_build_config.h
+echo "#define G6_FSR4_FG $G6_FSR4_FG" >> /tmp/g6_build_config.h  # F4i: MOTION x2 beside FSR4 (above)
 if [ "${G6_FSR4_F4:-0}" = 1 ]; then
   if [ "${G6_FSR4_F1:-0}" = 1 ] || [ "$G6_MVVIEW" != 1 ] || [ "$G6_MVFG" != 1 ]; then
     echo "setup.sh: G6_FSR4_F4=1 is the full module (G6_MVFG=1, the inline loop), without G6_FSR4_F1" >&2
@@ -168,9 +180,15 @@ cp "$M3/menu_font.h" /tmp/menu_font.h     # its text (gen_menu_font.py from Deja
 # mvfg_spv.h must be compiled from the mvfg.comp in the tree (2b0249f changed the shader without regenerating it, so
 # its builds kept running the older resolve): refuse a stale header instead of building with it
 mvfg_want=$(tr -d '\r' < "$M3/mvfg.comp" | (sha256sum 2>/dev/null || shasum -a 256) | cut -c1-16)
-mvfg_have=$(sed -n 's/^#define MVFG_SRC_HASH "\([0-9a-f]*\)".*/\1/p' "$M3/mvfg_spv.h")
+# F4i (G6_FSR4_FG=1): the passes at a 1920x1080 ring, mvfg_spv_f4i.h (gen_mvfg_spv_h.sh with MVFG_RW=1920 MVFG_RH=1080
+# MVFG_OUT=mvfg_spv_f4i.h), go in as mvfg_spv.h
+mvfg_hdr=mvfg_spv.h
+if [ "$G6_FSR4_FG" = 1 ]; then
+  mvfg_hdr=mvfg_spv_f4i.h
+fi
+mvfg_have=$(sed -n 's/^#define MVFG_SRC_HASH "\([0-9a-f]*\)".*/\1/p' "$M3/$mvfg_hdr")
 if [ "$mvfg_have" != "$mvfg_want" ]; then
-  echo "FAIL: mvfg_spv.h is stale (built from mvfg.comp ${mvfg_have:-unknown}, the tree has $mvfg_want): run native/m3b3/gen_mvfg_spv_h.sh" >&2
+  echo "FAIL: $mvfg_hdr is stale (built from mvfg.comp ${mvfg_have:-unknown}, the tree has $mvfg_want): run native/m3b3/gen_mvfg_spv_h.sh" >&2
   exit 1
 fi
 # the same guard for mvview_spv.h (both of its sources, in this order, no separator), so editing mvview.comp
@@ -194,7 +212,7 @@ if [ "$G6_MVFG" = 1 ]; then
 fi
 cp "$M3/padhook.inc" /tmp/padhook.inc     # remote camera control for unattended testing (final-1160)
 cp "$M3/antilag.inc" /tmp/antilag.inc     # Anti-Lag 2 / Reflex-style pre-input pacer (/data/ps5-fg-antilag)
-cp "$M3/mvfg_spv.h" /tmp/mvfg_spv.h       # its passes (gen_mvfg_spv_h.sh from mvfg.comp)
+cp "$M3/$mvfg_hdr" /tmp/mvfg_spv.h       # its passes (gen_mvfg_spv_h.sh from mvfg.comp; F4i: the 1920x1080 ring's)
 cp "$M3/mvview.inc" /tmp/mvview.inc       # the motion-vector view (included only with G6_MVVIEW=1)
 cp "$M3/upscale_live.inc" /tmp/upscale_live.inc # the live render resolution (included by mvview.inc)
 cp "$M3/dcbprobe.inc" /tmp/dcbprobe.inc   # one-shot frame command-buffer dump (/data/ps5-fg-dcbdump; inline loop)

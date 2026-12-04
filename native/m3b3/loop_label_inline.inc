@@ -675,7 +675,13 @@ static void poll_live_switches(void)
     else if (sw_on("/data/ps5-fg-gens1"))
         want = 1;
 #if G6_FSR4_F4
-    want = 0; /* the owner's rule: frame generation stays off in FSR4 builds until FSR4 upscales */
+    /* F4b: the owner's rule - no generated frames in FSR4 builds. F4i: unless MOTION was built beside FSR4 at launch
+     * (g_f4fg_on: the menu's Frame gen row, memory permitting), and then one at the most - the store holds outputs for
+     * x2 only - and none in 40 -> 120 (two generated frames do not fit beside FSR4) */
+    if (!g_f4fg_on || g_ival[IT_MODE] == MODE_40_120)
+        want = 0;
+    else if (want > 1)
+        want = 1;
 #endif
     /* the frame-rate lock at once, and the game's frame rate read again (a change retimes the limiter) */
     live_step();
@@ -706,7 +712,7 @@ static void poll_live_switches(void)
                             (g_game_step == GT_STEP_PATCHED && (g_step_ours || launch_patched));
     const bool hold = out120 && step_known && g_ival[IT_MODE] == MODE_30_60;
     if (hold)
-        want = G6_FSR4_F4 ? 0u : 1u; /* F4: no generated frame, whatever the mode */
+        want = (G6_FSR4_F4 && !g_f4fg_on) ? 0u : 1u; /* F4: no generated frame, whatever the mode (F4i: one with MOTION) */
     if (hold != g_hold2)
     {
         g_hold2 = hold;
@@ -1534,7 +1540,8 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
         g_rate_rc = sceVideoOutSetFlipRate(h, g_hold2 ? 1 : 0); /* 2 vblanks a flip while 30 -> 60 is held */
         g_rate_calls++;
     }
-    const uint32_t gens = G6_FSR4_F4 ? 0u : (uint32_t)g_gens; /* F4: real frames only */
+    /* F4: real frames only; F4i: one generated frame at the most, with MOTION built beside FSR4 */
+    const uint32_t gens = G6_FSR4_F4 ? (g_f4fg_on ? (g_gens > 1u ? 1u : (uint32_t)g_gens) : 0u) : (uint32_t)g_gens;
     const void *src = (const void *)(uintptr_t)game_buf(f.buf);
     /* run 230716: the first frame after arming goes out real-only, straight; LSFG starts its history over */
     if (first || gens == 0 || !g_inline_on || !sceAgcCbNop || !src || !g_backend->FrameMapped() || !g_copy_flag)
