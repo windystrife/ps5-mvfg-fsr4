@@ -1590,6 +1590,7 @@ static void *f4_status_thread(void *)
 {
     uint64_t seq = 0, last_calls = 0, last_ins = 0, last_tsc = tsc(), ticks = 0;
     uint64_t c0[6] = {0, 0, 0, 0, 0, 0};
+    uint64_t w_tsc = last_tsc, w_calls = 0, w_flips = 0; /* F4d: the 15 s window's start, for the real frame rate */
     for (;;)
     {
         usleep(1000000);
@@ -1623,7 +1624,17 @@ static void *f4_status_thread(void *)
             (void)rename(F4_STATUS ".tmp", F4_STATUS);
         }
         /* the counters, every 15 s while FSR4 was ever picked (the log exists from then on) */
-        if (++ticks % 15u != 0 || g_f4.base == 0 || g_label == nullptr)
+        if (++ticks % 15u != 0)
+            continue;
+        /* F4d: the window as it really was (15 sleeps of 1 s are longer than 15 s), whether the line is written or not */
+        const uint64_t w_ticks = now - w_tsc;
+        const uint64_t w_dc = calls - w_calls;
+        const uint64_t flips = __atomic_load_n(&g_flips, __ATOMIC_RELAXED); /* the worker's: the game's flips taken */
+        const uint64_t w_df = flips - w_flips;
+        w_tsc = now;
+        w_calls = calls;
+        w_flips = flips;
+        if (g_f4.base == 0 || g_label == nullptr)
             continue;
         /* GPU time of the last blocks: the two timestamps around each (10 ns ticks) */
         double ms_min = 1e30, ms_sum = 0.0;
@@ -1665,6 +1676,25 @@ static void *f4_status_thread(void *)
             (unsigned long long)g_f4c.last_seq, (unsigned)*f4_fence(), g_f4.fence_val, (double)jlog[0], (double)jlog[1],
             k_f4_jitname[__atomic_load_n(&g_f4_jitmode, __ATOMIC_ACQUIRE) & 3]);
         memcpy(c0, c1, sizeof(c0));
+        /* F4d: the real frame rate and what paces it. A line of its own (flog cuts at 1024 bytes). The limiter's
+         * figures are the worker's plain globals, read here as write_counters reads them from the housekeeping thread;
+         * a figure caught mid-change is one window's line at the most. */
+        {
+            const uint64_t per = __atomic_load_n(&g_period_ticks, __ATOMIC_RELAXED);
+            const uint64_t vbl = __atomic_load_n(&g_vblank_ticks, __ATOMIC_RELAXED);
+            const uint64_t hz = __atomic_load_n(&g_tsc_hz, __ATOMIC_RELAXED);
+            const uint32_t gfps = __atomic_load_n(&g_game_fps, __ATOMIC_RELAXED);
+            const int mode = g_ival[IT_MODE];
+            const double w_s = hz ? (double)w_ticks / (double)hz : 0.0;
+            F4L("15 s pacing: real %.2f fps (%llu applies in %.2f s; %.2f by the game's %llu flips) | mode %s | game "
+                "frame rate %u (0 = free) | limiter %.2f fps (%llu vblank%s a frame%s) | output %.2f Hz\n",
+                w_s > 0.0 ? (double)w_dc / w_s : 0.0, (unsigned long long)w_dc, w_s,
+                w_s > 0.0 ? (double)w_df / w_s : 0.0, (unsigned long long)w_df,
+                mode >= 0 && mode <= MODE_OTHER ? MD_IT[IT_MODE].vals[mode] : "?", gfps,
+                per ? (double)hz / (double)per : 0.0, (unsigned long long)(vbl ? (per + vbl / 2u) / vbl : 0u),
+                vbl && (per + vbl / 2u) / vbl == 1u ? "" : "s", g_hold2 ? ", 30 held at 120 Hz" : "",
+                vbl ? (double)hz / (double)vbl : 0.0);
+        }
     }
     return nullptr;
 }

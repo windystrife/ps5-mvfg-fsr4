@@ -177,7 +177,11 @@ struct md_item
 static const char *const MD_GEN_NAMES[3] = {"MOTION", "LSFG", "FSR3"};
 static const md_item MD_IT[IT_COUNT] = {
     {"★", "Preset", 0, {}, ""}, /* values and help from md_state: the built-in presets and the players' own */
+#if G6_FSR4_F4 /* F4d: no generated frames in FSR4 builds - the same modes and switches, named for the real frames */
+    {"⚡", "Mode", 5, {"40 LOCK 120HZ", "UNLOCK 120HZ", "30 LOCK", "UNLOCK 60HZ", "OFF (30)", "OTHER"}, ""},
+#else
     {"⚡", "Mode", 5, {"40→120", "60→120", "30→60", "UNLOCKED", "OFF", "OTHER"}, ""}, /* help: MD_MODE_HELP */
+#endif
     {"✦", "Generator", G6_FSR3 ? 3 : 2, {"MOTION", "LSFG", "FSR3"}, ""},  /* help: MD_GEN_HELP */
     {"◈", "Sharpness", 4, {"OFF", "LOW", "MED", "HIGH"},
      "FidelityFX RCAS sharpening on real & generated frames.\nSkips HUD elements. Applies at once (SDR + HDR)."},
@@ -222,6 +226,15 @@ static const md_item MD_IT[IT_COUNT] = {
 /* the Render resolution row's values, the highest first: the row starts at the one the game launched with */
 static const char *const MD_RENDER_VALS[3] = {"1440P", "1080P", "720P"};
 /* the help of the rows whose values differ most: one a value */
+#if G6_FSR4_F4 /* F4d: what each mode does with frame generation off (loop_label_inline.inc: gens forced 0) */
+static const char *const MD_MODE_HELP[6] = {
+    "FSR4 build: no generated frames. 40 real fps; the output\ngoes to 120 Hz at once where the screen offers it.",
+    "FSR4 build: no generated frames. No cap, up to 120 fps:\nthe output goes to 120 Hz at once where offered.",
+    "FSR4 build: no generated frames. 30 real fps. At once\non a 120 Hz output; else at the next launch.",
+    "FSR4 build: no generated frames. No 30 fps cap, at once:\nup to the output’s rate. FPS: Overlay → GAME FPS.",
+    "FSR4 build: no generated frames. The game’s own 30 fps.\nThe frame rate: at the next launch.",
+    "Your /data switches make a mix no mode stands for.\nLeft / right picks a mode."};
+#else
 static const char *const MD_MODE_HELP[6] = {
     "40 real fps, 2 generated after each: 120 Hz output.\nA 120 Hz screen. Applies at once.",
     "60 real fps, 1 generated after each: 120 Hz output. A\n120 Hz screen; dips in busy places. Applies at once.",
@@ -229,6 +242,7 @@ static const char *const MD_MODE_HELP[6] = {
     "No 30 fps cap and no frame generation: real frames\nonly, as fast as the game runs. Applies at once.",
     "No frame generation: the game’s own 30 fps, real\nframes only. The frame rate: at the next launch.",
     "Your /data switches make a mix no mode stands for.\nLeft / right picks a mode."};
+#endif
 static const char *const MD_GEN_HELP[3] = {
     "The game’s own motion vectors: the sharpest picture.\nThe character guard (Tuning) keeps the player clean.",
     "Lossless Scaling’s frame generation: the cleanest HUD\nand menus. Its flow scale (Tuning) sets its cost.",
