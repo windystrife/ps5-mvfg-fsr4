@@ -9,11 +9,13 @@
  *       b. GAME TAA at render 1080p, through mvfg's own live render switch (upscale_live.inc: the game's reset): 8
  *          caught frames, FSR4 with its history carried (the first one resets it); frames 0 and 7 written;
  *       c. back to native (the switch off; the slot-10 hook out).
- *     How a frame is caught whole: the test thread asks the apply hook to hold the game's render thread right after
- *     the original apply; the frame before (whose commands are all submitted) then finishes on the GPU while nothing
- *     new is submitted. After 150 ms the thread reads that frame's images through the descriptors the hook saved at
- *     ITS apply, runs the chain on them, and lets the render thread go (a hitch of ~0.2-0.4 s per caught frame; 3 s
- *     at most, then the hook lets go by itself).
+ *     How a frame is caught (F2b): right after a fresh apply call, the test thread submits its copies of the game's
+ *     images on its own queue, nothing held. The GPU runs submissions in order, so the copies run after the game's
+ *     work submitted before them (the frame before that apply: its descriptors and jitter are the ones used), and
+ *     the game is not stopped. F2 (12-04) held the render thread instead: the game's queued GPU work then waited on
+ *     that very thread, the copies queued behind it never ran (DEVICE_LOST after 2.2 s) and the console went down
+ *     later. Each copy is its own submission with a log line before it; the first failure stops every GPU step and
+ *     keeps every resource (f2_gpu_dead: a lost submission may still reference them).
  * F3: the TAA's data, logged: every apply call goes into a 64-frame ring (the 22 input words, the 7 returned
  *     pointers, the upscaler's +0x58..+0x88 before the call, +0x40..+0x1ff after it). From the game's code
  *     (0x62eae60): the apply rotates the 7 image slots +0x58..+0x88 and copies them to returned[0..6] at its end;
@@ -27,8 +29,7 @@
 #define F2_DIR "/data/fsr4/f2"
 #define F2_STATUS "/data/ps5-fg-status.txt"
 #define F2_RING 64u
-#define F2_HOLD_MS 150u /* the frame before finishes on the GPU while the render thread is held */
-#define F2_SEQ 8        /* caught frames in a row at render 1080p */
+#define F2_SEQ 8 /* caught frames in a row at render 1080p */
 #define F2L F1L
 
 struct f2_frame
@@ -44,10 +45,8 @@ struct f2_frame
 static f2_frame g_f2_ring[F2_RING];
 static volatile uint64_t g_f2_calls = 0;
 static uint64_t g_f2_orig = 0;
-static volatile int g_f2_block_want = 0;
-static volatile uint64_t g_f2_blocked = 0;
-static volatile int g_f2_release = 0;
-static volatile uint64_t g_f2_holds = 0, g_f2_hold_timeouts = 0;
+static bool g_f2_gpu_dead = false; /* a submission failed: no more GPU work, nothing freed (fsr4_f1.inc's END) */
+static uint32_t g_f2_catches = 0, g_f2_copy_fail = 0;
 
 /* an image object's 8-word descriptor (obj -> +8 -> +0x28 -> +0x18), zeros when a link is missing */
 static inline void f2_desc(uint64_t obj, uint32_t w[8])
@@ -67,7 +66,7 @@ static inline float f2_f(uint32_t bits)
     return v;
 }
 
-/* in place of the fallback upscaler's apply (slot 13): the ring, mvfg's size tracking, and the hold */
+/* in place of the fallback upscaler's apply (slot 13): the ring and mvfg's size tracking (never waits) */
 static uint64_t f2_apply_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f)
 {
     const uint64_t call = g_f2_calls + 1u; /* one render thread calls this */
@@ -97,24 +96,6 @@ static uint64_t f2_apply_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d, ui
     F.call = call;
     __atomic_store_n(&g_f2_calls, call, __ATOMIC_RELEASE);
     g_mv_calls = call; /* upscale_live.inc's lines count apply calls */
-    if (__atomic_load_n(&g_f2_block_want, __ATOMIC_ACQUIRE))
-    {
-        __atomic_store_n(&g_f2_block_want, 0, __ATOMIC_RELEASE);
-        __atomic_store_n(&g_f2_blocked, call, __ATOMIC_RELEASE);
-        g_f2_holds++;
-        const uint64_t t0 = tsc();
-        while (!__atomic_load_n(&g_f2_release, __ATOMIC_ACQUIRE))
-        {
-            if (TSC_NS(t0, tsc()) > 3000000000ull)
-            {
-                g_f2_hold_timeouts++;
-                break;
-            }
-            usleep(200);
-        }
-        __atomic_store_n(&g_f2_release, 0, __ATOMIC_RELEASE);
-        __atomic_store_n(&g_f2_blocked, 0, __ATOMIC_RELEASE);
-    }
     return r;
 }
 
@@ -175,7 +156,8 @@ static void f3_log_ring(const char *what, uint32_t frames)
 {
     const uint64_t last = f2_calls();
     F2L("F3 ring (%s): the last %u apply calls - call, ms since the one before, render, post, scales +0x90/+0x94, "
-        "jitter +0xf8, frame counter +0x1c8 mod +0x1c0, returned[0] and its descriptor\n",
+        "jitter +0xf8, frame counter +0x1c8 mod +0x1c0, returned[0] and its descriptor, the base words (dword 0) of "
+        "returned[0] / colour / motion / depth (do they alternate?)\n",
         what, frames);
     uint64_t prev_tsc = 0;
     for (uint64_t n = last >= frames ? last - frames + 1u : 1u; n <= last; n++)
@@ -185,10 +167,11 @@ static void f3_log_ring(const char *what, uint32_t frames)
             continue;
         char d0[48];
         f2_desc_str(F.outw, d0, sizeof(d0));
-        F2L("  %llu %6.2f | %ux%u %ux%u | %.6f %.6f | %+.6f %+.6f | %u %u | %#llx %s\n", (unsigned long long)n,
-            prev_tsc ? (double)TSC_NS(prev_tsc, F.tsc) / 1e6 : 0.0, F.bf[1], F.bf[2], F.bf[3], F.bf[4],
-            (double)f2_f(F.bf[20]), (double)f2_f(F.bf[21]), (double)f2_f(F.bf[46]), (double)f2_f(F.bf[47]), F.bf[98],
-            F.bf[96], (unsigned long long)F.res[0], d0);
+        F2L("  %llu %6.2f | %ux%u %ux%u | %.6f %.6f | %+.6f %+.6f | %u %u | %#llx %s | %08x %08x %08x %08x\n",
+            (unsigned long long)n, prev_tsc ? (double)TSC_NS(prev_tsc, F.tsc) / 1e6 : 0.0, F.bf[1], F.bf[2], F.bf[3],
+            F.bf[4], (double)f2_f(F.bf[20]), (double)f2_f(F.bf[21]), (double)f2_f(F.bf[46]), (double)f2_f(F.bf[47]),
+            F.bf[98], F.bf[96], (unsigned long long)F.res[0], d0, F.outw[0], F.words[0][0], F.words[2][0],
+            F.words[1][0]);
         prev_tsc = F.tsc;
     }
 }
@@ -454,16 +437,18 @@ static bool f2_setup(void)
     return true;
 }
 
+static bool f2_go(const char *what, uint64_t *us);
+
 /* an rgba16f 2560x1440 image of ours -> the staging buffer (false: the GPU did not do it) */
 static bool f2_readback(VkImage img)
 {
-    if (!f1_begin())
+    if (g_f2_gpu_dead || !f1_begin())
         return false;
     VkBufferImageCopy c = {};
     c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     c.imageExtent = {2560, 1440, 1};
     vkCmdCopyImageToBuffer(g_f1.cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_f2.stage, 1, &c);
-    if (!f1_submit("readback", nullptr))
+    if (!f2_go("readback", nullptr))
         return false;
     ps5vk_flush_cpu_cache(g_f2.stage_map, 2560u * 1440u * 8u);
     return true;
@@ -538,53 +523,71 @@ static double f2_colour_stats(uint32_t w, uint32_t h, double *lmax, uint32_t *ba
     return n ? sum / (double)n : 0.0;
 }
 
-/* hold the render thread at the next apply; returns that call (0: no apply within 2 s) */
-static uint64_t f2_hold(void)
+/* one GPU step of ours (recorded since f1_begin), submitted and waited for; a failure ends all GPU work of the run */
+static bool f2_go(const char *what, uint64_t *us)
 {
-    __atomic_store_n(&g_f2_release, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_f2_block_want, 1, __ATOMIC_RELEASE);
-    const uint64_t t0 = tsc();
+    if (g_f2_gpu_dead)
+        return false;
+    if (f1_submit(what, us))
+        return true;
+    g_f2_gpu_dead = true;
+    F2L("  GPU step '%s' FAILED: no more GPU work in this run, and nothing is freed at the end\n", what);
+    return false;
+}
+
+/* a fresh apply call (within 2 s) while no game reset is asked for or running; returns it (0: none) */
+static uint64_t f2_fresh(void)
+{
+    const uint64_t c0 = f2_calls(), t0 = tsc();
     for (;;)
     {
-        const uint64_t b = __atomic_load_n(&g_f2_blocked, __ATOMIC_ACQUIRE);
-        if (b)
-            return b;
+        const uint64_t c = f2_calls();
+        if (c > c0 && *(volatile uint8_t *)(uintptr_t)UL_RESET_PENDING == 0 &&
+            *(volatile uint8_t *)(uintptr_t)UL_IN_RESET == 0)
+            return c;
         if (TSC_NS(t0, tsc()) > 2000000000ull)
-        {
-            __atomic_store_n(&g_f2_block_want, 0, __ATOMIC_RELEASE);
             return 0;
-        }
-        usleep(100);
+        usleep(200);
     }
 }
-/* let it go; false: the hook had let go by itself (3 s) - what was read is then not one frame any more */
-static bool f2_let_go(uint64_t held)
+
+/* one game image (raw view already installed on src's view) into one of our captures, alone in its submission */
+static bool f2_copy(const char *what, VkDescriptorSet set, uint64_t *us)
 {
-    const bool still = __atomic_load_n(&g_f2_blocked, __ATOMIC_ACQUIRE) == held;
-    if (still)
-        __atomic_store_n(&g_f2_release, 1, __ATOMIC_RELEASE);
-    const uint64_t t0 = tsc();
-    while (still && __atomic_load_n(&g_f2_blocked, __ATOMIC_ACQUIRE) == held && TSC_NS(t0, tsc()) < 1000000000ull)
-        usleep(100);
-    return still;
+    F2L("    copy %s ...\n", what); /* written before the GPU step: if the console goes down, the log says where */
+    if (g_f2_gpu_dead || !f1_begin())
+        return false;
+    f1_dispatch(g_f2.kc, set, 320, 180, 1);
+    return f2_go(what, us);
 }
 
 /* one caught frame: the game's images (copies), the chain on them; save: write the files under tag. ev_io: the
  * exposure, measured on this frame's colour when <= 0 */
 static bool f2_frame_run(const char *tag, bool reset, bool save, double *ev_io)
 {
-    const uint64_t held = f2_hold();
-    if (!held)
+    if (g_f2_gpu_dead)
+        return false;
+    const uint64_t now = f2_fresh();
+    if (!now)
     {
-        F2L("  %s: no apply call within 2 s (a menu?) - skipped\n", tag);
+        F2L("  %s: no apply call within 2 s, or a game reset is on (a menu?) - skipped\n", tag);
         return false;
     }
     const uint64_t th0 = tsc();
-    usleep(F2_HOLD_MS * 1000u);
-    f2_frame F;
-    const bool have = f2_get(held - 1u, &F);
+    /* the frame before this apply: all its work is submitted, so the copies (queued after it) see it */
+    f2_frame F, Fn;
+    const bool have = f2_get(now - 1u, &F);
+    const bool have_n = f2_get(now, &Fn);
     bool ok = have && (F.words[0][1] | F.words[0][2]) && (F.words[1][1] | F.words[1][2]) &&
               (F.words[2][1] | F.words[2][2]) && (F.outw[1] | F.outw[2]);
+    if (have && have_n && (F.words[0][0] != Fn.words[0][0] || F.words[1][0] != Fn.words[1][0] ||
+                           F.words[2][0] != Fn.words[2][0] || F.outw[0] != Fn.outw[0]))
+        F2L("  %s: the image bases differ between apply %llu and %llu (colour %08x/%08x depth %08x/%08x motion "
+            "%08x/%08x TAA out %08x/%08x) - frame %llu's are used\n",
+            tag, (unsigned long long)(now - 1u), (unsigned long long)now, F.words[0][0], Fn.words[0][0],
+            F.words[1][0], Fn.words[1][0], F.words[2][0], Fn.words[2][0], F.outw[0], Fn.outw[0],
+            (unsigned long long)(now - 1u));
+    g_f2_catches++;
     const uint32_t LW = have ? F.bf[1] : 0, LH = have ? F.bf[2] : 0, OW = have ? F.bf[3] : 0, OH = have ? F.bf[4] : 0;
     bool sizes_bad = false;
     if (ok && (OW != 2560u || OH != 1440u || LW < 640u || LW > 2560u || LH < 360u || LH > 1440u))
@@ -601,15 +604,16 @@ static bool f2_frame_run(const char *tag, bool reset, bool save, double *ev_io)
         ps5vk_ps5_set_raw_view(g_f2.rv[g_f2.i_dep], F.words[1]);
         ps5vk_ps5_set_raw_view(g_f2.rv[g_f2.i_vel], F.words[2]);
         ps5vk_ps5_set_raw_view(g_f2.v_taa, F.outw);
-        /* the game's images into ours (raw views are applied when a dispatch is recorded) */
-        ok = f1_begin();
-        if (ok)
-        {
-            const VkDescriptorSet s3[3] = {g_f2.set_col, g_f2.set_mv, g_f2.set_taa};
-            for (int i = 0; i < 3; i++)
-                f1_dispatch(g_f2.kc, s3[i], 320, 180, 1);
-            ok = f1_submit("copies", nullptr);
-        }
+        /* the game's images into ours, one submission each (raw views are applied when a dispatch is recorded): the
+         * TAA output and the colour (no compression metadata) first, the motion (DCC) last; the depth (HTILE) is
+         * read by the chain only */
+        uint64_t us[3] = {0, 0, 0};
+        ok = f2_copy("TAA output", g_f2.set_taa, &us[0]) && f2_copy("colour", g_f2.set_col, &us[1]) &&
+             f2_copy("motion", g_f2.set_mv, &us[2]);
+        if (!ok)
+            g_f2_copy_fail++;
+        F2L("    copies %s: %llu / %llu / %llu us submit-to-done\n", ok ? "done" : "FAILED", (unsigned long long)us[0],
+            (unsigned long long)us[1], (unsigned long long)us[2]);
         if (ok && *ev_io <= 0.0)
         {
             lmean = f2_colour_stats(LW, LH, &lmax, &cbad);
@@ -632,7 +636,9 @@ static bool f2_frame_run(const char *tag, bool reset, bool save, double *ev_io)
         memcpy(u + 84, pe, 8);
         memset(u + 92, 0, 20);
         ps5vk_flush_cpu_cache(u, 112);
-        /* the chain, timed (the render thread is held: the GPU has it to itself) */
+        /* the chain, timed (one submission: the game's work does not run inside it) */
+        if (ok)
+            F2L("    chain ...\n");
         if (ok && f1_begin())
         {
             vkCmdResetQueryPool(g_f1.cmd, g_f1.qp, 0, F1_NKERN + 1);
@@ -643,7 +649,7 @@ static bool f2_frame_run(const char *tag, bool reset, bool save, double *ev_io)
                 f1_dispatch(g_f2.kp[k], g_f2.set[k], K.gx, K.gy, K.gz);
                 vkCmdWriteTimestamp(g_f1.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_f1.qp, (uint32_t)k + 1);
             }
-            ok = f1_submit("chain", nullptr);
+            ok = f2_go("chain", nullptr);
             uint64_t t[F1_NKERN + 1];
             if (ok && f1_ts(F1_NKERN + 1, t))
                 chain_us = f1_us(t[0], t[F1_NKERN]);
@@ -651,8 +657,7 @@ static bool f2_frame_run(const char *tag, bool reset, bool save, double *ev_io)
         else
             ok = false;
     }
-    const uint64_t held_ms = TSC_NS(th0, tsc()) / 1000000ull;
-    const bool whole = f2_let_go(held);
+    const uint64_t took_ms = TSC_NS(th0, tsc()) / 1000000ull;
     if (have)
     {
         uint32_t cw = 0, ch = 0, tw = 0, th = 0;
@@ -660,10 +665,9 @@ static bool f2_frame_run(const char *tag, bool reset, bool save, double *ev_io)
             mv_desc_size(F.words[0][1], F.words[0][2], &cw, &ch);
         if (F.outw[1] | F.outw[2])
             mv_desc_size(F.outw[1], F.outw[2], &tw, &th);
-        F2L("  %s: apply %llu held %llu ms%s; its frame %llu: render %ux%u post %ux%u, colour %ux%u fmt %u, TAA out "
+        F2L("  %s: after apply %llu, %llu ms; frame %llu: render %ux%u post %ux%u, colour %ux%u fmt %u, TAA out "
             "%ux%u fmt %u, jitter %+.5f %+.5f%s | chain %s %.0f us%s",
-            tag, (unsigned long long)held, (unsigned long long)held_ms,
-            whole ? "" : " (the hook let go by itself: NOT one frame)", (unsigned long long)F.call, LW, LH, OW, OH, cw,
+            tag, (unsigned long long)now, (unsigned long long)took_ms, (unsigned long long)F.call, LW, LH, OW, OH, cw,
             ch, (F.words[0][1] >> 20) & 0x1ffu, tw, th, (F.outw[1] >> 20) & 0x1ffu, (double)jx, (double)jy,
             reset ? ", history reset" : "", ok ? "ran" : "NOT run", chain_us,
             sizes_bad ? " (sizes are not what the chain is made for)" : "");
@@ -672,8 +676,7 @@ static bool f2_frame_run(const char *tag, bool reset, bool save, double *ev_io)
         F2L("\n");
     }
     else
-        F2L("  %s: apply %llu held, but the frame before it is not in the ring - skipped\n", tag,
-            (unsigned long long)held);
+        F2L("  %s: apply %llu, but the frame before it is not in the ring - skipped\n", tag, (unsigned long long)now);
     if (ok && chain_us > 0.0 && g_f2.nruns < 16)
         g_f2.runs_us[g_f2.nruns++] = chain_us;
     if (ok && save)
@@ -688,7 +691,7 @@ static bool f2_frame_run(const char *tag, bool reset, bool save, double *ev_io)
         snprintf(n, sizeof(n), "%s_fsr4", tag);
         f2_save(g_f2.ri[g_f2.i_out], n, OW, OH);
     }
-    return ok && whole;
+    return ok && !g_f2_gpu_dead;
 }
 
 /* wait until the game's render size is w x h (the apply ring), at most s seconds; poll_ul: drive mvfg's switch */
@@ -763,7 +766,9 @@ static void f2_main(void)
     double ev = 0.0;
     (void)f2_frame_run("nat", true, true, &ev);
     const double ev_nat = ev;
-    if (__atomic_load_n(&g_ul_ready, __ATOMIC_ACQUIRE))
+    if (g_f2_gpu_dead)
+        F2L("5. b. skipped: the GPU step failed at native (nothing more is asked of the GPU or the game)\n");
+    else if (__atomic_load_n(&g_ul_ready, __ATOMIC_ACQUIRE))
     {
         F2L("5. b. GAME TAA at render 1080p (mvfg's switch, the game's own reset)\n");
         sw_set(UL_FLAG_TAA, true);
@@ -789,7 +794,11 @@ static void f2_main(void)
                 char tag[16];
                 snprintf(tag, sizeof(tag), "r1080_f%d", k);
                 if (!f2_frame_run(tag, k == 0, k == 0 || k == F2_SEQ - 1, &ev))
-                    F2L("  (frame %d of the row is not whole: the row goes on, its history may be off)\n", k);
+                {
+                    if (g_f2_gpu_dead)
+                        break;
+                    F2L("  (frame %d of the row did not run: the row goes on, its history may be off)\n", k);
+                }
             }
         }
         F2L("5. c. back to native\n");
@@ -816,13 +825,13 @@ static void f2_main(void)
             s[j - 1] = v;
         }
     if (n)
-        F2L("CHAIN on the game's frames: %d runs, median %.2f ms, min %.2f, max %.2f (render held: the GPU had the "
-            "chain to itself)\n",
+        F2L("CHAIN on the game's frames: %d runs, median %.2f ms, min %.2f, max %.2f (GPU timestamps of its own "
+            "submission, the game running)\n",
             n, s[n / 2] / 1000.0, s[0] / 1000.0, s[n - 1] / 1000.0);
     f3_log_ring("at the end", 8);
-    F2L("F2 SUMMARY: native exposure %.4f, render-thread holds %llu (timeouts %llu), wave-id fix %u sites in %u "
+    F2L("F2b SUMMARY: native exposure %.4f, %u frames caught, %u copy failures, GPU %s, wave-id fix %u sites in %u "
         "pipelines (%u code uploads, %u other 0x50014 words left)\n",
-        ev_nat, (unsigned long long)g_f2_holds, (unsigned long long)g_f2_hold_timeouts, g_wf_sites, g_wf_codes,
+        ev_nat, g_f2_catches, g_f2_copy_fail, g_f2_gpu_dead ? "LOST (nothing freed)" : "fine", g_wf_sites, g_wf_codes,
         g_wf_seen, g_wf_left);
     ps5vk_ps5_set_raw_view(g_f2.rv[g_f2.i_col], nullptr);
     ps5vk_ps5_set_raw_view(g_f2.rv[g_f2.i_dep], nullptr);
