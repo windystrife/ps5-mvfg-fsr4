@@ -35,7 +35,7 @@ if [ "${G6_FSR4_F4:-0}" = 1 ]; then
   # F4c: the teacher (FSR4-Lite FP16 fp16P5h, menu "FSR4 FULL"): its kernels and weights from ps5-fsr4-lite/p2, copied to
   # $RUN14/f4t by fsr4/make_teacher_chain.py (made here when it is not there yet; delete the folder to remake it)
   [ -f "$RUN14/f4et/jobs.txt" ] || python3 "$F/make_teacher_chain.py" "$RUN14/f4et" --keep-alpha
-  for n in f4_exp_a f4_exp_b; do
+  for n in f4_exp; do   # F4f: the exposure is one kernel (f4_exp_a + f4_exp_b up to F4e)
     glslangValidator -V --target-env vulkan1.1 -o "$T/$n.spv" "$F/$n.comp" > /dev/null
     spirv-val --target-env vulkan1.1 "$T/$n.spv"
   done

@@ -6,7 +6,7 @@
  *
  * FSR4 rides on GAME TAA's machinery (upscale_live.inc): the game renders small and its TAA upscales to the output,
  * as with GAME TAA. Then, each frame, right after the game's upscaler recorded its commands (mv_apply_hook), a block
- * built ahead by the frame worker is copied into the game's own command buffer: the exposure (2 small kernels), then
+ * built ahead by the frame worker is copied into the game's own command buffer: the exposure (1 small kernel), then
  * the kernels of the chain (13: the student; 14: the teacher), reading the game's colour / depth / motion through the game's own descriptors and
  * storing the result over the TAA's output, through its descriptor too. What the game does after its upscaler
  * (post-processing, UI) then runs on FSR4's picture. A frame without a block shows the TAA's picture: never a hole.
@@ -15,7 +15,7 @@
  *
  * F4c: a second family, the TEACHER - FSR4-Lite FP16, chain fp16P5h, 14 kernels (Upscaler > FSR4 FULL,
  * /data/ps5-fg-upscaler-fsr4full) - for the same three pairs (P5h_q, P5h_4, P5h_4q), through the same insertion, the
- * same exposure kernels and the same 112-byte UBO (the two generators write the same struct). Only the chain picked
+ * same exposure kernel and the same 112-byte UBO (the two generators write the same struct). Only the chain picked
  * holds memory; FSR4 <-> FSR4 FULL frees one and builds the other (GAME TAA shows for those seconds). And a test
  * switch, /data/ps5-fg-fsr4-jitflip (menu: FSR4 jitter FLIPPED): the jitter negated in the UBO, for both families.
  *
@@ -50,7 +50,9 @@
  * finished and is in memory before the chain reads and overwrites it.
  *
  * Exposure: F2b measured it on the CPU from a readback (mean luminance; 1 inside 0.02..2.0, else 0.18 / mean). Here
- * the same formula runs on the GPU inside the block (f4_exp_a.comp, f4_exp_b.comp) - no readback, nothing waits.
+ * the same formula runs on the GPU inside the block - no readback, nothing waits. F4f: ONE kernel, one dispatch of one
+ * workgroup (f4_exp.comp); up to F4e it was two (f4_exp_a.comp, f4_exp_b.comp), each with its barrier in front of the
+ * chain's first kernel. A block is now the chain's kernels + 1 dispatch, with as many in-stream barriers.
  * F4e: it follows the scene smoothly (1/16 of the way a frame, in the log domain) and the chain's history is never
  * reset for it, as FSR4 runs in a game whose auto-exposure drifts. Up to F4d it was held and moved in steps: only
  * when the scene changed by a stop, and the kernel then reset the chain's history itself - with GTA's mean of ~13 that
@@ -89,9 +91,8 @@
 #define F4_HEAD 25u /* a timestamp (8) + the opening barrier (17) */
 #define F4_TAIL 8u  /* a timestamp */
 #define F4_KMAX 14 /* a chain's kernels at the most: the student has 13, the teacher 14 (pre, 12 passes, post) */
-#define F4_NPIPE (F4_KMAX + 2) /* + the two exposure kernels; a block is the chain's kernels + 2 dispatches */
-#define F4_PIPE_EXPA F4_KMAX
-#define F4_PIPE_EXPB (F4_KMAX + 1)
+#define F4_NPIPE (F4_KMAX + 1) /* + the exposure kernel; a block is the chain's kernels + 1 dispatch (F4f) */
+#define F4_PIPE_EXP F4_KMAX
 #define F4_NOP1 0xffff1000u /* a one-word type-3 NOP */
 /* F4f: the game's own TAA is timed too - one more timestamp packet (the block's own, 8 words) goes into the game's
  * command buffer BEFORE its upscaler records (f4_apply_before), only while a chain is live and the insertion is proven
@@ -183,9 +184,9 @@ static struct
     VkImage dimg[4]; /* 8x8 images whose views carry the game's descriptors: motion, depth, colour, TAA output */
     VmaAllocation dimg_a[4];
     VkImageView dview[4];
-    VkImage ximg[2]; /* the exposure: 32x32 partial sums, the 4x1 state */
-    VmaAllocation ximg_a[2];
-    VkImageView xview[2];
+    VkImage ximg; /* the exposure: the 4x1 state */
+    VmaAllocation ximg_a;
+    VkImageView xview;
     VkPipeline pipe[F4_NPIPE];
     VkPipelineLayout pl[F4_NPIPE];
     VkDescriptorSetLayout dsl[F4_NPIPE];
@@ -200,7 +201,7 @@ static struct
     VkBuffer scratch, wbuf[F4_NW], ubo[F4_RING];
     VmaAllocation scratch_a, wbuf_a[F4_NW], ubo_a[F4_RING];
     void *ubo_map[F4_RING];
-    VkDescriptorSet set_mid[F4_KMAX], set_slot[F4_RING][3], set_expa; /* per block: pre, head, exposure step 2 */
+    VkDescriptorSet set_mid[F4_KMAX], set_slot[F4_RING][3]; /* per block: pre, head, the exposure */
     uint64_t bytes, drain_t0, drain_calls;
     uint32_t build_id, fence_val;
     uint64_t next_call;
@@ -245,7 +246,7 @@ static struct
     volatile uint64_t calls, inserted, notready, keymiss, noroom, nocb, layout_bad, resets, words;
     volatile uint64_t last_seq; /* the last block inserted */
     volatile uint64_t builds, build_fails, key_bad, rebuilds;
-    volatile uint64_t gpu_resets; /* F4e: resets f4_exp_b.comp raised (read back from the UBO), not the CPU's */
+    volatile uint64_t gpu_resets; /* F4e: resets f4_exp.comp raised (read back from the UBO), not the CPU's */
     volatile uint64_t taa_ts;     /* F4f: timestamps put in front of the game's upscaler */
     /* F4f, SKIP: frames whose TAA dispatches were turned into NOPs, how many packets that was, and frames on which
      * the block went in but the TAA's words did not pass the list (nothing patched, the TAA ran) */
@@ -772,7 +773,7 @@ static void f4_apply_after(uint64_t a, uint64_t b, bool inputs_ok, bool cut)
         const float u16[16] = {1.0f / OW, 1.0f / OH, sx, sy, 1.0f / sx, 1.0f / sy, jxu, jyu,
                                1.0f / LW, 1.0f / LH, OW, OH, LW, LH, 0.0f, 0.0f};
         uint8_t *const u = (uint8_t *)s->ubo;
-        /* F4e: did the GPU raise the reset of the block that used this UBO before (f4_exp_b.comp writes word 18)?
+        /* F4e: did the GPU raise the reset of the block that used this UBO before (f4_exp.comp writes word 18)?
          * Only when that block has run to its end - the marker, written by the last packet of a block, is at it or
          * past it - and only for a word the CPU wrote as 0. Both are GPU-written memory: the CPU's lines are dropped
          * first, then read (as the status thread reads the marker, the fence and the timestamps); this thread flushed
@@ -795,7 +796,7 @@ static void f4_apply_after(uint64_t a, uint64_t b, bool inputs_ok, bool cut)
         const float pe[2] = {1.0f, 1.0f};
         memcpy(u + 84, pe, 8);
         memset(u + 92, 0, 12);
-        /* word 26: the exposure state's tag; word 27 (F4e): 0 the exposure moves smoothly, 1 in steps (f4_exp_b.comp;
+        /* word 26: the exposure state's tag; word 27 (F4e): 0 the exposure moves smoothly, 1 in steps (f4_exp.comp;
          * both are past what the chain's kernels read) */
         const uint32_t tail[2] = {s->build, __atomic_load_n(&g_f4_expmode, __ATOMIC_ACQUIRE) ? 1u : 0u};
         memcpy(u + 104, tail, 8);
@@ -1206,7 +1207,7 @@ static VkDescriptorSet f4_set(int k, const f4_bind *b, uint32_t nb, uint32_t blo
             case F4R_DEPTH: v = g_f4.dview[1]; break;
             case F4R_COLOR: v = g_f4.dview[2]; break;
             case F4R_OUT: v = g_f4.dview[3]; break;
-            case F4R_EXP: v = g_f4.xview[1]; break;
+            case F4R_EXP: v = g_f4.xview; break;
             default: break;
             }
             if (v == VK_NULL_HANDLE)
@@ -1221,7 +1222,7 @@ static VkDescriptorSet f4_set(int k, const f4_bind *b, uint32_t nb, uint32_t blo
     return set;
 }
 
-/* the sets of one chain: up to 12 shared + 3 per block (pre, head / post, exposure step 2) + the exposure's step 1 = 37 */
+/* the sets of one chain: up to 12 shared + 3 per block (pre, head / post, the exposure) = 36 */
 static VkResult f4_dpool_make(void)
 {
     VkDescriptorPoolSize ps[5] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 96}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32},
@@ -1235,8 +1236,8 @@ static VkResult f4_dpool_make(void)
     return vkCreateDescriptorPool(g_f4.dev, &dci, nullptr, &g_f4.dpool);
 }
 /* once a session, when FSR4 is first picked: what the chains share. One step a tick (a compile each) */
-static const f4_bind k_f4_expa_b[2] = {{0, F4K_TEX, F4R_COLOR}, {1, F4K_SIMG, 0}};
-static const f4_bind k_f4_expb_b[3] = {{0, F4K_SIMG, 0}, {1, F4K_SIMG, 0}, {2, F4K_SSBO, F4R_UBO}};
+/* f4_exp.comp: the game's colour, the exposure state, the block's UBO as a storage buffer (it writes the reset word) */
+static const f4_bind k_f4_exp_b[3] = {{0, F4K_TEX, F4R_COLOR}, {1, F4K_SIMG, 0}, {2, F4K_SSBO, F4R_UBO}};
 static void f4_base_step(void)
 {
     bool ok = true;
@@ -1274,17 +1275,13 @@ static void f4_base_step(void)
         static const char *const dn[4] = {"view: motion", "view: depth", "view: colour", "view: TAA output"};
         for (int i = 0; i < 4 && ok; i++)
             ok = f4_image(8, 8, df[i], i == 3, i != 3, &g_f4.dimg[i], &g_f4.dimg_a[i], &g_f4.dview[i], dn[i]);
-        ok = ok && f4_image(32, 32, VK_FORMAT_R32_SFLOAT, true, true, &g_f4.ximg[0], &g_f4.ximg_a[0], &g_f4.xview[0],
-                            "exposure: sums");
-        ok = ok && f4_image(4, 1, VK_FORMAT_R32_SFLOAT, true, true, &g_f4.ximg[1], &g_f4.ximg_a[1], &g_f4.xview[1],
+        ok = ok && f4_image(4, 1, VK_FORMAT_R32_SFLOAT, true, true, &g_f4.ximg, &g_f4.ximg_a, &g_f4.xview,
                             "exposure: state");
-        F4L("  command pool, %u command buffers, descriptor pool, sampler, 4 raw views, exposure images: %s (%d)\n",
+        F4L("  command pool, %u command buffers, descriptor pool, sampler, 4 raw views, exposure state: %s (%d)\n",
             F4_RING, ok ? "ok" : "FAILED", (int)r);
     }
-    else if (g_f4.base_step == 1)
-        ok = f4_pipeline(F4_PIPE_EXPA, "exp_a", f4_spv_exp_a, (uint32_t)(sizeof(f4_spv_exp_a) / 4u), k_f4_expa_b, 2);
     else
-        ok = f4_pipeline(F4_PIPE_EXPB, "exp_b", f4_spv_exp_b, (uint32_t)(sizeof(f4_spv_exp_b) / 4u), k_f4_expb_b, 3);
+        ok = f4_pipeline(F4_PIPE_EXP, "exp", f4_spv_exp, (uint32_t)(sizeof(f4_spv_exp) / 4u), k_f4_exp_b, 3);
     if (!ok)
     {
         g_f4.base = -1;
@@ -1292,7 +1289,7 @@ static void f4_base_step(void)
         F4L("F4: the shared part could not be made - FSR4 is off for this session (GAME TAA shows)\n");
         return;
     }
-    if (++g_f4.base_step == 3)
+    if (++g_f4.base_step == 2)
         g_f4.base = 1;
 }
 
@@ -1429,7 +1426,7 @@ static void f4_build_step(void)
         return;
     }
     /* the sets; the history, the recurrent state and the exposure state start as whatever the memory held: the first
-     * block resets the chain (the render thread's reset on a gap, and f4_exp_b.comp's on a state without this
+     * block resets the chain (the render thread's reset on a gap, and f4_exp.comp's on a state without this
      * build's tag), and a reset reads neither */
     bool ok = true;
     for (int k = 1; k < V.nk - 1 && ok; k++)
@@ -1438,16 +1435,17 @@ static void f4_build_step(void)
     {
         g_f4.set_slot[i][0] = f4_set(0, V.k[0].b, V.k[0].nb, i);
         g_f4.set_slot[i][1] = f4_set(V.nk - 1, V.k[V.nk - 1].b, V.k[V.nk - 1].nb, i);
-        /* the exposure's step 2: the sums, the state, this block's UBO as a storage buffer (written directly) */
+        /* the exposure (F4f, one kernel): the game's colour through its raw view (as the step-1 kernel's set read it
+         * up to F4e), the state, this block's UBO as a storage buffer (written directly) */
         VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         ai.descriptorPool = g_f4.dpool;
         ai.descriptorSetCount = 1;
-        ai.pSetLayouts = &g_f4.dsl[F4_PIPE_EXPB];
+        ai.pSetLayouts = &g_f4.dsl[F4_PIPE_EXP];
         VkDescriptorSet sb = VK_NULL_HANDLE;
         if (vkAllocateDescriptorSets(g_f4.dev, &ai, &sb) == VK_SUCCESS)
         {
-            VkDescriptorImageInfo ii[2] = {{VK_NULL_HANDLE, g_f4.xview[0], VK_IMAGE_LAYOUT_GENERAL},
-                                           {VK_NULL_HANDLE, g_f4.xview[1], VK_IMAGE_LAYOUT_GENERAL}};
+            VkDescriptorImageInfo ii[2] = {{VK_NULL_HANDLE, g_f4.dview[2], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                                           {VK_NULL_HANDLE, g_f4.xview, VK_IMAGE_LAYOUT_GENERAL}};
             VkDescriptorBufferInfo bi = {g_f4.ubo[i], 0, 112};
             VkWriteDescriptorSet w[3] = {};
             for (int j = 0; j < 3; j++)
@@ -1456,7 +1454,9 @@ static void f4_build_step(void)
                 w[j].dstSet = sb;
                 w[j].dstBinding = (uint32_t)j;
                 w[j].descriptorCount = 1;
-                w[j].descriptorType = j < 2 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                w[j].descriptorType = j == 0   ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+                                      : j == 1 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                                               : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
                 if (j < 2)
                     w[j].pImageInfo = &ii[j];
                 else
@@ -1466,31 +1466,6 @@ static void f4_build_step(void)
         }
         g_f4.set_slot[i][2] = sb;
         ok = g_f4.set_slot[i][0] && g_f4.set_slot[i][1] && sb;
-    }
-    if (ok)
-    {
-        VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-        ai.descriptorPool = g_f4.dpool;
-        ai.descriptorSetCount = 1;
-        ai.pSetLayouts = &g_f4.dsl[F4_PIPE_EXPA];
-        g_f4.set_expa = VK_NULL_HANDLE;
-        ok = vkAllocateDescriptorSets(g_f4.dev, &ai, &g_f4.set_expa) == VK_SUCCESS;
-        if (ok)
-        {
-            VkDescriptorImageInfo ii[2] = {{VK_NULL_HANDLE, g_f4.dview[2], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-                                           {VK_NULL_HANDLE, g_f4.xview[0], VK_IMAGE_LAYOUT_GENERAL}};
-            VkWriteDescriptorSet w[2] = {};
-            for (int j = 0; j < 2; j++)
-            {
-                w[j].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                w[j].dstSet = g_f4.set_expa;
-                w[j].dstBinding = (uint32_t)j;
-                w[j].descriptorCount = 1;
-                w[j].descriptorType = j == 0 ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-                w[j].pImageInfo = &ii[j];
-            }
-            vkUpdateDescriptorSets(g_f4.dev, 2, w, 0, nullptr);
-        }
     }
     if (!ok)
     {
@@ -1563,22 +1538,19 @@ static bool f4_build_slot(uint64_t seq, const f4_key &K)
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     if (vkResetCommandBuffer(cmd, 0) != VK_SUCCESS || vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS)
         return false;
-    const int ndisp = V.nk + 2;
+    const int ndisp = V.nk + 1; /* F4f: one exposure dispatch (two up to F4e); every dispatch ends with its barrier */
     for (int d = 0; d < ndisp; d++)
     {
         /* the exposure first (the chain's pre and head read it), then the chain in order */
-        const int k = d == 0 ? F4_PIPE_EXPA : d == 1 ? F4_PIPE_EXPB : d - 2;
-        const VkDescriptorSet set = d == 0   ? g_f4.set_expa
-                                    : d == 1 ? g_f4.set_slot[i][2]
-                                    : k == 0 ? g_f4.set_slot[i][0]
+        const int k = d == 0 ? F4_PIPE_EXP : d - 1;
+        const VkDescriptorSet set = d == 0          ? g_f4.set_slot[i][2]
+                                    : k == 0        ? g_f4.set_slot[i][0]
                                     : k == V.nk - 1 ? g_f4.set_slot[i][1]
-                                                          : g_f4.set_mid[k];
+                                                    : g_f4.set_mid[k];
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_f4.pipe[k]);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_f4.pl[k], 0, 1, &set, 0, nullptr);
         if (d == 0)
-            vkCmdDispatch(cmd, 4, 4, 1);
-        else if (d == 1)
-            vkCmdDispatch(cmd, 1, 1, 1);
+            vkCmdDispatch(cmd, 1, 1, 1); /* one workgroup: f4_exp.comp */
         else
             vkCmdDispatch(cmd, V.k[k].gx, V.k[k].gy, 1);
     }

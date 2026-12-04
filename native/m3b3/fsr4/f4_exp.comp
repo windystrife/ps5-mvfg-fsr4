@@ -1,5 +1,17 @@
 #version 460
-// F4 (FSR4 fork): the exposure, step 2 of 2 - F2b's formula on the GPU.
+#extension GL_EXT_samplerless_texture_functions : require
+// F4 (FSR4 fork): the exposure - F2b's formula on the GPU, with no CPU readback. ONE dispatch of ONE workgroup
+// (F4f; up to F4e it was two kernels, f4_exp_a.comp and f4_exp_b.comp, each with its dispatch and its barrier in
+// front of the chain's first kernel).
+//
+// The mean luminance of the game's colour (the image its TAA reads, through the game's own descriptor): 32 x 32
+// cells spread evenly over the image, each the average of a 4 x 4 grid of samples (128 x 128 samples in all). The 64
+// invocations of the one workgroup (8 x 8: one wave) take 16 cells each and leave each cell's value in the group's
+// shared memory; after the barrier invocation 0 adds the 1024 values up in row order and updates the state. The
+// samples, each cell's sum and the order of the final sum are exactly the two kernels' (which stored the cells in a
+// 32 x 32 r32f image in between): the same numbers come out. The size comes from the descriptor (textureSize), never
+// from gl_NumWorkGroups (it reads 0 on this driver: F1c).
+//
 //   F2b (CPU, one frame): ev = 1 when the mean luminance is in 0.02..2.0, else 0.18 / mean.
 // The chain stores its history multiplied by the exposure (mu-law) and divides its output by it (m3/fsr4_prepost.py),
 // as FSR4 does in a game whose auto-exposure moves a little every frame. The mean is smoothed (1/8 a frame) and the
@@ -16,22 +28,49 @@
 //   state (4 x 1, r32f): [0] the exposure the chain reads (its binding 6, texel 0) [1] the smoothed mean [2] the
 //   anchor [3] the build tag - UBO word 26 (byte 104). Words 26 and 27 are past what the chain's kernels read (their
 //   MLSR_Optimized_Constants ends at byte 104; the buffer is 112 bytes).
-// One invocation does the work (32 x 32 loads).
 layout(local_size_x = 8, local_size_y = 8) in;
-layout(set = 0, binding = 0, r32f) uniform readonly image2D part;
+layout(set = 0, binding = 0) uniform texture2D src;
 layout(set = 0, binding = 1, r32f) uniform image2D state;
 layout(set = 0, binding = 2, std430) buffer U
 {
     uint w[28];
 } ubo;
+shared float part[1024];
 void main()
 {
-    if (gl_GlobalInvocationID.x != 0u || gl_GlobalInvocationID.y != 0u)
+    // one workgroup is dispatched; an invocation of any other would have its own shared memory and must not touch
+    // the state
+    if (gl_GlobalInvocationID.x >= 8u || gl_GlobalInvocationID.y >= 8u)
+        return;
+    const int t = int(gl_GlobalInvocationID.y) * 8 + int(gl_GlobalInvocationID.x);
+    const ivec2 s = textureSize(src, 0);
+    for (int k = 0; k < 16; k++)
+    {
+        const int cell = t * 16 + k;
+        const ivec2 p = ivec2(cell & 31, cell >> 5);
+        float sum = 0.0;
+        for (int j = 0; j < 4; j++)
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                ivec2 q = ivec2((vec2(p * 4 + ivec2(i, j)) + vec2(0.5)) * vec2(s) * (1.0 / 128.0));
+                q = clamp(q, ivec2(0), s - ivec2(1));
+                const vec3 c = texelFetch(src, q, 0).rgb;
+                float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+                if (!(l >= 0.0) || isinf(l)) // NaN, negative, infinite: not light
+                    l = 0.0;
+                sum += min(l, 65504.0);
+            }
+        }
+        part[cell] = sum * (1.0 / 16.0);
+    }
+    barrier();
+    if (t != 0)
         return;
     float sum = 0.0;
     for (int y = 0; y < 32; y++)
         for (int x = 0; x < 32; x++)
-            sum += imageLoad(part, ivec2(x, y)).r;
+            sum += part[y * 32 + x];
     float mean = sum * (1.0 / 1024.0);
     float ev = imageLoad(state, ivec2(0, 0)).r;
     float sm = imageLoad(state, ivec2(1, 0)).r;
