@@ -195,6 +195,48 @@ int main()
         r = walk(w);
         CHECK(r.verdict == F4W_REFUSED && r.wait[0].why == F4Q_UNKVAL, "a byte count the two layouts read differently");
     }
+    /* 5b. every kept packet that may write memory is a writer: after one of them over the label, the release's value
+     * no longer stands. A two-word EVENT_WRITE writes nothing: the wait stays kept */
+    {
+        const uint32_t eop[6] = {0xc0044700u, 0x00000528u, (uint32_t)LABEL, (uint32_t)(LABEL >> 32) | (1u << 29), 2u, 0u};
+        const uint32_t eos[5] = {0xc0034800u, 0x00000407u, (uint32_t)LABEL, (uint32_t)(LABEL >> 32), 2u};
+        const uint32_t zpass[4] = {0xc0024600u, 0x00000115u, (uint32_t)(LABEL - 64u), (uint32_t)(LABEL >> 32)};
+        const uint32_t ev5[5] = {0xc0034600u, 0x00000115u, 0u, 0u, 0u};
+        const uint32_t rel_dst2[8] = {0xc0064900u, 0x0000c52du, 0x20020000u, 0u, 0u, 1u, 0u, 0u};
+        const uint32_t dma_dst2[7] = {0xc0055000u, (2u << 29) | (2u << 20), 1u, 0u, 0u, 0u, 8u};
+        const struct
+        {
+            const uint32_t *p;
+            size_t n;
+            uint32_t op;
+            const char *what;
+        } k[6] = {{eop, 6, 0x47u, "EVENT_WRITE_EOP after the release"},
+                  {eos, 5, 0x48u, "EVENT_WRITE_EOS after the release"},
+                  {zpass, 4, 0x46u, "a 4-word EVENT_WRITE whose page holds the label"},
+                  {ev5, 5, 0x46u, "an EVENT_WRITE of another length"},
+                  {rel_dst2, 8, 0x49u, "a RELEASE_MEM with DST_SEL 2"},
+                  {dma_dst2, 7, 0x50u, "a DMA_DATA with DST_SEL 2"}};
+        for (int i = 0; i < 6; i++)
+        {
+            W w;
+            dispatch(w, 240, 135);
+            release32(w, LABEL, 1u);
+            w.insert(w.end(), k[i].p, k[i].p + k[i].n);
+            wait(w, MEM_EQ, LABEL, 1u, 0xffffffffu);
+            const f4_taa_rec r = walk(w);
+            CHECK(r.verdict == F4W_REFUSED && r.wait[0].why == F4Q_UNKVAL && r.wait[0].wr_op == k[i].op, k[i].what);
+        }
+        W w;
+        dispatch(w, 240, 135);
+        release32(w, LABEL, 1u);
+        add(w, {0xc0004600u, 0x00000407u});                                               /* the event alone */
+        add(w, {0xc0024600u, 0x00000115u, (uint32_t)OTHER + 0x2000u, (uint32_t)(OTHER >> 32)}); /* a sample elsewhere */
+        add(w, {0xc0055000u, (2u << 29) | (1u << 20), 0u, 0u, (uint32_t)LABEL, (uint32_t)(LABEL >> 32), 8u}); /* to GDS */
+        wait(w, MEM_EQ, LABEL, 1u, 0xffffffffu);
+        const f4_taa_rec r = walk(w);
+        CHECK(r.verdict == F4W_OK && r.wait[0].why == F4Q_OK && r.wait[0].wr_op == 0x49u,
+              "a 2-word EVENT_WRITE, a sample elsewhere and a DMA to GDS do not touch the label");
+    }
     /* 6. the 64-bit value's halves; the mask; each function */
     {
         W w;

@@ -1611,7 +1611,7 @@ static const char *f4_pairs_text(int family, uint32_t out_h)
     if (!last_lh)
         snprintf(t + n, sizeof(t) - (size_t)n, " no chain into %s.", o ? "4K" : "1440p");
     else
-        snprintf(t + n, sizeof(t) - (size_t)n, "p → %s.%s", o ? "4K" : "1440p", star ? " *beyond its training." : "");
+        snprintf(t + n, sizeof(t) - (size_t)n, "p → %s.%s", o ? "4K" : "1440p", star ? " *untrained ratio." : "");
     memcpy(text[f][o], t, sizeof(t));
     __atomic_store_n(&done[f][o], 1, __ATOMIC_RELEASE);
     return text[f][o];

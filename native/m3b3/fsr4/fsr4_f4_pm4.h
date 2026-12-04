@@ -24,8 +24,11 @@
  *      aligned;
  *   2. a packet EARLIER IN THE SAME RANGE, one SKIP keeps, writes that address by the command processor itself:
  *      RELEASE_MEM (eight words) with a 32- or 64-bit VALUE to memory, or DMA_DATA with immediate DATA to memory;
- *   3. the LAST such writer before the wait is one of those (a DMA_DATA copying from memory, or a RELEASE_MEM writing
- *      a timestamp, over the address makes the value unknown: refused);
+ *   3. the LAST kept packet before the wait that may write the address is one of those. Every kept packet that can
+ *      write memory counts as a writer, the ones whose value or place is not known as "anything, anywhere": a
+ *      DMA_DATA copying from memory, a RELEASE_MEM writing a timestamp or with an unnamed destination selector,
+ *      EVENT_WRITE_EOP / _EOS, an EVENT_WRITE with an address (a counter sample) - after one of them over the
+ *      address, the wait is refused;
  *   4. that value satisfies the wait: (value & mask) <function> reference.
  * Then the wait is satisfied by packets that still run, in the order the game recorded them, whatever the dispatches
  * would have done. Anything else - a register wait, an address nobody in the range writes (so a shader, or an earlier
@@ -202,12 +205,38 @@ struct f4_cp_write
     uint32_t lo, hi; /* RELEASE_MEM: the value's two halves; DMA_DATA fill: lo, repeated */
     bool fill;
 };
-/* RELEASE_MEM (8 words) / DMA_DATA (7 words) -> the write it makes; false: it writes no memory this code has to know */
+/* a kept packet -> the memory write it makes; false: it writes no memory. EVERY kept packet that may write memory has
+ * to come back true here: the wait rule stands on the LAST writer of an address, so a writer this function missed
+ * would leave an older value standing in the walk's eyes. What is not known exactly is taken wide and unknown:
+ * span ~0 = every address, sure 0 = no value known - a wait after it is refused. */
 static inline bool f4pm_cp_write(const uint32_t *p, uint32_t op, uint32_t size, uint32_t at, f4_cp_write *o)
 {
     memset(o, 0, sizeof(*o));
     o->at = at;
     o->op = op;
+    if (op == 0x47u || op == 0x48u)
+    {
+        /* EVENT_WRITE_EOP / _EOS: both carry an address and write data or a counter there at the end of the pipe.
+         * Their layouts are not checked here (the census never showed one): anywhere, anything */
+        o->span = ~0ull;
+        return true;
+    }
+    if (op == 0x46u)
+    {
+        if (size <= 2u)
+            return false; /* the event alone: no address, nothing written */
+        /* with an address (ZPASS_DONE, SAMPLE_PIPELINESTAT, SAMPLE_STREAMOUTSTATS: Mesa writes the event word, then
+         * the address low / high): counters are written there, how many bytes depends on the event. Of 4 words:
+         * that address, a page of it, value unknown; any other length: anywhere */
+        if (size == 4u)
+        {
+            o->addr = (uint64_t)p[2] | ((uint64_t)p[3] << 32);
+            o->span = 4096u;
+        }
+        else
+            o->span = ~0ull;
+        return true;
+    }
     if (op == 0x49u)
     {
         if (size != 8u)
@@ -220,13 +249,19 @@ static inline bool f4pm_cp_write(const uint32_t *p, uint32_t op, uint32_t size, 
         const uint32_t dst = f4pm_rel_dst(p[2]), data = f4pm_rel_data(p[2]);
         if (data == 0u)
             return false; /* discard: the event alone */
+        if (dst >= 2u)
+        {
+            /* a destination selector Mesa does not name: what the address words mean is not known. Anywhere */
+            o->span = ~0ull;
+            return true;
+        }
         o->addr = (uint64_t)p[3] | ((uint64_t)p[4] << 32);
         o->span = 8u;
-        if (dst <= 1u && data == 1u) /* memory / TC_L2, the 32-bit value */
+        if (data == 1u) /* memory / TC_L2, the 32-bit value */
             o->span = 4u, o->sure = 4u, o->lo = p[5];
-        else if (dst <= 1u && data == 2u) /* the 64-bit value */
+        else if (data == 2u) /* the 64-bit value */
             o->sure = 8u, o->lo = p[5], o->hi = p[6];
-        /* a timestamp, a counter, another destination selector: something is written, the value is not known */
+        /* a timestamp, a counter: something is written there, the value is not known */
         return true;
     }
     if (op == 0x50u && size == 7u)
@@ -234,6 +269,12 @@ static inline bool f4pm_cp_write(const uint32_t *p, uint32_t op, uint32_t size, 
         const uint32_t dst = f4pm_dma_dst(p[1]), src = f4pm_dma_src(p[1]);
         if (dst == 1u)
             return false; /* GDS: not memory */
+        if (dst == 2u)
+        {
+            /* a selector the header does not define: where it writes is not known. Anywhere */
+            o->span = ~0ull;
+            return true;
+        }
         const uint64_t n26 = p[6] & 0x3ffffffu, n21 = p[6] & 0x1fffffu;
         o->addr = (uint64_t)p[4] | ((uint64_t)p[5] << 32);
         o->span = n26;
@@ -478,7 +519,8 @@ static inline void f4_taa_walk(const uint32_t *w, uint64_t n64, f4_taa_rec *r)
                 r->nwait++;
                 cls = q.why == F4Q_OK ? 0u : 2u;
             }
-            else if (cls == 0u && (op == 0x49u || op == 0x50u)) /* a kept packet that may write memory */
+            else if (cls == 0u && (op == 0x49u || op == 0x50u || op == 0x46u || op == 0x47u || op == 0x48u))
+            /* a kept packet that may write memory: every one of them (f4pm_cp_write) */
             {
                 f4_cp_write cw;
                 if (f4pm_cp_write(w + i, op, size, i, &cw))
