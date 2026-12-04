@@ -37,6 +37,7 @@ static const char *const FG_SETTINGS[] = {
     "rcas-low", "rcas-med", "rcas-high", "color-subtle", "color-vivid", "color-cinema",
     "upscaler-taa", "render-1080", "render-720", "output-4k", "noauto",
     "profile-balanced", "profile-fast", "profile-perf",
+    "profile-1080", "profile-720", "launch-upscale", /* F4g (FSR4 fork): patches.inc, launch upscale */
     "patch-fps-unlock", "patch-fps-40", "patch-fps-full", "patch-120hz", "patch-noblur", "patch-fpscounter",
     "patch-gpumem", "patch-skipintro", "patch-closefix", "patch-weather"};
 static const struct fg_profile FG_PROFILES[] = {
@@ -46,7 +47,7 @@ static const struct fg_profile FG_PROFILES[] = {
     {"pro-11.60", "Working profile - PS5 Pro 11.60", GP_MODEL_PRO, 0x11600000u,
      {"patch-fps-40", "patch-120hz", "patch-noblur", "patch-skipintro", "patch-closefix", "nosuspend", NULL}},
     /* any other console (v0.9 TEST 4): the stock defaults with the game's motion blur off, as every preset has it -
-     * blur smears what moves, and frame generation makes ghosts of it. Its id is not balanced / fast / perf / s<NN>:
+     * blur smears what moves, and frame generation makes ghosts of it. Its id is not balanced / fast / perf / 1080 / 720 / s<NN>:
      * /data/ps5-fg-profile-<those> are the launch resolution's switches (patches.inc) */
     {"default", "Default - motion blur off", GP_MODEL_UNKNOWN, 0u, {"patch-noblur", NULL}},
 };

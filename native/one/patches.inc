@@ -184,11 +184,18 @@ struct gp_res_profile {
     uint32_t scale_bits; /* IEEE-754 float32 bits */
     uint32_t w, h;
 };
-static const struct gp_res_profile GP_RES_PROFILES[4] = {
+/* F4g: 4 and 5 exist only as launch-upscale profiles (below): the render alone is lowered, the post chain stays the
+ * game's 2560x1440. Their scales are the ones the live Render row stores (upscale_live.inc UL_RENDER_BITS), which
+ * gave "render 1920x1080, post 2560x1440" on the console; 1/3 is 1280x720 by the same slot-11 arithmetic. */
+#define GP_RES_N 6
+#define GP_RES_UP_ONLY 4 /* from this index on: never the both-scales patch */
+static const struct gp_res_profile GP_RES_PROFILES[GP_RES_N] = {
     {"quality", "Quality (67%, 2560x1440)", 0u, 2560u, 1440u},
     {"balanced", "Balanced (58%, 2240x1260)", 0x3f155785u /* (35 + 0.002) / 60 */, 2240u, 1260u},
     {"fast", "Fast (55%, 2112x1188)", 0x3f0ccccdu /* 0.55f */, 2112u, 1188u},
     {"perf", "Perf (52%, 1984x1116)", 0x3f044674u /* (31 + 0.002) / 60 */, 1984u, 1116u},
+    {"1080", "1080p render (50%, 1920x1080)", 0x3f000000u /* 1/2 */, 1920u, 1080u},
+    {"720", "720p render (33%, 1280x720)", 0x3eaaaaabu /* 1/3 */, 1280u, 720u},
 };
 /* a test size: /data/ps5-fg-profile-s<NN> (NN 27..40) renders at NN/60 of 4K - the steps that keep both sides a
  * multiple of 4 (31: 1984x1116, 32: 2048x1152). Returned as GP_RES_CUSTOM + NN; checked before the menu's rows. */
@@ -207,6 +214,11 @@ static int gp_res_profile_want(void) {
         return 2;
     if (stat("/data/ps5-fg-profile-balanced", &st) == 0)
         return 1;
+    /* F4g: after the three above, so a console that holds one of those behaves exactly as before */
+    if (stat("/data/ps5-fg-profile-1080", &st) == 0)
+        return 4;
+    if (stat("/data/ps5-fg-profile-720", &st) == 0)
+        return 5;
     return 0;
 }
 static int gp_apply_res_site(pid_t pid, uintptr_t base, uint32_t rva, const uint8_t *orig, const uint8_t *tail,
@@ -240,8 +252,70 @@ static int gp_apply_res_site(pid_t pid, uintptr_t base, uint32_t rva, const uint
     out("game patches: profile %s (%#x): applied\n", label, rva);
     return 1;
 }
-static void gp_apply_res_profile(pid_t pid, uintptr_t base, int prof, int keep_pssr, int *applied, char *done,
-                                 size_t done_sz) {
+/* Launch upscale (FSR4 fork, F4g; /data/ps5-fg-launch-upscale with a profile, or the profiles 1080 / 720 by
+ * themselves; the F4 menu's Launch resolution values past PERF): the profile's scale goes to the RENDER only and the
+ * post chain keeps the game's own 2/3, so the game starts with a 2560x1440 post chain and its TAA upscales the lower
+ * render into it from the first frame - what the menu's live Render row does through the game's reset
+ * (upscale_live.inc), here with no reset.
+ * Why the profiles above have no upscale step (eboot 01.002.001, sha256 9d036763..., and the console's worker log):
+ *   0x62eadc0 (the fallback upscaler's slot 10) is  vbroadcastss xmm0,[rip+0x3990c23] (0x9c7b9ec: ab aa 2a 3f = 2/3) /
+ *   vmovlps [rdi+0x90],xmm0 / ret, then 14 x cc: it stores 2/3 into BOTH +0x90 and +0x94. Slot 11 (0x62eade0) returns
+ *   the render size = the display's (3840x2160) x clamp(+0x90, 0.2, 1.0); slot 12 (0x62eae30) the post-chain size =
+ *   the display's x +0x94; 0x2afc120 calls the three in a row (vtable +0x50, +0x58, +0x60).
+ *   The profile patch (gp_apply_res_site) is  mov eax,scale / mov [rdi+0x90],eax / mov [rdi+0x94],eax / ret: it
+ *   lowers BOTH. Console, FAST: "launched with scales 0x3f0ccccd / 0x3f0ccccd, render 2112x1188, post 2112x1188".
+ *   Different scales do give an upscale on the console (the live Render row, F4b's log): "scales 0x3f000000 /
+ *   0x3f2aaaab; globals render 1920x1080, post 2560x1440".
+ * The patch here, the same 18 bytes of the same site:  movabs rax, (2/3 << 32 | scale) / mov [rdi+0x90],rax / ret
+ *   48 b8 <scale:4> ab aa 2a 3f  48 89 87 90 00 00 00  c3
+ * rax is free there (the profile patch already uses eax; the function returns nothing). Only for a scale below 2/3,
+ * only on the TAA2U site (PSSR's is handled as before), only over the original bytes or either patch form.
+ * NOT yet run on a console: whether the game boots and stays clean with a render below its post chain from its first
+ * frame (the profiles' sizes were picked for render = post: the motion-vector aliasing at 1296p / 1080p) is unknown. */
+#define GP_RES_UPSCALE_FLAG "/data/ps5-fg-launch-upscale"
+#define GP_POST_1440_BITS 0x3f2aaaabu /* 2/3: what the game itself stores into +0x94 */
+static const uint8_t GP_TAA2U_UP_TAIL[8] = {0x48, 0x89, 0x87, 0x90, 0x00, 0x00, 0x00, 0xc3};
+static int gp_res_upscale_want(void) {
+    struct stat st;
+    return stat(GP_RES_UPSCALE_FLAG, &st) == 0;
+}
+static int gp_apply_res_site_up(pid_t pid, uintptr_t base, uint32_t scale_bits) {
+    const uint32_t rva = GP_TAA2U_RES_RVA;
+    const size_t len = sizeof(GP_TAA2U_ORIG);
+    uint8_t cur[18], patch[18], rb[18];
+    patch[0] = 0x48;
+    patch[1] = 0xb8;
+    for (int i = 0; i < 4; i++) {
+        patch[2 + i] = (uint8_t)((scale_bits >> (8 * i)) & 0xffu);
+        patch[6 + i] = (uint8_t)((GP_POST_1440_BITS >> (8 * i)) & 0xffu);
+    }
+    memcpy(patch + 10, GP_TAA2U_UP_TAIL, sizeof(GP_TAA2U_UP_TAIL));
+    if (rd(pid, base + rva, cur, len) != 0) {
+        out("game patches: profile TAA2U+upscale (%#x): unreadable\n", rva);
+        return 0;
+    }
+    if (memcmp(cur, patch, len) == 0) {
+        out("game patches: profile TAA2U+upscale (%#x): already in place\n", rva);
+        return 0;
+    }
+    const int is_orig = memcmp(cur, GP_TAA2U_ORIG, len) == 0;
+    const int is_scaled = cur[0] == 0xb8 && memcmp(cur + 5, GP_TAA2U_TAIL, len - 5) == 0;
+    const int is_up = cur[0] == 0x48 && cur[1] == 0xb8 && memcmp(cur + 10, GP_TAA2U_UP_TAIL, sizeof(GP_TAA2U_UP_TAIL)) == 0;
+    if (!is_orig && !is_scaled && !is_up) {
+        out("game patches: profile TAA2U+upscale (%#x): SKIPPED (bytes differ: %02x %02x %02x %02x)\n", rva, cur[0],
+            cur[1], cur[2], cur[3]);
+        return 0;
+    }
+    if (wr(pid, base + rva, patch, len) != 0 || rd(pid, base + rva, rb, len) != 0 || memcmp(rb, patch, len) != 0) {
+        out("game patches: profile TAA2U+upscale (%#x): FAILED to write\n", rva);
+        return 0;
+    }
+    out("game patches: profile TAA2U+upscale (%#x): applied - render scale %#x, post chain 2/3 (2560x1440)\n", rva,
+        scale_bits);
+    return 1;
+}
+static void gp_apply_res_profile(pid_t pid, uintptr_t base, int prof, int keep_pssr, int upscale, int *applied,
+                                 char *done, size_t done_sz) {
     struct gp_res_profile custom;
     char custom_id[16], custom_name[48];
     const struct gp_res_profile *p;
@@ -254,15 +328,24 @@ static void gp_apply_res_profile(pid_t pid, uintptr_t base, int prof, int keep_p
         snprintf(custom_name, sizeof(custom_name), "Test (%d/60, %ux%u)", nn, custom.w, custom.h);
         custom.id = custom_id, custom.name = custom_name;
         p = &custom;
-    } else if (prof <= 0 || prof >= 4) {
+    } else if (prof <= 0 || prof >= GP_RES_N) {
         return;
     } else {
         p = &GP_RES_PROFILES[prof];
     }
-    out("game patches: render profile %s\n", p->name);
+    /* F4g: positive floats compare as their bits; a scale of 2/3 or more has nothing to upscale into 1440p. The
+     * profiles 1080 / 720 are upscale profiles whether the switch is there or not */
+    const int up_only = prof >= GP_RES_UP_ONLY && prof < GP_RES_N;
+    const int up = (upscale || up_only) && p->scale_bits != 0u && p->scale_bits < GP_POST_1440_BITS;
+    out("game patches: render profile %s%s\n", p->name,
+        up ? " - launch upscale: into a 2560x1440 post chain (the game's TAA upscales)"
+           : upscale ? " - launch upscale asked for, but this scale is not below 2/3: as without it" : "");
     int ok = 0;
-    ok += gp_apply_res_site(pid, base, GP_TAA2U_RES_RVA, GP_TAA2U_ORIG, GP_TAA2U_TAIL, sizeof(GP_TAA2U_ORIG),
-                            p->scale_bits, "TAA2U");
+    if (up)
+        ok += gp_apply_res_site_up(pid, base, p->scale_bits);
+    else
+        ok += gp_apply_res_site(pid, base, GP_TAA2U_RES_RVA, GP_TAA2U_ORIG, GP_TAA2U_TAIL, sizeof(GP_TAA2U_ORIG),
+                                p->scale_bits, "TAA2U");
     /* pssr-35 (bsk) is the same site: a Pro that keeps PSSR keeps its 35 % - a profile there would be slower */
     if (keep_pssr)
         out("game patches: profile: PSSR's site left at pssr-35 (the profile sets the game's own upscaler)\n");
@@ -272,7 +355,7 @@ static void gp_apply_res_profile(pid_t pid, uintptr_t base, int prof, int keep_p
     if (ok > 0) {
         (*applied)++;
         char tag[32];
-        snprintf(tag, sizeof(tag), "profile-%s", p->id);
+        snprintf(tag, sizeof(tag), "profile-%s%s", p->id, up ? "-up1440" : "");
         if (strlen(done) + strlen(tag) + 3 < done_sz)
             snprintf(done + strlen(done), done_sz - strlen(done), "%s%s", done[0] ? ", " : "", tag);
     }
@@ -452,7 +535,8 @@ int one_patch_game(int pid) {
         for (int i = 0; i < GP_COUNT; i++)
             if (want[i] && strcmp(GP_PATCHES[i].id, "pssr-35") == 0)
                 keep_pssr = 1;
-        gp_apply_res_profile((pid_t)pid, base, res_prof, keep_pssr, &applied, done, sizeof(done));
+        gp_apply_res_profile((pid_t)pid, base, res_prof, keep_pssr, gp_res_upscale_want(), &applied, done,
+                             sizeof(done));
     }
     up_apply((pid_t)pid, base, want);
     if (stopped)
