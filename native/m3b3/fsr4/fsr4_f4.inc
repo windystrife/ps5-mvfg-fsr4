@@ -156,6 +156,10 @@ static struct
     f4_key hk[4];
     uint64_t hk_call[4];
     bool said_key, said_barriers, said_first;
+    /* F4b: the memory reserved at module start (one block, every chain's images and buffers are cut from it) */
+    VmaPool pool;
+    uint64_t pool_bytes, last_want;
+    bool flag_prev;
 } g_f4;
 
 static f4_slot g_f4_slots[F4_RING];
@@ -387,7 +391,96 @@ static void f4_apply_after(uint64_t a, uint64_t b, bool inputs_ok, bool cut)
     __atomic_store_n(&g_f4_use, use + 1u, __ATOMIC_RELEASE);
 }
 
+/* ================================================================ F4b: where the memory stands
+ * The driver turns every failure of vkAllocateMemory into VK_ERROR_OUT_OF_DEVICE_MEMORY (-2): the kernel's own refusal
+ * (sceKernelAllocateDirectMemory), a refused mapping, or an address outside what the GPU takes. This tells them apart,
+ * from the module's side: what the kernel still has (the largest free block, and the free blocks walking up), a probe
+ * allocation of the size that failed (taken and given straight back, never mapped), and what this module's Vulkan
+ * allocator holds. One line in the F4 log; `worker` also puts it in the worker's log. */
+extern "C" int64_t sceKernelGetDirectMemorySize(void);
+extern "C" int32_t sceKernelAllocateDirectMemory(int64_t, int64_t, size_t, size_t, int, int64_t *);
+extern "C" int32_t sceKernelAvailableDirectMemorySize(int64_t start, int64_t end, size_t alignment, int64_t *at, size_t *size)
+    __attribute__((weak));
+extern "C" int32_t sceKernelReleaseDirectMemory(int64_t start, size_t len) __attribute__((weak));
+static void f4_mem_report(const char *when, uint64_t want, bool worker)
+{
+    const int64_t total = sceKernelGetDirectMemorySize();
+    char s[900];
+    int n = snprintf(s, sizeof(s), "memory (%s): direct memory %lld MiB in all", when, (long long)(total >> 20));
+    if (sceKernelAvailableDirectMemorySize)
+    {
+        int64_t at = 0;
+        size_t big = 0;
+        const int32_t rc = sceKernelAvailableDirectMemorySize(0, total, 0x200000, &at, &big);
+        n += snprintf(s + n, sizeof(s) - (size_t)n, "; kernel: largest free block (2 MiB aligned) %.1f MiB at %#llx (rc 0x%08x)",
+                      rc == 0 ? (double)big / 1048576.0 : 0.0, (unsigned long long)(rc == 0 ? at : 0), (unsigned)rc);
+        /* the free blocks, walking up from 0 (a lower bound if the kernel names the largest block first, not the lowest) */
+        uint64_t sum = 0;
+        int blocks = 0;
+        int64_t from = 0;
+        while (blocks < 128 && from < total)
+        {
+            int64_t a2 = 0;
+            size_t z2 = 0;
+            if (sceKernelAvailableDirectMemorySize(from, total, 0x4000, &a2, &z2) != 0 || z2 == 0 || a2 < from)
+                break;
+            sum += z2;
+            blocks++;
+            from = a2 + (int64_t)z2;
+        }
+        n += snprintf(s + n, sizeof(s) - (size_t)n, ", %.1f MiB free in %d block(s) walking up", (double)sum / 1048576.0, blocks);
+    }
+    else
+        n += snprintf(s + n, sizeof(s) - (size_t)n, "; kernel: sceKernelAvailableDirectMemorySize did not resolve");
+    if (want != 0)
+    {
+        const size_t len = (size_t)((want + 0x1fffffull) & ~0x1fffffull);
+        if (sceKernelReleaseDirectMemory)
+        {
+            /* the driver's own call: type 0, 2 MiB alignment (driver/ps5vk_direct_memory.c) */
+            int64_t phys = -1;
+            const int32_t arc = sceKernelAllocateDirectMemory(0, total, len, 0x200000, 0, &phys);
+            int32_t rrc = 0;
+            if (arc == 0)
+                rrc = sceKernelReleaseDirectMemory(phys, len);
+            n += snprintf(s + n, sizeof(s) - (size_t)n, "; probe of the %.1f MiB that failed: rc 0x%08x%s", (double)len / 1048576.0,
+                          (unsigned)arc,
+                          arc == 0 ? " - the kernel HAS it now (given back): the failure was the mapping / the address, or "
+                                     "memory came free since"
+                                   : " - the kernel refuses it: no direct memory of this size is left");
+            if (arc == 0 && rrc != 0)
+                n += snprintf(s + n, sizeof(s) - (size_t)n, " (release rc 0x%08x!)", (unsigned)rrc);
+        }
+        else
+            n += snprintf(s + n, sizeof(s) - (size_t)n, "; no probe (sceKernelReleaseDirectMemory did not resolve)");
+    }
+    {
+        VmaBudget bud[VK_MAX_MEMORY_HEAPS] = {};
+        vmaGetHeapBudgets(g_f4.va, bud);
+        uint64_t blk = 0, used = 0;
+        uint32_t nb = 0, na = 0;
+        for (uint32_t i = 0; i < VK_MAX_MEMORY_HEAPS; i++)
+        {
+            blk += bud[i].statistics.blockBytes;
+            used += bud[i].statistics.allocationBytes;
+            nb += bud[i].statistics.blockCount;
+            na += bud[i].statistics.allocationCount;
+        }
+        n += snprintf(s + n, sizeof(s) - (size_t)n,
+                      "; this module's Vulkan memory: %.1f MiB in %u block(s), %.1f MiB of it used by %u allocation(s); of that "
+                      "FSR4: reserved %.1f MiB, chain in use %.1f MiB (not counted: the menu's 21.9 MiB and the driver's own "
+                      "pool, the 80 MiB compile arena, the module image)",
+                      (double)blk / 1048576.0, nb, (double)used / 1048576.0, na, (double)g_f4.pool_bytes / 1048576.0,
+                      (double)g_f4.bytes / 1048576.0);
+    }
+    F4L("%s\n", s);
+    if (worker)
+        flog("/data/ps5-framegen-logs/ps5-worker.txt", "fsr4 F4 %s\n", s);
+}
+
 /* ================================================================ the frame worker: Vulkan */
+/* F4b: from the block reserved at module start if there is one; else (or if it has no room, which its size rules out)
+ * the lazy path of F4: the allocator's own blocks, then a block of its own */
 static bool f4_buffer(uint32_t bytes, VkBufferUsageFlags usage, VkBuffer *b, VmaAllocation *a, void **map, const char *what)
 {
     VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -397,7 +490,18 @@ static bool f4_buffer(uint32_t bytes, VkBufferUsageFlags usage, VkBuffer *b, Vma
     aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU; /* the driver has one memory type: device-local, host-visible, coherent */
     aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
     VmaAllocationInfo info = {};
-    VkResult r = vmaCreateBuffer(g_f4.va, &bci, &aci, b, a, &info);
+    g_f4.last_want = bytes;
+    VkResult r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    if (g_f4.pool)
+    {
+        aci.pool = g_f4.pool;
+        r = vmaCreateBuffer(g_f4.va, &bci, &aci, b, a, &info);
+        aci.pool = VK_NULL_HANDLE;
+        if (r != VK_SUCCESS)
+            F4L("  alloc %-22s %10u bytes: the reserved block gave %d - trying outside it\n", what, bytes, (int)r);
+    }
+    if (r != VK_SUCCESS)
+        r = vmaCreateBuffer(g_f4.va, &bci, &aci, b, a, &info);
     if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY && bytes >= (1u << 20))
     {
         aci.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
@@ -435,7 +539,18 @@ static bool f4_image(uint32_t w, uint32_t h, VkFormat fmt, bool storage, bool sa
     VmaAllocationCreateInfo aci = {};
     aci.usage = VMA_MEMORY_USAGE_GPU_ONLY;
     bool dedicated = false;
-    VkResult r = vmaCreateImage(g_f4.va, &ici, &aci, img, a, nullptr);
+    g_f4.last_want = (uint64_t)w * h * (fmt == VK_FORMAT_R16G16B16A16_SFLOAT ? 8u : 4u);
+    VkResult r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    if (g_f4.pool)
+    {
+        aci.pool = g_f4.pool;
+        r = vmaCreateImage(g_f4.va, &ici, &aci, img, a, nullptr);
+        aci.pool = VK_NULL_HANDLE;
+        if (r != VK_SUCCESS)
+            F4L("  alloc %-22s %ux%u: the reserved block gave %d - trying outside it\n", what, w, h, (int)r);
+    }
+    if (r != VK_SUCCESS)
+        r = vmaCreateImage(g_f4.va, &ici, &aci, img, a, nullptr);
     if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY)
     {
         aci.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
@@ -637,12 +752,9 @@ static void f4_base_step(void)
     bool ok = true;
     if (g_f4.base_step == 0)
     {
-        {
-            const int fd = open(F4_LOG, O_WRONLY | O_CREAT | O_TRUNC, 0777); /* a new log each session */
-            if (fd >= 0)
-                close(fd);
-        }
-        F4L("F4 (FSR4 fork): FSR4 picked for the first time - the shared part (frame generation is OFF in this build)\n");
+        F4L("F4 (FSR4 fork): FSR4 picked for the first time - the shared part (frame generation is OFF in this build); "
+            "weights: %s\n", F4_WEIGHTS);
+        f4_mem_report("FSR4 first picked", 0, false);
         VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
         pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
         pci.queueFamilyIndex = g_f4.qf;
@@ -741,10 +853,13 @@ static void f4_variant_destroy(void)
     g_f4.phase = F4P_NONE;
     g_f4.step = 0;
 }
-static void f4_variant_fail(const char *why)
+static void f4_variant_fail(const char *why, bool mem = false)
 {
     const int v = g_f4.var;
-    F4L("chain %s: %s - not tried again this session; this size pair shows GAME TAA\n", f4_var_tab[v].name, why);
+    F4L("chain %s: %s - this size pair shows GAME TAA; tried once more only when FSR4 is picked again in the menu "
+        "(GAME TAA, then FSR4)\n", f4_var_tab[v].name, why);
+    if (mem)
+        f4_mem_report("after the failed allocation, before the chain is freed", g_f4.last_want, true);
     f4_variant_destroy();
     g_f4.failed[v] = true;
 }
@@ -802,7 +917,7 @@ static void f4_build_step(void)
         }
         if (!ok)
         {
-            f4_variant_fail("its memory could not be allocated");
+            f4_variant_fail("its memory could not be allocated", true);
             return;
         }
         g_f4.step++;
@@ -1096,7 +1211,8 @@ static void f4_fill(uint64_t call, const f4_key &K0)
     }
 }
 
-/* module_start: only the device and the allocator are left here; everything is made when FSR4 is first picked */
+/* module_start: the device and the allocator are left here, and (F4b) FSR4's memory is reserved; the rest is made when
+ * FSR4 is first picked */
 static void *f4_status_thread(void *);
 alignas(0x4000) static uint8_t g_f4_status_stack[256u * 1024u];
 static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
@@ -1105,6 +1221,58 @@ static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
     g_f4.va = allocator;
     g_f4.qf = qf;
     g_f4.var = -1;
+    {
+        const int fd = open(F4_LOG, O_WRONLY | O_CREAT | O_TRUNC, 0777); /* a new log each session */
+        if (fd >= 0)
+            close(fd);
+    }
+    F4L("F4b (FSR4 fork): module start; weights: %s\n", F4_WEIGHTS);
+    f4_mem_report("module start, before FSR4's reservation", 0, true);
+    /* F4b: FSR4's memory NOW, while the kernel still has it (on the console every chain failed for memory when it was
+     * asked for at the first pick, after the game's resets): one block for the largest chain - both its output-size
+     * images, the recurrent state, the scratch buffer - plus the weights, the UBOs, the shared small images and a
+     * margin; kept for the session, every chain cut from it (a VMA pool of exactly one block). */
+    {
+        uint64_t need = 0;
+        for (int v = 0; v < F4_NVAR; v++)
+        {
+            const uint64_t px = (uint64_t)f4_var_tab[v].ow * f4_var_tab[v].oh;
+            const uint64_t one = px * (8u + 8u + 4u) + f4_var_tab[v].scratch;
+            need = one > need ? one : need;
+        }
+        for (int i = 0; i < F4_NW; i++)
+            need += f4_w_tab[i].bytes + 0x10000u;
+        need += 16ull << 20; /* alignment between images and buffers, the UBOs, the 8x8 / exposure images */
+        need = (need + 0x1fffffull) & ~0x1fffffull;
+        VmaAllocationCreateInfo aci = {};
+        aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
+        uint32_t type = 0;
+        VkResult r = vmaFindMemoryTypeIndex(allocator, ~0u, &aci, &type);
+        VmaPoolCreateInfo pci = {};
+        pci.memoryTypeIndex = type;
+        pci.blockSize = need;
+        pci.minBlockCount = 1; /* allocated here, never given back */
+        pci.maxBlockCount = 1;
+        g_f4.last_want = need;
+        if (r == VK_SUCCESS)
+            r = vmaCreatePool(allocator, &pci, &g_f4.pool);
+        if (r != VK_SUCCESS)
+        {
+            g_f4.pool = VK_NULL_HANDLE;
+            F4L("reservation: %.1f MiB FAILED %d - FSR4 allocates when it is picked, as F4 did (and may fail the same way)\n",
+                (double)need / 1048576.0, (int)r);
+            flog("/data/ps5-framegen-logs/ps5-worker.txt", "fsr4 F4: reservation of %.1f MiB FAILED %d - lazy allocation\n",
+                 (double)need / 1048576.0, (int)r);
+            f4_mem_report("after the failed reservation", need, true);
+        }
+        else
+        {
+            g_f4.pool_bytes = need;
+            F4L("reservation: %.1f MiB in one block, kept for the session - every chain's images and buffers come from it\n",
+                (double)need / 1048576.0);
+            f4_mem_report("after FSR4's reservation", 0, true);
+        }
+    }
     g_f4.deferred = true;
     pthread_attr_t attr;
     pthread_t th = {};
@@ -1117,9 +1285,9 @@ static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
         pthread_attr_destroy(&attr);
     }
     flog("/data/ps5-framegen-logs/ps5-worker.txt",
-         "fsr4 F4: Upscaler > FSR4 (%s) builds the student chain when first picked; frame generation is OFF in this "
-         "build; status thread %d\n",
-         F4_FLAG, rc);
+         "fsr4 F4b: Upscaler > FSR4 (%s) builds the student chain when first picked; frame generation is OFF in this "
+         "build and its resources are not made; reserved %.1f MiB; weights: %s; status thread %d\n",
+         F4_FLAG, (double)g_f4.pool_bytes / 1048576.0, F4_WEIGHTS, rc);
 }
 /* twice a second, with the other switches */
 static void f4_poll(void)
@@ -1133,6 +1301,15 @@ static void f4_tick(void)
     if (!g_f4.deferred || g_label == nullptr)
         return;
     const bool flag = __atomic_load_n(&g_f4_flag, __ATOMIC_ACQUIRE) != 0;
+    /* F4b: FSR4 picked again (off -> on): a chain that failed may be tried once more - one try a pick, never a loop */
+    if (flag && !g_f4.flag_prev)
+        for (int v = 0; v < F4_NVAR; v++)
+            if (g_f4.failed[v])
+            {
+                g_f4.failed[v] = false;
+                F4L("chain %s: FSR4 picked again - one more try\n", f4_var_tab[v].name);
+            }
+    g_f4.flag_prev = flag;
     f4_key K;
     uint64_t call = 0, t = 0;
     const bool have = f4_pub_read(&K, &call, &t) && TSC_NS(t, tsc()) < 1000000000ull;

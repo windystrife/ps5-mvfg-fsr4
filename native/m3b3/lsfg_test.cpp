@@ -1881,6 +1881,17 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
             return 23;
     }
 
+#if G6_FSR4_F4
+    /* F4b: frame generation is forced off in this build (gens 0: every frame goes out real-only through direct_frame ->
+     * present_now -> show, which copies the game's buffer into the display buffers and uses none of the below), so what
+     * only serves generated frames is NOT made: Lossless.dll's shaders, the LSFG backend (76 pipelines, its frame ring,
+     * flow pyramid and output images), the zero-copy bindings, the chain test. With no backend mvfg_init, fsr3_init and
+     * post_rcas_init return at their first line (MOTION's 13 pipelines and ~225 MB, FSR 3.1, RCAS's ~96 MiB). On the
+     * console the student chain's images found no direct memory left beside them (F4, 2026-12-04). */
+    flog("/data/ps5-framegen-logs/ps5-worker.txt",
+         "F4b: frame generation's resources are NOT made in this build (no Lossless.dll read, no LSFG backend, no MOTION, "
+         "no FSR 3.1, no RCAS): real frames only, the memory is the game's and FSR4's\n");
+#else
     /* 3. the player's Lossless.dll -> SPIR-V shader modules */
     const std::string path = lsfg::FindLosslessDll(LSFG_FOLDER);
     lsfg::ShaderModules modules;
@@ -2022,6 +2033,7 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
     flog("/data/ps5-framegen-logs/ps5-worker.txt", "frame step: %s (two targets %d, frame mapped %p)\n",
          g_zero_copy ? "ZERO-COPY" : "copying", g_backend->TwoTargets() ? 1 : 0, g_backend->FrameMapped());
 #endif
+#endif /* !G6_FSR4_F4 */
     mark(7);
 
     /* The marker only tells the loader that start-up got this far. A console whose game can read /data but not
@@ -2052,8 +2064,8 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
     /* label build: ON again, for 3 frames (counts 0-2) - the warm-up, including the ~5 s first
      * generation, has to happen here: once the hook replaces the game's flips, the game waits on
      * every frame the worker has not flipped yet */
-    static const bool k_run_chain_test = true;
-    if (k_run_chain_test)
+    static const bool k_run_chain_test = !G6_FSR4_F4; /* F4b: no backend, no chain to warm up */
+    if (k_run_chain_test && g_backend)
     {
         const char *const CHAIN_LOG = "/data/ps5-framegen-logs/ps5-chain.txt";
         VkCommandPool cpool = VK_NULL_HANDLE;
@@ -2180,6 +2192,14 @@ extern "C" __attribute__((visibility("default"))) int module_start(long argc, co
      * alignment, linear ones 256 B): then the copy-out is a plain memcpy of the output and no
      * present image or CPU tiling copy is needed (that copy cost ~50 ms a frame, run 224709) */
     bool output_tiled = false;
+    if (!g_backend)
+    {
+        /* F4b: no generated frame, so no output image to copy out and no present image (33 MiB) to tile it through */
+        output_tiled = true;
+        g_present_state = 2;
+        flog("/data/ps5-framegen-logs/ps5-worker.txt", "output image: none (no backend) - no present image either\n");
+    }
+    else
     {
         VkMemoryRequirements oreq = {};
         vkGetImageMemoryRequirements(device, g_backend->OutputImage(), &oreq);

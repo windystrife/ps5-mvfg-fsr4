@@ -1089,7 +1089,8 @@ static void mvfg_poll(void)
     if (g_fg_uim_search_want && dcbp_idle())
     {
         g_fg_uim_search_want = false;
-        if (g_fg_uimask_want && g_fg_uim_searches < UIM_SEARCHES && dcbp_arm(true))
+        /* F4b: the UI masks only serve generated frames - no capture of a game frame for them in an F4 build */
+        if (!G6_FSR4_F4 && g_fg_uimask_want && g_fg_uim_searches < UIM_SEARCHES && dcbp_arm(true))
             flog("/data/ps5-framegen-logs/ps5-worker.txt", "uimask: no check agreed in %u - looking for the game's UI layer in one frame's "
                  "draws (search %d of %d)\n", UIM_SEARCH_AFTER, ++g_fg_uim_searches, UIM_SEARCHES);
     }

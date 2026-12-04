@@ -9,7 +9,7 @@
 #
 # G6_FSR4_F4=1: F4 instead - the FULL module (menu, live upscaler, frame generation forced off) with the student chain
 #   over the game's TAA output (native/m3b3/fsr4/fsr4_f4.inc) -> native/one/ps5-fg-f4.elf. Its three chains come from
-#   $RUN14/f4 (m3/make_student_chain.py <dir> runs/s3_t5/best.pt --res stuq,stu4,stu4q --nf 1) through fsr4/gen_f4_h.py
+#   $RUN14/f4 (m3/make_student_chain.py <dir> runs/s3_t7/best.pt --res stuq,stu4,stu4q --nf 1) through fsr4/gen_f4_h.py
 #   -> fsr4_f4_data.h (gitignored). Log: toolchain/module-build-f4.log.
 set -euo pipefail
 export PATH=/usr/lib/llvm-18/bin:$PATH

@@ -6,7 +6,7 @@ The two 4K chains come out as the same SPIR-V (the render size reaches the kerne
 descriptors), so it is embedded once. Plus the two exposure kernels. All as C tables for fsr4_f4.inc.
 
 usage: python3 -I gen_f4_h.py <chain dir> <exposure spv dir> <out .h>
-  <chain dir>: m3/make_student_chain.py <dir> runs/s3_t5/best.pt --res stuq,stu4,stu4q --nf 1  (jobs.txt, spv/, in/w_*.bin)
+  <chain dir>: m3/make_student_chain.py <dir> runs/s3_t7/best.pt --res stuq,stu4,stu4q --nf 1  (jobs.txt, spv/, in/w_*.bin)
 
 Embedded: the SPIR-V kernels (26 distinct) and the 12 weight buffers (shared by both chains). NOT embedded: the frame inputs, the
 UBO and the exposure - in F4 they are the game's own images, a UBO written per frame and a texture the exposure kernels
@@ -134,6 +134,12 @@ def main():
         wsum += len(data)
         o.append(c_bytes("f4_w_%d" % i, data))
     o.append("")
+    # which student this is: make_student_chain.py's own comment lines ("# S3: <best.pt>, step N")
+    src = [x[2:].strip() for x in lines if x.startswith("# ") and ".pt" in x]
+    if not src:
+        die("jobs.txt does not name its checkpoint")
+    note = "; ".join(src).replace(chr(92), "/").replace(chr(34), "'")
+    o.append("#define F4_WEIGHTS %s%s%s" % (chr(34), note, chr(34)))
     o.append("#define F4_NW %d" % len(wt))
     o.append("#define F4_NKERN %d" % len(KERNELS))
     o.append("#define F4_NVAR %d" % len(variants))
@@ -153,6 +159,7 @@ def main():
     open(out_h, "w").write("\n".join(o))
     print("gen_f4_h: %d chains x %d kernels (%d distinct SPIR-V), %d weight buffers (%d bytes) -> %s" % (
         len(variants), len(KERNELS), len(spv_c), len(wt), wsum, out_h))
+    print("  weights: " + note)
     for chain, what, ow, oh, lw, lh, scratch, kern in variants:
         own = ow * oh * (8 + 8 + 4) + scratch
         print("  %-8s %s: scratch %d bytes, own images + scratch %.1f MB" % (chain, what, scratch, own / 1e6))
