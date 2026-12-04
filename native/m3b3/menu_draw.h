@@ -73,6 +73,8 @@ enum
     IT_ANTILAG,  /* tuning: Anti-Lag 2-style pre-input pacer (/data/ps5-fg-antilag) */
     IT_F4JIT,    /* upscaling, F4 builds only: the sign of FSR4's jitter - both negated (default) / the game's / x / y
                   * (/data/ps5-fg-fsr4-jit-game, -jit-x, -jit-y) */
+    IT_F4EXP,    /* upscaling, F4 builds only (F4e): FSR4's exposure moves smoothly (default) / in steps with a history
+                  * reset, as up to F4d (/data/ps5-fg-fsr4-exp-step) */
     IT_COUNT
 };
 /* the rows' values (a row's last name, past the ones a press steps through, is shown only: switches set by hand that
@@ -222,6 +224,8 @@ static const md_item MD_IT[IT_COUNT] = {
      "Paces controller input just before GPU/frame deadlines\n(-11 to -20 ms latency, no FPS drop). Applies at once."},
     {"≋", "FSR4 jitter", 4, {"BOTH FLIPPED", "GAME", "X FLIPPED", "Y FLIPPED"},
      "Test: the jitter’s sign given to FSR4 / FSR4 FULL. BOTH\nFLIPPED is the default. GAME: the game’s. At once."},
+    {"☀", "FSR4 exposure", 2, {"SMOOTH", "STEP"},
+     "SMOOTH: FSR4’s exposure follows the scene, no history\nreset. STEP: resets at each stop (as before). At once."},
 };
 /* the Render resolution row's values, the highest first: the row starts at the one the game launched with */
 static const char *const MD_RENDER_VALS[3] = {"1440P", "1080P", "720P"};
@@ -380,13 +384,13 @@ static void md_build_pages(const md_state &s)
     md_page_set(2, PATCHES, (int)(sizeof(PATCHES) / sizeof(PATCHES[0])), s);
     /* no Render resolution row without the live render resolution in this session (another upscaler, or the hook
      * could not go in) */
-    int up[4], m = 0;
+    int up[5], m = 0;
     up[m++] = IT_UPSCALER;
     up[m++] = IT_OUTPUT;
     if (s.render_top >= 0)
         up[m++] = IT_RENDER;
-    if (G6_FSR4_F4) /* F4c: the jitter-sign test row */
-        up[m++] = IT_F4JIT;
+    if (G6_FSR4_F4) /* F4c: the jitter-sign test row; F4e: the exposure's */
+        up[m++] = IT_F4JIT, up[m++] = IT_F4EXP;
     md_page_set(4, up, m, s);
 }
 /* the row an item is on (-1: not on that page now) */

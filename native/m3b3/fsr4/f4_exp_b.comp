@@ -1,14 +1,21 @@
 #version 460
-// F4 (FSR4 fork): the exposure, step 2 of 2 - F2b's formula on the GPU, held steady.
+// F4 (FSR4 fork): the exposure, step 2 of 2 - F2b's formula on the GPU.
 //   F2b (CPU, one frame): ev = 1 when the mean luminance is in 0.02..2.0, else 0.18 / mean.
-// The chain stores its history multiplied by the exposure (mu-law), so an exposure that moved every frame would make
-// the history disagree with the frame. Here the mean is smoothed (1/8 a frame), the exposure is derived from an
-// anchor mean, and the anchor only moves when the smoothed mean leaves anchor / 2 .. anchor * 2 (one stop). When the
-// exposure does change, this kernel raises the UBO's reset word itself, so the chain starts its history over in the
-// new exposure instead of blending two.
+// The chain stores its history multiplied by the exposure (mu-law) and divides its output by it (m3/fsr4_prepost.py),
+// as FSR4 does in a game whose auto-exposure moves a little every frame. The mean is smoothed (1/8 a frame) and the
+// formula's value for it is the target.
+//   SMOOTH (F4e, the default; UBO word 27 == 0): the exposure moves towards the target in the log domain, 1/16 of the
+//   way a frame (ev *= (target / ev)^(1/16), four square roots), and the chain's history is NOT reset: it only starts
+//   over on a state that does not carry this build's tag (new, or left over memory). A reset the CPU asked for (UBO
+//   word 18: a cut, a gap) takes the target at once - the history starts over anyway.
+//   STEP (F4c / F4d, UBO word 27 != 0, /data/ps5-fg-fsr4-exp-step): the exposure is derived from an anchor mean, and
+//   the anchor only moves when the smoothed mean leaves anchor / 2 .. anchor * 2 (one stop). When the exposure does
+//   change, this kernel raises the UBO's reset word itself, so the chain starts its history over in the new exposure.
+//   GTA's colour mean is ~13, so the formula is 0.18 / mean nearly always and every stop of change was a full reset
+//   (a frame of un-accumulated picture) - the reason for SMOOTH.
 //   state (4 x 1, r32f): [0] the exposure the chain reads (its binding 6, texel 0) [1] the smoothed mean [2] the
-//   anchor [3] the build tag - UBO word 26 (byte 104, past what the chain's kernels read). A state that does not
-//   carry this build's tag is new or left over memory: start over, and reset the chain too.
+//   anchor [3] the build tag - UBO word 26 (byte 104). Words 26 and 27 are past what the chain's kernels read (their
+//   MLSR_Optimized_Constants ends at byte 104; the buffer is 112 bytes).
 // One invocation does the work (32 x 32 loads).
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0, r32f) uniform readonly image2D part;
@@ -31,20 +38,43 @@ void main()
     float anchor = imageLoad(state, ivec2(2, 0)).r;
     const float tag = imageLoad(state, ivec2(3, 0)).r;
     const float build = float(ubo.w[26]);
+    const bool step_mode = ubo.w[27] != 0u;
     const bool fresh = tag != build || !(ev > 0.0) || isinf(ev);
     const bool reset = fresh || ubo.w[18] != 0u || !(sm > 0.0) || !(anchor > 0.0) || isinf(sm) || isinf(anchor);
     if (!(mean >= 0.0) || isinf(mean))
         mean = reset ? 0.0 : sm;
     sm = reset ? mean : mix(sm, mean, 0.125);
-    if (reset || sm > anchor * 2.0 || sm < anchor * 0.5)
+    if (step_mode)
     {
-        anchor = sm;
-        const float e = (sm > 0.02 && sm < 2.0) ? 1.0 : (sm > 0.0 ? 0.18 / sm : 1.0);
-        if (e != ev || fresh)
+        // F4c / F4d, as it was
+        if (reset || sm > anchor * 2.0 || sm < anchor * 0.5)
         {
-            ev = e;
-            ubo.w[18] = 1u; // the chain's reset: history in the new exposure
+            anchor = sm;
+            const float e = (sm > 0.02 && sm < 2.0) ? 1.0 : (sm > 0.0 ? 0.18 / sm : 1.0);
+            if (e != ev || fresh)
+            {
+                ev = e;
+                ubo.w[18] = 1u; // the chain's reset: history in the new exposure
+            }
         }
+    }
+    else
+    {
+        anchor = sm; // not used here; kept sane for a switch to STEP
+        float target = (sm > 0.02 && sm < 2.0) ? 1.0 : (sm > 0.0 ? 0.18 / sm : 1.0);
+        if (!(target > 0.0) || isinf(target)) // NaN, 0, infinite: no exposure
+            target = 1.0;
+        if (reset)
+            ev = target; // the history starts over (fresh, or the CPU's reset): nothing to stay consistent with
+        else
+        {
+            // ev > 0 and finite here (else fresh). (target / ev)^(1/16): no log / exp needed
+            const float r = sqrt(sqrt(sqrt(sqrt(target / ev))));
+            const float n = ev * r;
+            ev = (n > 0.0 && !isinf(n)) ? n : target;
+        }
+        if (fresh)
+            ubo.w[18] = 1u; // a new state: the chain's history is whatever the memory held
     }
     imageStore(state, ivec2(0, 0), vec4(ev));
     imageStore(state, ivec2(1, 0), vec4(sm));

@@ -48,10 +48,14 @@
  * finished and is in memory before the chain reads and overwrites it.
  *
  * Exposure: F2b measured it on the CPU from a readback (mean luminance; 1 inside 0.02..2.0, else 0.18 / mean). Here
- * the same formula runs on the GPU inside the block (f4_exp_a.comp, f4_exp_b.comp) - no readback, nothing waits - and
- * is held steady: the chain's history is stored exposed, so the value only moves when the scene changes by a stop,
- * and the kernel then resets the chain's history itself. The game's own exposure is not used: where it lives in the
- * upscaler's inputs was never identified. */
+ * the same formula runs on the GPU inside the block (f4_exp_a.comp, f4_exp_b.comp) - no readback, nothing waits.
+ * F4e: it follows the scene smoothly (1/16 of the way a frame, in the log domain) and the chain's history is never
+ * reset for it, as FSR4 runs in a game whose auto-exposure drifts. Up to F4d it was held and moved in steps: only
+ * when the scene changed by a stop, and the kernel then reset the chain's history itself - with GTA's mean of ~13 that
+ * was a full reset at every stop (panning sky <-> street), on the GPU, counted nowhere. That is still there as
+ * /data/ps5-fg-fsr4-exp-step (menu: FSR4 exposure STEP), to compare. Resets the GPU raised are now counted: the
+ * render thread reads a block's reset word back when it takes that block's UBO again, 8 blocks later (f4_apply_after).
+ * The game's own exposure is not used: where it lives in the upscaler's inputs was never identified. */
 
 #define F4_LOG "/data/ps5-framegen-logs/ps5-fsr4-f4.txt"
 #define F4_STATUS "/data/ps5-fg-status.txt"
@@ -63,6 +67,8 @@
 #define F4_FLAG_JIT_GAME "/data/ps5-fg-fsr4-jit-game"
 #define F4_FLAG_JIT_X "/data/ps5-fg-fsr4-jit-x"
 #define F4_FLAG_JIT_Y "/data/ps5-fg-fsr4-jit-y"
+/* F4e: the exposure moves in steps of a stop and resets the chain's history (F4c / F4d); no switch: smoothly */
+#define F4_FLAG_EXP_STEP "/data/ps5-fg-fsr4-exp-step"
 #define F4_FLAG_NOTS "/data/ps5-fsr4-nots"   /* no GPU timestamps around the block */
 #define F4L(...) flog(F4_LOG, __VA_ARGS__)
 #define F4_RING 8u
@@ -135,6 +141,11 @@ struct f4_slot
     int var;
     uint32_t build;
     void *ubo; /* this block's own 112-byte UBO, mapped */
+    /* F4e, the render thread's own (the worker never touches them): the block it last inserted from this slot (0:
+     * none), the reset word it wrote into the UBO for it, and which UBO that was */
+    uint64_t rt_seq;
+    uint32_t rt_w18, rt_build;
+    void *rt_ubo;
     f4_key key;
     uint32_t buf[F4_MAX_WORDS];
 };
@@ -191,6 +202,7 @@ static volatile int g_f4_jitmode = 0;   /* F4d: 0 both negated (default), 1 as t
 static const char *const k_f4_jitname[4] = {"BOTH FLIPPED (the default)", "GAME: as the game holds it", "X FLIPPED",
                                             "Y FLIPPED"};
 static volatile uint32_t g_f4_jit[2] = {0u, 0u}; /* the jitter last written into a UBO (float bits), for the log */
+static volatile int g_f4_expmode = 0;   /* F4e: 0 the exposure moves smoothly (default), 1 in steps with a reset (F4d) */
 static volatile int g_f4_live_var = -1; /* the chain whose blocks the render thread may insert */
 static volatile int g_f4_layout = 0;    /* the game's command buffer: 0 not checked yet, 1 as expected, -1 not: off */
 static volatile int g_f4_nots = 0;
@@ -201,6 +213,7 @@ static struct
     volatile uint64_t calls, inserted, notready, keymiss, noroom, nocb, layout_bad, resets, words;
     volatile uint64_t last_seq; /* the last block inserted */
     volatile uint64_t builds, build_fails, key_bad, rebuilds;
+    volatile uint64_t gpu_resets; /* F4e: resets f4_exp_b.comp raised (read back from the UBO), not the CPU's */
 } g_f4c;
 /* the live sizes and descriptors, for the worker and the status file (a sequence lock: odd while written) */
 static struct
@@ -392,13 +405,32 @@ static void f4_apply_after(uint64_t a, uint64_t b, bool inputs_ok, bool cut)
         const float u16[16] = {1.0f / OW, 1.0f / OH, sx, sy, 1.0f / sx, 1.0f / sy, jxu, jyu,
                                1.0f / LW, 1.0f / LH, OW, OH, LW, LH, 0.0f, 0.0f};
         uint8_t *const u = (uint8_t *)s->ubo;
+        /* F4e: did the GPU raise the reset of the block that used this UBO before (f4_exp_b.comp writes word 18)?
+         * Only when that block has run to its end - the marker, written by the last packet of a block, is at it or
+         * past it - and only for a word the CPU wrote as 0. Both are GPU-written memory: the CPU's lines are dropped
+         * first, then read (as the status thread reads the marker, the fence and the timestamps); this thread flushed
+         * the UBO's lines after its own write, so the read comes from memory. */
+        if (s->rt_seq != 0 && s->rt_ubo == s->ubo && s->rt_build == s->build)
+        {
+            ps5vk_flush_cpu_cache((const void *)f4_marker(), 4);
+            if ((int32_t)(*f4_marker() - (uint32_t)s->rt_seq) >= 0)
+            {
+                ps5vk_flush_cpu_cache(u + 72, 4);
+                const uint32_t w18 = *(const volatile uint32_t *)(u + 72);
+                if (s->rt_w18 == 0u && w18 != 0u)
+                    g_f4c.gpu_resets++;
+            }
+        }
+        s->rt_seq = 0; /* until this block is in the game's stream */
         memcpy(u, u16, 64);
         const uint32_t ui[5] = {K.ow, K.oh, reset ? 1u : 0u, K.lw, K.lh};
         memcpy(u + 64, ui, 20);
         const float pe[2] = {1.0f, 1.0f};
         memcpy(u + 84, pe, 8);
         memset(u + 92, 0, 12);
-        const uint32_t tail[2] = {s->build, 0u}; /* word 26: the exposure state's tag (f4_exp_b.comp) */
+        /* word 26: the exposure state's tag; word 27 (F4e): 0 the exposure moves smoothly, 1 in steps (f4_exp_b.comp;
+         * both are past what the chain's kernels read) */
+        const uint32_t tail[2] = {s->build, __atomic_load_n(&g_f4_expmode, __ATOMIC_ACQUIRE) ? 1u : 0u};
         memcpy(u + 104, tail, 8);
         ps5vk_flush_cpu_cache(u, 112);
         uint32_t *const p = sceAgcCbNop((void *)c, s->words);
@@ -417,6 +449,10 @@ static void f4_apply_after(uint64_t a, uint64_t b, bool inputs_ok, bool cut)
             if (__atomic_load_n(&g_f4_layout, __ATOMIC_ACQUIRE) == 0)
                 __atomic_store_n(&g_f4_layout, 1, __ATOMIC_RELEASE);
             g_f4_last_call = call;
+            s->rt_seq = use;
+            s->rt_w18 = reset ? 1u : 0u;
+            s->rt_build = s->build;
+            s->rt_ubo = s->ubo;
             g_f4c.resets += reset;
             g_f4c.words = s->words;
             __atomic_store_n(&g_f4c.last_seq, use, __ATOMIC_RELEASE);
@@ -1358,7 +1394,7 @@ static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
         if (fd >= 0)
             close(fd);
     }
-    F4L("F4b (FSR4 fork) F4d: module start; student weights: %s; teacher: %s\n", F4_WEIGHTS, F4_TEACHER);
+    F4L("F4b (FSR4 fork) F4e: module start; student weights: %s; teacher: %s\n", F4_WEIGHTS, F4_TEACHER);
     f4_mem_report("module start, before FSR4's reservation", 0, true);
     /* F4b: FSR4's memory NOW, while the kernel still has it (on the console every chain failed for memory when it was
      * asked for at the first pick, after the game's resets): one block for the largest chain - both its output-size
@@ -1452,6 +1488,7 @@ static void f4_poll(void)
     __atomic_store_n(&g_f4_flag, !taa ? 0 : sw_on(F4_FLAG_FULL) ? 2 : sw_on(F4_FLAG) ? 1 : 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_f4_jitmode, sw_on(F4_FLAG_JIT_GAME) ? 1 : sw_on(F4_FLAG_JIT_X) ? 2 : sw_on(F4_FLAG_JIT_Y) ? 3 : 0,
                      __ATOMIC_RELEASE);
+    __atomic_store_n(&g_f4_expmode, sw_on(F4_FLAG_EXP_STEP) ? 1 : 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_f4_nots, sw_on(F4_FLAG_NOTS) ? 1 : 0, __ATOMIC_RELEASE);
 }
 /* every loop of the frame worker: one slow step at the most, then this frame's blocks */
@@ -1591,6 +1628,7 @@ static void *f4_status_thread(void *)
     uint64_t seq = 0, last_calls = 0, last_ins = 0, last_tsc = tsc(), ticks = 0;
     uint64_t c0[6] = {0, 0, 0, 0, 0, 0};
     uint64_t w_tsc = last_tsc, w_calls = 0, w_flips = 0; /* F4d: the 15 s window's start, for the real frame rate */
+    uint64_t w_gpu_resets = 0;                           /* F4e: ... and for the resets the GPU raised */
     for (;;)
     {
         usleep(1000000);
@@ -1686,6 +1724,13 @@ static void *f4_status_thread(void *)
             const uint32_t gfps = __atomic_load_n(&g_game_fps, __ATOMIC_RELAXED);
             const int mode = g_ival[IT_MODE];
             const double w_s = hz ? (double)w_ticks / (double)hz : 0.0;
+            const uint64_t gr = __atomic_load_n(&g_f4c.gpu_resets, __ATOMIC_RELAXED);
+            F4L("15 s exposure: %s | history resets raised on the GPU (the exposure kernel's, read back 8 blocks "
+                "later) %llu, %llu in all\n",
+                __atomic_load_n(&g_f4_expmode, __ATOMIC_ACQUIRE) ? "STEP (a reset at each stop, as F4d)"
+                                                                  : "SMOOTH (the default: no reset)",
+                (unsigned long long)(gr - w_gpu_resets), (unsigned long long)gr);
+            w_gpu_resets = gr;
             F4L("15 s pacing: real %.2f fps (%llu applies in %.2f s; %.2f by the game's %llu flips) | mode %s | game "
                 "frame rate %u (0 = free) | limiter %.2f fps (%llu vblank%s a frame%s) | output %.2f Hz\n",
                 w_s > 0.0 ? (double)w_dc / w_s : 0.0, (unsigned long long)w_dc, w_s,
