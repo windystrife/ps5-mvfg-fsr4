@@ -1,5 +1,11 @@
 # ps5-mvfg
 
+> **This fork (`fsr4`, by [windystrife](https://github.com/windystrife))** adds the FSR4 upscalers (FSR4-SOLIZ LITE,
+> FSR 4.1.2), the launch render profiles PERF 1080P / 720P and MOTION frame generation beside FSR4. It is built on
+> **[ps5-mvfg](https://github.com/Swordpdf/ps5-mvfg) by [Swordpdf](https://github.com/Swordpdf)** (GPL-3.0): the
+> payload, the motion-vector frame generation, the in-game menu (its F4 builds' footer reads "MENU BY WINDYSTRIFE" at
+> the owner's wish - the menu's design and code are Swordpdf's) and everything below, with its contributors' work.
+
 Frame generation injected into a PS5 game on a jailbroken PS5 Pro: 40 -> 120 fps with its own motion-vector frame
 generation (the game's motion vectors and depth, like FSR 3 / DLSS frame generation), and 30 -> 60 with Lossless
 Scaling's frame generation. Research code.

@@ -896,8 +896,13 @@ static void md_render(uint16_t *cv, const md_view &v)
     const md_rgb FOOT = {125, 132, 163};
     const float xl = L + md_text_w(MF_FOOT, "MENU BY", 4.f) + 18.f;
     md_text(cv, MF_FOOT, L, yf, "MENU BY", FOOT, 4.f);
+#if G6_FSR4_F4 /* the owner's, 2026-12-05: only windystrife in the F4 builds' footer; ps5-mvfg's author (Swordpdf),
+                * who made this menu, is credited in README.md */
+    md_text(cv, MF_FOOT, xl, yf, "WINDYSTRIFE", md_rgb{190, 196, 220}, 3.f);
+#else
     md_image(cv, g_mf_xlogo, (int)(xl + 0.5f), (int)yf + 3, md_rgb{200, 206, 225}, 1.f);
     md_text(cv, MF_FOOT, xl + MF_XLOGO_BOX + 14, yf, "@SWORD_PDF", md_rgb{190, 196, 220}, 3.f);
+#endif
     const char *hint = v.page ? "○  BACK" : "○  CLOSE";
     const float hw_ = md_text_w(MF_FOOT, hint, 2.f) + 36.f;
     md_capsule(cv, MD_W - L - hw_ / 2.f + 6.f, yf + 14.f, hw_ / 2.f, 22.f, 22.f, FOOT, 0.f, 1.f, 0.f, 0.8f, 0.8f);
