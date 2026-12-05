@@ -546,6 +546,26 @@ static inline void f4_taa_walk(const uint32_t *w, uint64_t n64, f4_taa_rec *r)
     r->verdict = refused ? F4W_REFUSED : r->ndisp == 0u ? F4W_NODISP : r->ndisp > F4_TAA_MAX_DISP ? F4W_MANYDISP : F4W_OK;
 }
 
+/* F4q (THIET-KE-F4Q-4K-FG-KIT.md 6.4): the range has the shape a plain frame's has - every packet on the list, exactly
+ * two DIRECT dispatches, the render's grid of 8x8 then the output's (240x135 + 320x180 at 1080p -> 1440p, 320x180 +
+ * 480x270 at 1440p -> 4K). Worked out from the pair now running, never learnt from a first frame: a chain can come up
+ * in the middle of the game's Focus, whose third pass (half the render, /8) makes it three */
+static inline bool f4q_shape_ok(const f4_taa_rec *r, uint32_t lw, uint32_t lh, uint32_t ow, uint32_t oh)
+{
+    if (r->verdict != F4W_OK || r->ndisp != 2u)
+        return false;
+    const uint32_t g[2][3] = {{(lw + 7u) / 8u, (lh + 7u) / 8u, 1u}, {(ow + 7u) / 8u, (oh + 7u) / 8u, 1u}};
+    for (uint32_t d = 0; d < 2u; d++)
+    {
+        if (((r->disp_h[d] >> 8) & 0xffu) != 0x15u) /* DISPATCH_DIRECT: x, y, z, initiator */
+            return false;
+        for (uint32_t j = 0; j < 3u; j++)
+            if (r->disp_w[d][j] != g[d][j])
+                return false;
+    }
+    return true;
+}
+
 /* ---- the census' text (a log only; nothing is decided from it) */
 static inline void f4pm_cat(char *buf, size_t cap, size_t *len, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
 static inline void f4pm_cat(char *buf, size_t cap, size_t *len, const char *fmt, ...)

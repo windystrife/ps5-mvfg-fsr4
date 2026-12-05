@@ -420,6 +420,78 @@ static struct
     f4_taa_wait wait[F4_TAA_MAX_WAIT];
 } g_f4_skip_ok;
 static uint32_t g_f4_cen_seen = 0, g_f4_cen_left = 0;
+/* F4q (THIET-KE-F4Q 6.4-6.5): the upscaler range's shape, apply by apply (the render thread writes; the worker logs) */
+#define F4Q_SH_EV 8u
+struct f4q_sh_ev
+{
+    uint64_t call;
+    uint32_t ok, nd, words, pnd, pwords, verdict;
+    uint32_t d[3][3]; /* the first three dispatches: x groups, y groups, initiator */
+};
+static struct
+{
+    volatile uint64_t known, other, held, back_resets; /* applies walked with the plain shape / another; blocks held
+                                                        * for it; history resets on the first block back */
+    volatile uint64_t first_other;                     /* the apply the last odd run began at */
+    volatile uint32_t last_nd, ex_w, ex_h;             /* the last odd range: its dispatches, the extra pass's grid */
+    volatile uint64_t ev_w;                            /* change events written */
+    f4q_sh_ev ev[F4Q_SH_EV];
+} g_f4q_sh;
+static int g_f4q_sh_pok = -1; /* the render thread's: the previous range plain (1) / odd (0) / none yet (-1) */
+static uint32_t g_f4q_sh_pnd = 0, g_f4q_sh_pwords = 0;
+static bool g_f4q_sh_heldrun = false; /* a block was held since the last one went in */
+static void f4q_shape_note(bool ok, uint64_t call)
+{
+    const f4_taa_rec &r = g_f4_walk;
+    __atomic_store_n(&g_f4q_shape_now, ok ? 0u : 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_f4q_shape_nd, r.ndisp, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_f4q_shape_tsc, tsc(), __ATOMIC_RELEASE);
+    if (ok)
+        __atomic_store_n(&g_f4q_sh.known, g_f4q_sh.known + 1u, __ATOMIC_RELEASE);
+    else
+    {
+        __atomic_store_n(&g_f4q_sh.other, g_f4q_sh.other + 1u, __ATOMIC_RELEASE);
+        g_f4q_sh.last_nd = r.ndisp;
+        g_f4q_sh.ex_w = r.ndisp > 2u ? r.disp_w[2][0] : 0u;
+        g_f4q_sh.ex_h = r.ndisp > 2u ? r.disp_w[2][1] : 0u;
+        if (g_f4q_sh_pok != 0)
+            g_f4q_sh.first_other = call;
+    }
+    if (g_f4q_sh_pok == (ok ? 1 : 0) && g_f4q_sh_pnd == r.ndisp)
+        return;
+    /* a change (or an odd first range): one event for the log, and the census once more - its first frame's words
+     * whole (the dump below, this same apply) */
+    if (g_f4q_sh_pok >= 0 || !ok)
+    {
+        const uint64_t w = g_f4q_sh.ev_w;
+        f4q_sh_ev &e = g_f4q_sh.ev[w % F4Q_SH_EV];
+        e.call = call;
+        e.ok = ok ? 1u : 0u;
+        e.nd = r.ndisp;
+        e.words = r.words;
+        e.pnd = g_f4q_sh_pnd;
+        e.pwords = g_f4q_sh_pwords;
+        e.verdict = r.verdict;
+        for (uint32_t d = 0; d < 3u; d++)
+        {
+            const bool have = d < r.ndisp && d < F4_TAA_MAX_DISP;
+            e.d[d][0] = have ? r.disp_w[d][0] : 0u;
+            e.d[d][1] = have ? r.disp_w[d][1] : 0u;
+            e.d[d][2] = have ? r.disp_w[d][3] : 0u;
+        }
+        __atomic_store_n(&g_f4q_sh.ev_w, w + 1u, __ATOMIC_RELEASE);
+        g_f4_cen_left = F4_CEN_FRAMES;
+    }
+    g_f4q_sh_pok = ok ? 1 : 0;
+    g_f4q_sh_pnd = r.ndisp;
+    g_f4q_sh_pwords = r.words;
+}
+/* the last walked range was odd, and lately (a stale value - FSR4 off, nothing walked - says nothing) */
+static inline bool f4q_shape_odd_now(void)
+{
+    return __atomic_load_n(&g_f4q_shape_now, __ATOMIC_ACQUIRE) != 0u &&
+           TSC_NS(__atomic_load_n(&g_f4q_shape_tsc, __ATOMIC_ACQUIRE), tsc()) < 1000000000ull;
+}
 
 /* ================================================================ the game's render thread: memory only */
 static void f4_apply_before(uint64_t b)
@@ -569,23 +641,61 @@ static void f4_apply_after(uint64_t a, uint64_t b, bool inputs_ok, bool cut)
         g_f4c.nocb++;
         return;
     }
+    agc_cb_head *const c = (agc_cb_head *)(uintptr_t)g_f4_cb;
+    const uint64_t up = c ? (uint64_t)(uintptr_t)c->up : 0;
+    /* the upscaler's own words went into this buffer, just now (else this is not where its commands are) */
+    const bool here = c != nullptr && sceAgcCbNop != nullptr && c->bottom <= c->up && c->up <= c->down &&
+                      (uint64_t)(uintptr_t)c->bottom <= g_f4_up0 && g_f4_up0 < up && up - g_f4_up0 < (64u << 20);
+    /* F4q (THIET-KE-F4Q 6.4): the TAA's own words, [g_f4_up0, up) - in this buffer, before where a block goes, written
+     * by this thread during this call - walked on EVERY apply (97-143 words), before a block is taken: a range whose
+     * shape is not the plain one (two direct dispatches, the render's grid of 8x8 then the output's; the game's Focus,
+     * L3+R3, adds a third pass at half the render) gets no block, and the game's TAA picture is shown. After the third
+     * pass the images the key names are not what it says any more (06/12: our block there made 64 KB tiles of garbage,
+     * at RUN); the game's own picture in Focus was clean */
+    bool shape_ok = true;
+    if (here)
+    {
+        f4_taa_walk((const uint32_t *)(uintptr_t)g_f4_up0, (up - g_f4_up0) / 4u, &g_f4_walk);
+        g_f4_walk.call = call;
+        shape_ok = f4q_shape_ok(&g_f4_walk, K.lw, K.lh, K.ow, K.oh);
+        f4q_shape_note(shape_ok, call);
+        if (g_f4_cen_left != 0) /* as the game recorded it: before anything is patched */
+        {
+            if (g_f4_cen_left == F4_CEN_FRAMES) /* F4h: the first one's words, whole */
+            {
+                const uint32_t total = g_f4_walk.words;
+                const uint32_t nd = total < F4_DUMP_WORDS ? total : F4_DUMP_WORDS;
+                const uint32_t sq = g_f4_dump.seq;
+                __atomic_store_n(&g_f4_dump.seq, sq + 1u, __ATOMIC_RELEASE);
+                memcpy(g_f4_dump.w, (const void *)(uintptr_t)g_f4_up0, (size_t)nd * 4u);
+                g_f4_dump.n = nd;
+                g_f4_dump.total = total;
+                g_f4_dump.call = call;
+                __atomic_store_n(&g_f4_dump.seq, sq + 2u, __ATOMIC_RELEASE);
+            }
+            const uint64_t cw = g_f4_cen_w;
+            g_f4_cen[cw % F4_CEN] = g_f4_walk;
+            __atomic_store_n(&g_f4_cen_w, cw + 1u, __ATOMIC_RELEASE);
+            g_f4_cen_left--;
+        }
+    }
     /* the next block, if it was built for exactly these images and sizes; one built for others is dropped */
     f4_slot *s = nullptr;
     uint64_t use = 0;
     for (int tries = 0; tries < 3; tries++)
     {
         use = g_f4_use;
-        f4_slot &c = g_f4_slots[use % F4_RING];
-        if (__atomic_load_n(&c.state, __ATOMIC_ACQUIRE) != F4S_READY || c.seq != use)
+        f4_slot &cs = g_f4_slots[use % F4_RING];
+        if (__atomic_load_n(&cs.state, __ATOMIC_ACQUIRE) != F4S_READY || cs.seq != use)
             break;
         int ready = F4S_READY;
-        if (c.var == var && memcmp(&c.key, &K, sizeof(K)) == 0)
+        if (cs.var == var && memcmp(&cs.key, &K, sizeof(K)) == 0)
         {
-            if (__atomic_compare_exchange_n(&c.state, &ready, F4S_CALLED, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-                s = &c;
+            if (__atomic_compare_exchange_n(&cs.state, &ready, F4S_CALLED, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                s = &cs;
             break;
         }
-        if (!__atomic_compare_exchange_n(&c.state, &ready, F4S_MISSED, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        if (!__atomic_compare_exchange_n(&cs.state, &ready, F4S_MISSED, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
             break;
         g_f4c.keymiss++;
         __atomic_store_n(&g_f4_use, use + 1u, __ATOMIC_RELEASE);
@@ -597,11 +707,6 @@ static void f4_apply_after(uint64_t a, uint64_t b, bool inputs_ok, bool cut)
     }
     /* from here the block is ours: whatever happens, the next call looks at the next one */
     bool done = false;
-    agc_cb_head *const c = (agc_cb_head *)(uintptr_t)g_f4_cb;
-    const uint64_t up = c ? (uint64_t)(uintptr_t)c->up : 0;
-    /* the upscaler's own words went into this buffer, just now (else this is not where its commands are) */
-    const bool here = c != nullptr && sceAgcCbNop != nullptr && c->bottom <= c->up && c->up <= c->down &&
-                      (uint64_t)(uintptr_t)c->bottom <= g_f4_up0 && g_f4_up0 < up && up - g_f4_up0 < (64u << 20);
     if (!here)
     {
         g_f4c.nocb++;
@@ -610,6 +715,14 @@ static void f4_apply_after(uint64_t a, uint64_t b, bool inputs_ok, bool cut)
             g_f4c.layout_bad++;
             __atomic_store_n(&g_f4_layout, -1, __ATOMIC_RELEASE);
         }
+    }
+    else if (!shape_ok && !__atomic_load_n(&g_f4q_focus_insert, __ATOMIC_ACQUIRE))
+    {
+        /* F4q: not the plain shape - no block this frame, the game's TAA picture is shown (`done` stays false: the
+         * block is MISSED). Nothing to reset: g_f4_last_call moves only when a block goes in, so the first block back
+         * resets the history by itself (reset = cut || call != g_f4_last_call + 1) */
+        __atomic_store_n(&g_f4q_sh.held, g_f4q_sh.held + 1u, __ATOMIC_RELEASE);
+        g_f4q_sh_heldrun = true;
     }
     else if ((uint64_t)(c->down - c->up) < (uint64_t)s->words + 64u)
         g_f4c.noroom++; /* never past the end: no call into the game's out-of-space handler from here */
@@ -699,37 +812,21 @@ static void f4_apply_after(uint64_t a, uint64_t b, bool inputs_ok, bool cut)
             s->rt_ubo = s->ubo;
             g_f4c.resets += reset;
             g_f4c.words = s->words;
+            if (g_f4q_sh_heldrun)
+            {
+                g_f4q_sh_heldrun = false;
+                if (reset)
+                    __atomic_store_n(&g_f4q_sh.back_resets, g_f4q_sh.back_resets + 1u, __ATOMIC_RELEASE);
+            }
             __atomic_store_n(&g_f4c.last_seq, use, __ATOMIC_RELEASE);
             __atomic_store_n(&g_f4c.inserted, g_f4c.inserted + 1u, __ATOMIC_RELEASE);
             if (s->rcas)
                 __atomic_store_n(&g_f4c.rcas_blocks, g_f4c.rcas_blocks + 1u, __ATOMIC_RELEASE);
             done = true;
-            /* F4f: the TAA's own words, [g_f4_up0, up) - `here` above: in this buffer, before our block, written by
-             * this thread during this call. Walked only when the census or SKIP asks for it. */
+            /* F4f: the TAA's own words were walked above (F4q: on every apply, before the block was taken) */
             const bool skip = __atomic_load_n(&g_f4_skiptaa, __ATOMIC_ACQUIRE) != 0;
-            if (g_f4_cen_left != 0 || skip)
+            if (skip)
             {
-                f4_taa_walk((const uint32_t *)(uintptr_t)g_f4_up0, (up - g_f4_up0) / 4u, &g_f4_walk);
-                g_f4_walk.call = call;
-                if (g_f4_cen_left != 0) /* as the game recorded it: before anything is patched */
-                {
-                    if (g_f4_cen_left == F4_CEN_FRAMES) /* F4h: the first one's words, whole */
-                    {
-                        const uint32_t total = g_f4_walk.words;
-                        const uint32_t nd = total < F4_DUMP_WORDS ? total : F4_DUMP_WORDS;
-                        const uint32_t sq = g_f4_dump.seq;
-                        __atomic_store_n(&g_f4_dump.seq, sq + 1u, __ATOMIC_RELEASE);
-                        memcpy(g_f4_dump.w, (const void *)(uintptr_t)g_f4_up0, (size_t)nd * 4u);
-                        g_f4_dump.n = nd;
-                        g_f4_dump.total = total;
-                        g_f4_dump.call = call;
-                        __atomic_store_n(&g_f4_dump.seq, sq + 2u, __ATOMIC_RELEASE);
-                    }
-                    const uint64_t cw = g_f4_cen_w;
-                    g_f4_cen[cw % F4_CEN] = g_f4_walk;
-                    __atomic_store_n(&g_f4_cen_w, cw + 1u, __ATOMIC_RELEASE);
-                    g_f4_cen_left--;
-                }
                 /* SKIP (F4_FLAG_SKIP_TAA). Reached only here: our block is in the stream, right behind these words
                  * (the memcpy above), so this frame's picture is the chain's whether the TAA runs or not; on every
                  * way out before this point nothing is patched and the TAA runs as recorded. Nothing can run these
@@ -741,8 +838,10 @@ static void f4_apply_after(uint64_t a, uint64_t b, bool inputs_ok, bool cut)
                  * kept packet before it in this range writes a value that satisfies it - fsr4_f4_pm4.h; each frame
                  * is judged on its own words). The patch is ONE word a packet: the header becomes a type-3 NOP
                  * with the same count, so the packet keeps its length and its body is skipped as a NOP's payload;
-                 * every other packet (state, events, releases) stays as the game wrote it. Memory writes only. */
-                if (skip && g_f4_walk.verdict == F4W_OK)
+                 * every other packet (state, events, releases) stays as the game wrote it. Memory writes only.
+                 * F4q: the plain shape only - in the game's Focus the third pass would be NOPed with the rest, and its
+                 * image never written (the 06/12 second fault); an odd range is left as the game recorded it */
+                if (g_f4_walk.verdict == F4W_OK && shape_ok)
                 {
                     uint32_t *const w0 = (uint32_t *)(uintptr_t)g_f4_up0;
                     for (uint32_t d = 0; d < g_f4_walk.ndisp; d++)
@@ -760,7 +859,7 @@ static void f4_apply_after(uint64_t a, uint64_t b, bool inputs_ok, bool cut)
                         __atomic_store_n(&g_f4_skip_ok.set, 1u, __ATOMIC_RELEASE);
                     }
                 }
-                else if (skip)
+                else if (g_f4_walk.verdict != F4W_OK)
                 {
                     __atomic_store_n(&g_f4c.skip_refused, g_f4c.skip_refused + 1u, __ATOMIC_RELEASE);
                     if (!g_f4_skip_why.set)
@@ -2231,87 +2330,337 @@ static void f4n_after_fg(VkDevice device, VmaAllocator allocator)
          (double)was / 1048576.0, (double)want / 1048576.0);
     f4_mem_report("F4n: after FSR4's block took its 4K size", 0, true);
 }
-/* twice a second (f4_poll, the frame worker: the same thread that records MOTION's frames) */
-static void f4n_yield_poll(void)
+/* ================================================================ F4q: the 4K gate (THIET-KE-F4Q-4K-FG-KIT.md 4.1-4.5)
+ * Fixes three faults of the 12-06 run (F4n): (a) the kernel was judged only AFTER MOTION had stopped, so a short kernel
+ * cost Frame gen for nothing; (b) FAILED was final - a kernel that later had room never opened 4K; (c) a QUALITY launch
+ * (render = post: no upscale step yet) was held to 144 MiB, a rule the 12-06 log refutes for that launch (its first
+ * upscale step took 0.7 MiB). Now: Output 4K reaches the game only through g_f4q_4k_go (upscale_live.inc
+ * ul_switch_mode), closed until the gate passes; the kernel is looked at before MOTION is touched; a short kernel waits
+ * (WAITK, looked at again every poll); a launch with no upscale step goes in three steps - Render 1080P (the game's
+ * first upscale step, Frame gen keeps running), Output 4K, then the render back to the launch's, each behind the gate. */
+#define F4Q_RESET_NEED (64ull << 20)   /* kernel wanted before asking the game for a reset to / at 4K (a reset measured
+                                        * 0.0-0.7 MiB; the kernel stands at 81-84 with Frame gen on, so 80 at the press
+                                        * would miss by 1-2 MiB of drift; the load-time 80 stays) */
+#define F4Q_DIRECT_NEED (128ull << 20) /* no upscale step yet: straight to 4K only with this much (Fable 12: one reset) */
+#define F4Q_STEP_NS 40000000000ull     /* the render step must come within 40 s */
+static bool g_f4q_up_seen = false;     /* the game has had an upscale step this session (sticky; the frame worker's) */
+
+static uint64_t f4q_kfree(void)
 {
-    static int s_want = 0;
+    uint64_t big = 0, sum = 0;
+    f4fg_free(&big, &sum);
+    __atomic_store_n(&g_f4q_kfree_mib, (uint32_t)(sum >> 20), __ATOMIC_RELEASE);
+    return sum;
+}
+
+/* F4n's yield, after the gate has passed: MOTION stops; once the frames in flight are done its store goes back into the
+ * Frame gen pool for FSR4's 4K history + reprojected. Runs every poll from STOPPING on, whatever the Output row says -
+ * a half-stopped MOTION is never left behind */
+static void f4q_yield_step(int y)
+{
     static uint64_t s_t0 = 0, s_seq0 = 0;
-    const int y = __atomic_load_n(&g_f4n_yield, __ATOMIC_SEQ_CST);
-    if (y == F4N_Y_DONE)
-    {
-        /* ul_install may have come after (it reads g_f4n_yield too); a cheap repeat either way */
-        if (__atomic_load_n(&g_ul_out_can, __ATOMIC_SEQ_CST) && !__atomic_load_n(&g_ul_out_ok, __ATOMIC_SEQ_CST))
-            __atomic_store_n(&g_ul_out_ok, true, __ATOMIC_SEQ_CST);
-        return;
-    }
     if (y == F4N_Y_CAN)
     {
-        /* Output 4K (with GAME TAA under it: the row is live) on two polls in a row - a second to press back */
-        const bool want = sw_on(UL_FLAG_OUT4K) && sw_on(UL_FLAG_TAA);
-        s_want = want ? s_want + 1 : 0;
-        if (s_want < 2)
-            return;
         __atomic_store_n(&g_f4fg_on, false, __ATOMIC_SEQ_CST); /* no generated frame recorded from here (gens 0) */
         __atomic_store_n(&g_f4n_gave, true, __ATOMIC_SEQ_CST);
         s_t0 = tsc();
         s_seq0 = __atomic_load_n(&g_flip_seq, __ATOMIC_ACQUIRE);
         __atomic_store_n(&g_f4n_yield, F4N_Y_STOPPING, __ATOMIC_SEQ_CST);
-        F4L("F4n: Output 4K picked with Frame gen running: MOTION stops now (no generated frames from here), its store "
-            "goes to FSR4 once the frames in flight are done\n");
+        F4L("F4n: Output 4K picked with Frame gen running, the gate passed (kernel %u MiB): MOTION stops now (no "
+            "generated frames from here), its store goes to FSR4 once the frames in flight are done\n",
+            __atomic_load_n(&g_f4q_kfree_mib, __ATOMIC_ACQUIRE));
         flog("/data/ps5-framegen-logs/ps5-worker.txt", "fsr4 F4n: Output 4K picked: MOTION stops for this session\n");
         return;
     }
-    if (y != F4N_Y_STOPPING)
-        return;
-    /* the blocks MOTION recorded run in the game's stream up to ~3 frames later: 30 real frames and 1.5 s, or 10 s
-     * when the game shows nothing new (the system menu) - its GPU work is long over then */
-    const uint64_t frames = __atomic_load_n(&g_flip_seq, __ATOMIC_ACQUIRE) - s_seq0;
-    const uint64_t ns = TSC_NS(s_t0, tsc());
-    if (!((frames >= 30u && ns >= 1500000000ull) || ns >= 10000000000ull))
-        return;
-    g_fg_ready = false;            /* mvfg.inc: nothing of MOTION's records or resolves any more */
-    lsfg::Backend *const b = g_backend;
-    g_backend = nullptr;
-    delete b;                      /* the store's five images back into the Frame gen pool */
-    VmaDetailedStatistics st = {};
-    vmaCalculatePoolStatistics(g_f4.va, g_f4fg_pool, &st);
-    uint64_t big = 0, sum = 0;
-    f4fg_free(&big, &sum);
-    /* the game's reset to 4K: ~64 MiB the first time it has an upscale step at all (render below post), else none */
-    const bool upscaled = g_ul_boot_s90 != g_ul_boot_s94 || g_ul_applied != UL_KEEP;
-    const uint64_t need_k = upscaled ? F4FG_HEADROOM : (144ull << 20);
-    F4L("F4n: MOTION is quiet (%llu real frames, %.0f ms): the store's %.1f MiB are back in the Frame gen pool - %.1f MiB "
-        "used by %u allocations, largest free range %.1f MiB (%.1f needed); the kernel has %.1f MiB free (%.0f wanted)\n",
-        (unsigned long long)frames, (double)ns / 1e6, (double)g_f4fg_store_bytes / 1048576.0,
-        (double)st.statistics.allocationBytes / 1048576.0, st.statistics.allocationCount,
-        (double)st.unusedRangeSizeMax / 1048576.0, (double)g_f4n_img2 / 1048576.0, (double)sum / 1048576.0,
-        (double)need_k / 1048576.0);
-    if (st.unusedRangeSizeMax >= g_f4n_img2 && sum >= need_k)
+    if (y == F4N_Y_STOPPING)
     {
+        /* the blocks MOTION recorded run in the game's stream up to ~3 frames later: 30 real frames and 1.5 s, or 10 s
+         * when the game shows nothing new (the system menu) - its GPU work is long over then */
+        const uint64_t frames = __atomic_load_n(&g_flip_seq, __ATOMIC_ACQUIRE) - s_seq0;
+        const uint64_t ns = TSC_NS(s_t0, tsc());
+        if (!((frames >= 30u && ns >= 1500000000ull) || ns >= 10000000000ull))
+            return;
+        g_fg_ready = false; /* mvfg.inc: nothing of MOTION's records or resolves any more */
+        lsfg::Backend *const b = g_backend;
+        g_backend = nullptr;
+        delete b; /* the store's images back into the Frame gen pool */
+        VmaDetailedStatistics st = {};
+        vmaCalculatePoolStatistics(g_f4.va, g_f4fg_pool, &st);
+        F4L("F4n: MOTION is quiet (%llu real frames, %.0f ms): the store's %.1f MiB are back in the Frame gen pool - %.1f "
+            "MiB used by %u allocations, largest free range %.1f MiB (%.1f for FSR4's two 4K images%s)\n",
+            (unsigned long long)frames, (double)ns / 1e6, (double)g_f4fg_store_bytes / 1048576.0,
+            (double)st.statistics.allocationBytes / 1048576.0, st.statistics.allocationCount,
+            (double)st.unusedRangeSizeMax / 1048576.0, (double)g_f4n_img2 / 1048576.0,
+            st.unusedRangeSizeMax >= g_f4n_img2 ? "" : " - SHORT: the 4K chain fails its memory, GAME TAA 4K shows");
+        /* the free range is not a gate (F4q 4.5): sized at load (126.7 <= 160.0) and measured twice at 160.0; short, the
+         * 4K chain fails in inside_only and the Output still opens, with GAME TAA 4K */
         f4n_pairs_back();
         g_f4n_split_pool = g_f4fg_pool;
+        y = F4N_Y_WAITK;
+        __atomic_store_n(&g_f4n_yield, F4N_Y_WAITK, __ATOMIC_SEQ_CST);
+    }
+    if (y == F4N_Y_WAITK)
+    {
+        static uint32_t said_mib = ~0u;
+        const uint64_t k = f4q_kfree();
+        if (k < F4Q_RESET_NEED)
+        {
+            const uint32_t mib = (uint32_t)(k >> 20);
+            if (said_mib == ~0u || (said_mib > mib ? said_mib - mib : mib - said_mib) >= 4u)
+            {
+                said_mib = mib;
+                F4L("F4q: the store is given; the kernel has %.1f MiB free, %.0f wanted for the game's reset - 4K waits "
+                    "(looked at again every poll)\n",
+                    (double)k / 1048576.0, (double)F4Q_RESET_NEED / 1048576.0);
+                flog("/data/ps5-framegen-logs/ps5-worker.txt", "fsr4 F4q: 4K waits for the kernel (%.1f MiB free)\n",
+                     (double)k / 1048576.0);
+            }
+            return;
+        }
         __atomic_store_n(&g_f4n_yield, F4N_Y_DONE, __ATOMIC_SEQ_CST);
         __atomic_store_n(&g_ul_out_ok, __atomic_load_n(&g_ul_out_can, __ATOMIC_SEQ_CST), __ATOMIC_SEQ_CST);
-        F4L("F4n: Output opens - FSR4's 4K pairs build history + reprojected in the Frame gen pool, the rest in its own "
-            "%.1f MiB; Frame gen stays off until the next launch\n",
-            (double)g_f4.pool_bytes / 1048576.0);
+        F4L("F4n: Output opens (the kernel has %.1f MiB free) - FSR4's 4K pairs build history + reprojected in the Frame gen "
+            "pool, the rest in its own %.1f MiB; Frame gen stays off until the next launch\n",
+            (double)k / 1048576.0, (double)g_f4.pool_bytes / 1048576.0);
         flog("/data/ps5-framegen-logs/ps5-worker.txt", "fsr4 F4n: Output opens (4K pairs in the Frame gen store)\n");
+        f4_mem_report("F4n: after Frame gen gave its store", 0, true);
     }
-    else
+}
+
+/* F4q 6.4-6.5, the worker's half: the shape changes the render thread noted, in the log; and the Frame gen hold while
+ * the shape is odd - generated frames stand on MOTION's snapshots of the same images the block could not trust (no run
+ * with Focus and Frame gen on yet: /data/ps5-fg-f4q-focus-fg leaves Frame gen running, to find out) */
+static void f4q_shape_poll(void)
+{
+    static uint64_t s_ev_r = 0, s_back_seq = 0;
+    const uint64_t ew = __atomic_load_n(&g_f4q_sh.ev_w, __ATOMIC_ACQUIRE);
+    if (ew - s_ev_r > F4Q_SH_EV)
+        s_ev_r = ew - F4Q_SH_EV;
+    const bool ins_any = __atomic_load_n(&g_f4q_focus_insert, __ATOMIC_ACQUIRE);
+    const bool fg_keep = __atomic_load_n(&g_f4q_focus_fg, __ATOMIC_ACQUIRE);
+    const bool skip = __atomic_load_n(&g_f4_skiptaa, __ATOMIC_ACQUIRE) != 0;
+    const bool fg_on = __atomic_load_n(&g_f4fg_on, __ATOMIC_ACQUIRE);
+    for (; s_ev_r < ew; s_ev_r++)
     {
-        char why[160];
-        if (st.unusedRangeSizeMax < g_f4n_img2)
-            snprintf(why, sizeof(why), "the Frame gen pool's largest free range is %.1f MiB, %.1f needed",
-                     (double)st.unusedRangeSizeMax / 1048576.0, (double)g_f4n_img2 / 1048576.0);
-        else
-            snprintf(why, sizeof(why), "the kernel has %.1f MiB free, %.0f wanted for the game's reset", (double)sum / 1048576.0,
-                     (double)need_k / 1048576.0);
-        sw_set(UL_FLAG_OUT4K, false);
-        __atomic_store_n(&g_f4n_yield, F4N_Y_FAILED, __ATOMIC_SEQ_CST);
-        F4L("F4n: Output 4K NOT opened: %s - Output back to 1440P; Frame gen stays off until the next launch\n", why);
-        flog("/data/ps5-framegen-logs/ps5-worker.txt", "fsr4 F4n: Output 4K NOT opened: %s\n", why);
+        const f4q_sh_ev e = g_f4q_sh.ev[s_ev_r % F4Q_SH_EV];
+        char ds[112] = "";
+        size_t dl = 0;
+        for (uint32_t d = 0; d < 3u && d < e.nd && dl < sizeof(ds); d++)
+        {
+            const int k = snprintf(ds + dl, sizeof(ds) - dl, "%s%ux%u i%04x", d ? ", " : "", e.d[d][0], e.d[d][1],
+                                   e.d[d][2] & 0xffffu);
+            dl += k > 0 ? (size_t)k : 0u;
+        }
+        const char *blk = e.ok ? "inserted" : ins_any ? "inserted anyway (focus-insert)" : "held (GAME TAA shows)";
+        const char *sk = !skip                              ? "off (RUN)"
+                         : e.ok && e.verdict == (uint32_t)F4W_OK ? "patches this shape"
+                                                              : "not patched (only the known shape)";
+        const char *fg = !fg_on  ? "off"
+                         : e.ok  ? "runs again after 30 frames of the known shape"
+                         : fg_keep ? "keeps running (focus-fg)"
+                                   : "held: real frames only";
+        F4L("F4q: upscaler shape changed at apply %llu: %u dispatches [%s%s], %u words (was %u dispatches, %u words) - "
+            "FSR4 block %s, SKIP %s, Frame gen %s\n",
+            (unsigned long long)e.call, e.nd, ds, e.nd > 3u ? ", ..." : "", e.words, e.pnd, e.pwords, blk, sk, fg);
+        flog("/data/ps5-framegen-logs/ps5-worker.txt",
+             "fsr4 F4q: upscaler shape at apply %llu: %u dispatches, %u words - FSR4 block %s\n",
+             (unsigned long long)e.call, e.nd, e.words, blk);
     }
-    f4_mem_report("F4n: after Frame gen gave its store", 0, true);
+    const bool odd = f4q_shape_odd_now();
+    const uint32_t hold = __atomic_load_n(&g_f4q_fg_hold, __ATOMIC_ACQUIRE);
+    if (odd && !fg_keep)
+    {
+        s_back_seq = 0;
+        if (!(hold & 8u))
+        {
+            __atomic_store_n(&g_f4q_fg_hold, hold | 8u, __ATOMIC_RELEASE);
+            if (fg_on)
+                F4L("F4q: Frame gen held while the upscaler's shape is odd (real frames only)\n");
+        }
+    }
+    else if (hold & 8u)
+    {
+        const uint64_t seq = __atomic_load_n(&g_flip_seq, __ATOMIC_ACQUIRE);
+        if (s_back_seq == 0)
+            s_back_seq = seq ? seq : 1u;
+        else if (seq - s_back_seq >= 30u)
+        {
+            __atomic_store_n(&g_f4q_fg_hold, hold & ~8u, __ATOMIC_RELEASE);
+            s_back_seq = 0;
+            if (fg_on)
+                F4L("F4q: Frame gen back after 30 frames of the known shape (its history starts over)\n");
+        }
+    }
+}
+
+/* twice a second (f4_poll, the frame worker: the same thread that records MOTION's frames) */
+static void f4q_poll(void)
+{
+    static int s_want = 0;
+    static uint64_t s_step_t0 = 0, s_step_k0 = 0;
+    static uint32_t s_step_resets = 0, s_step3_said = ~0u;
+    f4q_shape_poll();
+    int y = __atomic_load_n(&g_f4n_yield, __ATOMIC_SEQ_CST);
+    if (y == F4N_Y_DONE)
+    {
+        /* ul_install may have come after (it reads g_f4n_yield too); a cheap repeat either way */
+        if (__atomic_load_n(&g_ul_out_can, __ATOMIC_SEQ_CST) && !__atomic_load_n(&g_ul_out_ok, __ATOMIC_SEQ_CST))
+            __atomic_store_n(&g_ul_out_ok, true, __ATOMIC_SEQ_CST);
+    }
+    if (y == F4N_Y_STOPPING || y == F4N_Y_WAITK)
+    {
+        f4q_yield_step(y);
+        y = __atomic_load_n(&g_f4n_yield, __ATOMIC_SEQ_CST);
+    }
+    if (!__atomic_load_n(&g_ul_ready, __ATOMIC_ACQUIRE))
+        return; /* no live upscaler this launch: no Output row */
+    const uint32_t applied = g_ul_applied;
+    if (!g_f4q_up_seen && (g_ul_boot_s90 != g_ul_boot_s94 || applied != UL_KEEP))
+    {
+        g_f4q_up_seen = true;
+        if (g_f4q_gate != F4Q_G_STEP1) /* the staged route logs its own, with the kernel before */
+            F4L("F4q: first upscale step (%s): the kernel has %.1f MiB free\n",
+                g_ul_boot_s90 != g_ul_boot_s94 ? "the launch's own" : ul_name(applied), (double)f4q_kfree() / 1048576.0);
+    }
+    const bool want4k = sw_on(UL_FLAG_OUT4K) && sw_on(UL_FLAG_TAA);
+    s_want = want4k ? s_want + 1 : 0;
+    const int g = g_f4q_gate;
+    if (!want4k)
+    {
+        /* back to 1440P (or GAME TAA off): the next 4K pick goes through the gate again; a store already given goes on
+         * being given above (f4q_yield_step) */
+        __atomic_store_n(&g_f4q_4k_go, false, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&g_f4q_step_r, __ATOMIC_ACQUIRE) >= 0)
+        {
+            __atomic_store_n(&g_f4q_step_r, -1, __ATOMIC_RELEASE);
+            F4L("F4q: Output 1440P picked - the staged route's render step is dropped (the Render row's own again)\n");
+        }
+        if (g != F4Q_G_IDLE)
+            __atomic_store_n(&g_f4q_gate, F4Q_G_IDLE, __ATOMIC_RELEASE);
+        return;
+    }
+    if (s_want >= 2 && __atomic_load_n(&g_f4q_step_fail, __ATOMIC_ACQUIRE))
+        __atomic_store_n(&g_f4q_step_fail, false, __ATOMIC_RELEASE); /* picked again: the old failure's help goes */
+    int ng = g;
+    if (g == F4Q_G_IDLE && s_want >= 2) /* two polls in a row: a second to press back */
+    {
+        const uint64_t k = f4q_kfree();
+        if (g_f4q_up_seen && k >= F4Q_RESET_NEED)
+            ng = F4Q_G_OPEN;
+        else if (g_f4q_up_seen)
+        {
+            ng = F4Q_G_WAITK;
+            F4L("F4q: Output 4K picked; the kernel has %.1f MiB free, %.0f wanted before anything stops - 4K waits (Frame "
+                "gen keeps running), looked at again every poll\n",
+                (double)k / 1048576.0, (double)F4Q_RESET_NEED / 1048576.0);
+            flog("/data/ps5-framegen-logs/ps5-worker.txt", "fsr4 F4q: 4K waits: the kernel has %.1f MiB free (%.0f)\n",
+                 (double)k / 1048576.0, (double)F4Q_RESET_NEED / 1048576.0);
+        }
+        else if (k >= F4Q_DIRECT_NEED)
+        {
+            ng = F4Q_G_OPEN;
+            F4L("F4q: Output 4K picked at render = output (QUALITY): the kernel has %.1f MiB free - straight to 4K, one "
+                "reset (%.0f wanted for that)\n",
+                (double)k / 1048576.0, (double)F4Q_DIRECT_NEED / 1048576.0);
+        }
+        else
+        {
+            ng = F4Q_G_STEP1;
+            s_step_t0 = tsc();
+            s_step_k0 = k;
+            s_step_resets = __atomic_load_n(&g_ul_resets_done, __ATOMIC_ACQUIRE);
+            __atomic_store_n(&g_f4q_step_r, (int)UL_1080, __ATOMIC_RELEASE);
+            F4L("F4q: Output 4K picked at render = output (QUALITY): the kernel has %.1f MiB free - 3 steps (%.0f wanted "
+                "for the direct way): Render 1080P, Output 4K, the render back\n",
+                (double)k / 1048576.0, (double)F4Q_DIRECT_NEED / 1048576.0);
+            F4L("F4q: 4K step 1/3 (Render 1080P): asked; the kernel has %.1f MiB free (%.0f wanted) - Frame gen keeps "
+                "running\n",
+                (double)k / 1048576.0, (double)F4Q_RESET_NEED / 1048576.0);
+            flog("/data/ps5-framegen-logs/ps5-worker.txt", "fsr4 F4q: 4K in 3 steps: Render 1080P first (kernel %.1f MiB)\n",
+                 (double)k / 1048576.0);
+        }
+    }
+    else if (g == F4Q_G_STEP1)
+    {
+        const bool came = (applied & 0xfu) == UL_1080 && __atomic_load_n(&g_ul_mode, __ATOMIC_ACQUIRE) == applied &&
+                          __atomic_load_n(&g_ul_resets_done, __ATOMIC_ACQUIRE) != s_step_resets;
+        if (came)
+        {
+            const uint64_t k = f4q_kfree();
+            g_f4q_up_seen = true;
+            F4L("F4q: 4K step 1/3 (Render 1080P): done in %.1f s; the kernel %.1f -> %.1f MiB - %s\n",
+                (double)TSC_NS(s_step_t0, tsc()) / 1e9, (double)s_step_k0 / 1048576.0, (double)k / 1048576.0,
+                k >= F4Q_RESET_NEED ? "step 2 next" : "4K waits for the kernel");
+            F4L("F4q: first upscale step this session: the kernel %.1f -> %.1f MiB\n", (double)s_step_k0 / 1048576.0,
+                (double)k / 1048576.0);
+            flog("/data/ps5-framegen-logs/ps5-worker.txt", "fsr4 F4q: first upscale step: kernel %.1f -> %.1f MiB\n",
+                 (double)s_step_k0 / 1048576.0, (double)k / 1048576.0);
+            ng = k >= F4Q_RESET_NEED ? F4Q_G_OPEN : F4Q_G_WAITK;
+        }
+        else if (TSC_NS(s_step_t0, tsc()) >= F4Q_STEP_NS)
+        {
+            __atomic_store_n(&g_f4q_step_r, -1, __ATOMIC_RELEASE);
+            sw_set(UL_FLAG_OUT4K, false);
+            __atomic_store_n(&g_f4q_step_fail, true, __ATOMIC_RELEASE);
+            F4L("F4q: 4K step 1/3 (Render 1080P) NOT done: no reset in %.0f s (images made with %s, wanted %s) - Output "
+                "back to 1440P, the Render row's own again\n",
+                (double)F4Q_STEP_NS / 1e9, ul_name(applied), ul_name(__atomic_load_n(&g_ul_mode, __ATOMIC_ACQUIRE)));
+            flog("/data/ps5-framegen-logs/ps5-worker.txt", "fsr4 F4q: the render step for 4K did not come: Output 1440P\n");
+            ng = F4Q_G_IDLE;
+        }
+    }
+    else if (g == F4Q_G_WAITK)
+    {
+        const uint64_t k = f4q_kfree();
+        if (k >= F4Q_RESET_NEED)
+        {
+            F4L("F4q: the kernel has %.1f MiB free now - 4K goes on\n", (double)k / 1048576.0);
+            ng = F4Q_G_OPEN;
+        }
+    }
+    if (ng != g)
+        __atomic_store_n(&g_f4q_gate, ng, __ATOMIC_RELEASE);
+    if (ng != F4Q_G_OPEN)
+        return;
+    /* OPEN: F4n's layout gives MOTION's store first - the kernel was judged above, before MOTION stops (fix (a)) */
+    if (y == F4N_Y_CAN && __atomic_load_n(&g_ul_out_can, __ATOMIC_SEQ_CST))
+    {
+        f4q_yield_step(y);
+        return;
+    }
+    if (y == F4N_Y_STOPPING || y == F4N_Y_WAITK)
+        return; /* the store is on its way (above) */
+    if (!__atomic_load_n(&g_f4q_4k_go, __ATOMIC_ACQUIRE))
+    {
+        __atomic_store_n(&g_f4q_4k_go, true, __ATOMIC_RELEASE); /* ul_poll asks the game for the reset */
+        if (__atomic_load_n(&g_f4q_step_r, __ATOMIC_ACQUIRE) >= 0)
+            F4L("F4q: 4K step 2/3 (Output 4K): asked; the kernel has %u MiB free (%.0f wanted) - render 1080p into 4K\n",
+                __atomic_load_n(&g_f4q_kfree_mib, __ATOMIC_ACQUIRE), (double)F4Q_RESET_NEED / 1048576.0);
+        else
+            F4L("F4q: 4K gate open (the kernel has %u MiB free): the game's reset to 3840x2160 is asked\n",
+                __atomic_load_n(&g_f4q_kfree_mib, __ATOMIC_ACQUIRE));
+    }
+    /* step 3: 4K is latched with the staged render - the render back to the Render row's choice, one more reset, behind
+     * the same gate; short, 1080p -> 4K stays and the log says why */
+    if ((applied & UL_OUT4K) != 0 && __atomic_load_n(&g_f4q_step_r, __ATOMIC_ACQUIRE) >= 0)
+    {
+        const uint64_t k = f4q_kfree();
+        if (k >= F4Q_RESET_NEED)
+        {
+            __atomic_store_n(&g_f4q_step_r, -1, __ATOMIC_RELEASE);
+            F4L("F4q: 4K step 2/3 (Output 4K): done (%s)\n", ul_name(applied));
+            F4L("F4q: 4K step 3/3 (render back): asked; the kernel has %.1f MiB free (%.0f wanted)\n", (double)k / 1048576.0,
+                (double)F4Q_RESET_NEED / 1048576.0);
+            flog("/data/ps5-framegen-logs/ps5-worker.txt", "fsr4 F4q: step 3: the render back at 4K (kernel %.1f MiB)\n",
+                 (double)k / 1048576.0);
+        }
+        else if (s_step3_said != (uint32_t)(k >> 20))
+        {
+            s_step3_said = (uint32_t)(k >> 20);
+            F4L("F4q: 4K step 3/3 (render back) waits: the kernel has %.1f MiB free, %.0f wanted - 1080p -> 4K stays\n",
+                (double)k / 1048576.0, (double)F4Q_RESET_NEED / 1048576.0);
+        }
+    }
 }
 
 /* ================================================================ F4m part B: FSR 3.1 frame gen beside FSR4, dry run */
@@ -2941,6 +3290,21 @@ static void f4_poll(void)
     __atomic_store_n(&g_f4_nots, sw_on(F4_FLAG_NOTS) ? 1 : 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_f4_skiptaa, sw_on(F4_FLAG_SKIP_TAA) ? 1 : 0, __ATOMIC_RELEASE); /* F4f, experimental */
     {
+        /* F4q 6.5: the Focus test switches (none by default) */
+        const bool fi = sw_on("/data/ps5-fg-f4q-focus-insert"), ff = sw_on("/data/ps5-fg-f4q-focus-fg");
+        static int said = -1;
+        const int now = (fi ? 1 : 0) + (ff ? 2 : 0);
+        __atomic_store_n(&g_f4q_focus_insert, fi, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_f4q_focus_fg, ff, __ATOMIC_RELEASE);
+        if (now != said)
+        {
+            said = now;
+            F4L("F4q: the upscaler's shape guard: a range that is not the plain two passes gets %s; Frame gen in it %s\n",
+                fi ? "our block anyway (TEST: focus-insert)" : "no FSR4 block (GAME TAA shows)",
+                ff ? "keeps running (TEST: focus-fg)" : "is held (real frames only)");
+        }
+    }
+    {
         /* F4l: the Sharpness row's switches (the same ones the display RCAS of the plain builds reads) */
         const int sh = sw_on("/data/ps5-fg-rcas-high") ? 3 : sw_on("/data/ps5-fg-rcas-med") ? 2
                      : sw_on("/data/ps5-fg-rcas-low")  ? 1 : 0;
@@ -3004,7 +3368,7 @@ static void f4_poll(void)
         }
         calls_prev = c;
     }
-    f4n_yield_poll(); /* F4n: Output 4K picked while MOTION runs - MOTION gives its store */
+    f4q_poll(); /* F4q: the 4K gate; F4n: Output 4K picked while MOTION runs - MOTION gives its store */
 #endif
 }
 /* every loop of the frame worker: one slow step at the most, then this frame's blocks */
@@ -3566,6 +3930,29 @@ static void *f4_status_thread(void *)
                 (unsigned long long)(sk[0] - w_skip[0]), (unsigned long long)(sk[1] - w_skip[1]),
                 (unsigned long long)(sk[2] - w_skip[2]), (unsigned long long)sk[0], (unsigned long long)sk[1],
                 (unsigned long long)sk[2]);
+            {
+                /* F4q 6.5: the upscaler's shape over the window */
+                static uint64_t w_sh[6] = {0, 0, 0, 0, 0, 0};
+                const uint64_t sh[6] = {__atomic_load_n(&g_f4q_sh.known, __ATOMIC_RELAXED),
+                                        __atomic_load_n(&g_f4q_sh.other, __ATOMIC_RELAXED),
+                                        __atomic_load_n(&g_f4q_sh.held, __ATOMIC_RELAXED),
+                                        __atomic_load_n(&g_f4q_sh.back_resets, __ATOMIC_RELAXED),
+                                        __atomic_load_n(&g_flip_seq, __ATOMIC_RELAXED),
+                                        __atomic_load_n(&g_f4c.calls, __ATOMIC_RELAXED)};
+                const f4_key pk = g_f4_pub.key; /* the pair now running (a log only: a torn read shows as odd sizes) */
+                F4L("15 s shape: known (2: %ux%u + %ux%u) on %llu frames | other on %llu (last %u dispatches, extra "
+                    "%ux%u, first at apply %llu) | blocks held for the shape %llu, history resets on return %llu | SKIP "
+                    "patched %llu | flips %llu, applies %llu%s%s\n",
+                    (pk.lw + 7u) / 8u, (pk.lh + 7u) / 8u, (pk.ow + 7u) / 8u, (pk.oh + 7u) / 8u,
+                    (unsigned long long)(sh[0] - w_sh[0]), (unsigned long long)(sh[1] - w_sh[1]),
+                    (unsigned)g_f4q_sh.last_nd, (unsigned)g_f4q_sh.ex_w, (unsigned)g_f4q_sh.ex_h,
+                    (unsigned long long)g_f4q_sh.first_other, (unsigned long long)(sh[2] - w_sh[2]),
+                    (unsigned long long)(sh[3] - w_sh[3]), (unsigned long long)(sk[0] - w_skip[0]),
+                    (unsigned long long)(sh[4] - w_sh[4]), (unsigned long long)(sh[5] - w_sh[5]),
+                    __atomic_load_n(&g_f4q_focus_insert, __ATOMIC_ACQUIRE) ? " | TEST focus-insert" : "",
+                    __atomic_load_n(&g_f4q_focus_fg, __ATOMIC_ACQUIRE) ? " | TEST focus-fg" : "");
+                memcpy(w_sh, sh, sizeof(w_sh));
+            }
             memcpy(w_skip, sk, sizeof(w_skip));
         }
         /* F4d: the real frame rate and what paces it. A line of its own (flog cuts at 1024 bytes). The limiter's

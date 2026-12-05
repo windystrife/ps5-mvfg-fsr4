@@ -1576,14 +1576,25 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
         g_rate_calls++;
     }
     /* F4: real frames only; F4i: one generated frame at the most, with MOTION built beside FSR4 */
-    const uint32_t gens = G6_FSR4_F4 ? (g_f4fg_on ? (g_gens > 1u ? 1u : (uint32_t)g_gens) : 0u) : (uint32_t)g_gens;
+    /* F4q: and none while g_f4q_fg_hold has a bit (8: the game's upscaler runs an odd shape - its Focus) */
+    const uint32_t gens = G6_FSR4_F4 ? (g_f4fg_on && __atomic_load_n(&g_f4q_fg_hold, __ATOMIC_ACQUIRE) == 0u
+                                            ? (g_gens > 1u ? 1u : (uint32_t)g_gens)
+                                            : 0u)
+                                     : (uint32_t)g_gens;
+    /* F4q: generated frames coming back after a stretch without them (a hold, Frame gen turned on) - that frame goes out
+     * real-only, straight, and MOTION starts its history over, as on the first frame (else it would blend a frame from
+     * before the stretch with this one) */
+    static uint32_t s_prev_gens = 0;
+    const bool restart = G6_FSR4_F4 && !first && gens != 0u && s_prev_gens == 0u;
+    s_prev_gens = gens;
     const void *src = (const void *)(uintptr_t)game_buf(f.buf);
     /* run 230716: the first frame after arming goes out real-only, straight; LSFG starts its history over */
-    if (first || gens == 0 || !g_inline_on || !sceAgcCbNop || !src || !g_backend->FrameMapped() || !g_copy_flag)
+    if (first || restart || gens == 0 || !g_inline_on || !sceAgcCbNop || !src || !g_backend->FrameMapped() ||
+        !g_copy_flag)
     {
         g_slots[seq % 3].state = SLOT_NONE;
         direct_frame(f, seq);
-        if (first && g_backend)
+        if ((first || restart) && g_backend)
             g_backend->Reset();
         /* frame generation OFF (gens 0) runs every frame through here: its real frames still reach the counters
          * file, which the auto-launcher judges an OFF session by (#71) - it used to stop updating with OFF */

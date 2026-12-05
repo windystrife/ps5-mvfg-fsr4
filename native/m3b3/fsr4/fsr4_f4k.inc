@@ -20,7 +20,12 @@
  * native AA), 1080 (GAME TAA, FSR4-SOLIZ + its Sharpness sweep, FSR4), 720 (FSR4-SOLIZ, FSR4: Performance) -
  * the render set with the Upscaler in one menu write (g_render_size: upscale_live.inc asks for the game's reset), a
  * step live only once the sizes running are the wanted ones; a render that does not come drops its group; the
- * player's render and pick come back for A'. Output 4K or no Render row: the single-render set of s8.82. */
+ * player's render and pick come back for A'. Output 4K or no Render row: the single-render set of s8.82.
+ * s8.84 (F4q, THIET-KE-F4Q-4K-FG-KIT.md 7): the multi-render set at Output 4K too - 1440 / 1080 / 720 -> 4K, GAME TAA
+ * in every render (the 4K baseline of each pair), FSR4 at 720 -> 4K marked untrained (3.0x: outside what the student
+ * learnt); 40 s a step at 4K (each switch frees and builds a 4K chain). Frame gen is held for the whole set (real frames
+ * of a still scene; a render switch stops it anyway). The staging buffer comes from the allocator's own blocks first (no
+ * kernel memory); a new allocation only when the kernel keeps 64 MiB beside it, else the set is refused. */
 #define F4K_DIR "/data/ps5-fg-compare"
 #define F4K_GO "/data/ps5-fg-compare-go"
 #define F4K_FG_GO "/data/ps5-fg-compare-fg-go"
@@ -34,7 +39,8 @@
 #define F4K_GRAB_TIMEOUT_S 5ull
 #define F4K_FG_DELAY_FRAMES 90u /* the frame gen set: time to start moving the camera */
 #define F4K_FG_TIMEOUT_S 30ull
-#define F4K_BUILD "s8.83"
+#define F4K_SWITCH_TIMEOUT_4K_S 40ull /* s8.84: at Output 4K */
+#define F4K_BUILD "s8.84"
 
 enum
 {
@@ -65,10 +71,13 @@ static struct
      * out_* the output at the press (kept), launch_* the launch render */
     int rsz[F4K_MAX_STEPS], saved_rsz, saved_eff, ltop, bad_rsz;
     bool multi, rchange, restore_fail;
+    bool out4k, fg_held; /* s8.84: the set at Output 4K; Frame gen held by the set (g_f4q_fg_hold bit 2) */
+    int stage_kind;      /* s8.84: 1 inside the allocator's blocks, 2 a new allocation, -1 refused (kernel) */
     uint32_t want_w, want_h, out_w, out_h, launch_w, launch_h;
     uint64_t t0, t_step, t_grab, f_mark, f_check;
     uint64_t chk_calls, chk_ins, chk_tsc; /* the last check's counters */
     uint32_t good;                        /* live checks in a row */
+    bool shape_odd;                       /* F4q: the upscaler's shape was odd at some point of this step */
     uint64_t set_calls, set_tsc;          /* the settle window's start (its frame rate) */
     double live_s;                        /* the switch to the first live check */
     VkBuffer buf;
@@ -204,8 +213,9 @@ static bool f4k_live(int pick, uint64_t dcalls, uint64_t dins)
     case UPS_FSR4FULL:
     {
         const int fam = pick == UPS_FSR4FULL ? 1 : 0;
+        /* F4q: and the game's upscaler in its plain shape (in its Focus no block goes in: GAME TAA shows) */
         return st == 0 && lv >= 0 && lv < F4_NVAR && f4_var_tab[lv].family == fam && dcalls >= 10u &&
-               dins * 10u >= dcalls * 9u;
+               dins * 10u >= dcalls * 9u && !f4q_shape_odd_now();
     }
     default:
         return false;
@@ -268,6 +278,7 @@ static void f4k_add_shot(int u, int r, int sweep_u, int sweep_r)
 }
 static bool f4k_stage_alloc(void)
 {
+    g_f4k.stage_kind = 0;
     if (g_cal_allocator == VK_NULL_HANDLE)
         return false;
     VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -275,9 +286,35 @@ static bool f4k_stage_alloc(void)
     bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
     VmaAllocationCreateInfo aci = {};
     aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
-    aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    /* s8.84 (THIET-KE-F4Q 7.2): first inside the blocks the allocator already holds - no kernel memory */
+    aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT;
     VmaAllocationInfo info = {};
-    const VkResult r = vmaCreateBuffer(g_cal_allocator, &bci, &aci, &g_f4k.buf, &g_f4k.mem, &info);
+    uint64_t big = 0, k0 = 0, k1 = 0;
+    f4fg_free(&big, &k0);
+    VkResult r = vmaCreateBuffer(g_cal_allocator, &bci, &aci, &g_f4k.buf, &g_f4k.mem, &info);
+    int kind = 1;
+    if (r != VK_SUCCESS || !info.pMappedData)
+    {
+        if (r == VK_SUCCESS)
+            vmaDestroyBuffer(g_cal_allocator, g_f4k.buf, g_f4k.mem);
+        g_f4k.buf = VK_NULL_HANDLE;
+        g_f4k.mem = VK_NULL_HANDLE;
+        kind = 2;
+        /* a new allocation only when the game keeps 64 MiB beside it (its next reset; the set makes up to three) */
+        if (k0 < (uint64_t)g_buf_bytes + (64ull << 20))
+        {
+            g_f4k.stage_kind = -1;
+            g_f4k.stage = nullptr;
+            F4L("F4k: staging %.1f MiB: REFUSED; the kernel has %.1f MiB free before, %.1f after (%.0f wanted: the "
+                "buffer + 64 for the game), nothing free inside the allocator's blocks\n",
+                (double)g_buf_bytes / 1048576.0, (double)k0 / 1048576.0, (double)k0 / 1048576.0,
+                (double)((uint64_t)g_buf_bytes + (64ull << 20)) / 1048576.0);
+            return false;
+        }
+        aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        info = {};
+        r = vmaCreateBuffer(g_cal_allocator, &bci, &aci, &g_f4k.buf, &g_f4k.mem, &info);
+    }
     if (r != VK_SUCCESS || !info.pMappedData)
     {
         if (r == VK_SUCCESS)
@@ -289,6 +326,11 @@ static bool f4k_stage_alloc(void)
         return false;
     }
     g_f4k.stage = info.pMappedData;
+    g_f4k.stage_kind = kind;
+    f4fg_free(&big, &k1);
+    F4L("F4k: staging %.1f MiB: %s; the kernel has %.1f MiB free before, %.1f after\n", (double)g_buf_bytes / 1048576.0,
+        kind == 1 ? "inside the allocator's blocks (no kernel memory)" : "a new allocation", (double)k0 / 1048576.0,
+        (double)k1 / 1048576.0);
     return true;
 }
 static void f4k_stage_free(void)
@@ -390,9 +432,17 @@ static void f4k_fg_image_written(const char *file, uint64_t seq, const char *kin
            gens, (unsigned long long)seq, (long long)bytes, ms);
 }
 
+static void f4k_fg_release(void)
+{
+    if (!g_f4k.fg_held)
+        return;
+    g_f4k.fg_held = false;
+    __atomic_and_fetch(&g_f4q_fg_hold, ~2u, __ATOMIC_ACQ_REL); /* s8.84: Frame gen again (its history starts over) */
+}
 static void f4k_finish(const char *how)
 {
     __atomic_store_n(&g_f4_sharp_force, -1, __ATOMIC_RELEASE); /* F4l: the player's Sharpness again */
+    f4k_fg_release();
     const unsigned long long s = (unsigned long long)(TSC_NS(g_f4k.t0, tsc()) / 1000000000ull);
     f4k_stage_free();
     f4k_mf("done=1 images=%d failed=%d total_s=%llu%s%s", g_f4k.nimg, g_f4k.nfail, s, how ? " note=" : "",
@@ -490,6 +540,7 @@ static void f4k_next_step(void)
         g_f4k.chk_ins = __atomic_load_n(&g_f4c.inserted, __ATOMIC_ACQUIRE);
         g_f4k.chk_tsc = g_f4k.t_step;
         g_f4k.good = 0;
+        g_f4k.shape_odd = false;
         g_f4k.live_s = -1.0;
         g_f4k.st = F4K_WAIT;
         char at[64] = "";
@@ -533,7 +584,7 @@ static void f4k_arm(void)
     const uint64_t t0 = tsc();
     f4_mem_report("F4k: before the staging buffer", g_buf_bytes, true);
     if (!f4k_stage_alloc())
-        return f4k_refuse(0, "no memory for the staging buffer");
+        return f4k_refuse(0, g_f4k.stage_kind < 0 ? "not enough memory beside Frame gen" : "no memory for the staging buffer");
     if (!f4k_open_set(false))
     {
         f4k_stage_free();
@@ -559,7 +610,8 @@ static void f4k_arm(void)
     g_f4k.ltop = menu_render_launch_top();
     g_f4k.out_w = sz[2];
     g_f4k.out_h = sz[3];
-    g_f4k.multi = g_f4k.ltop >= 0 && sz[2] == 2560u && sz[3] == 1440u;
+    g_f4k.out4k = sz[2] == 3840u && sz[3] == 2160u;
+    g_f4k.multi = g_f4k.ltop >= 0 && ((sz[2] == 2560u && sz[3] == 1440u) || g_f4k.out4k); /* s8.84: and 4K */
     g_f4k.saved_rsz = g_render_size;
     g_f4k.saved_eff = g_f4k.ltop >= 0 ? f4k_eff(g_render_size) : -1;
     g_f4k.bad_rsz = -1;
@@ -583,7 +635,7 @@ static void f4k_arm(void)
             for (int i = 0; i < 3; i++)
             {
                 const int u = k_order[i];
-                if (u == UPS_TAA && r == 2)
+                if (u == UPS_TAA && r == 2 && !g_f4k.out4k) /* s8.84: at 4K, GAME TAA 720 -> 4K as the baseline */
                     continue;
                 if (u != UPS_TAA && !f4_has_pair(u == UPS_FSR4FULL ? 1 : 0, rw, rh, sz[2], sz[3]))
                 {
@@ -609,13 +661,18 @@ static void f4k_arm(void)
         if (g_f4k.ltop < 0)
             F4L("F4k: no Render row at this launch - shooting the single-render set\n");
         else
-            F4L("F4k: the multi-render set needs Output 1440P (now %ux%u) - shooting the single-render set\n", sz[2],
-                sz[3]);
+            F4L("F4k: the multi-render set needs Output 1440P or 4K (now %ux%u) - shooting the single-render set\n",
+                sz[2], sz[3]);
     }
     g_f4k.again_step = g_f4k.npicks - 1;
-    f4k_mf("set kit=%s launch=%ux%u out=%ux%u renders=%s native=%s nochain=%s yours=%s-%u", F4K_BUILD,
+    /* s8.84: Frame gen held for the whole set (bit 2 of g_f4q_fg_hold; f4k_finish lets it go) */
+    g_f4k.fg_held = __atomic_load_n(&g_f4fg_on, __ATOMIC_ACQUIRE);
+    if (g_f4k.fg_held)
+        __atomic_or_fetch(&g_f4q_fg_hold, 2u, __ATOMIC_ACQ_REL);
+    f4k_mf("set kit=%s launch=%ux%u out=%ux%u renders=%s native=%s nochain=%s yours=%s-%u fg=%s stage=%s", F4K_BUILD,
            g_f4k.ltop >= 0 ? g_f4k.launch_w : 0u, g_f4k.ltop >= 0 ? g_f4k.launch_h : 0u, sz[2], sz[3], renders,
-           !g_f4k.multi ? "-" : nl ? native : "none", cl ? nochain : "-", f4k_ups_key(saved), sz[1]);
+           !g_f4k.multi ? "-" : nl ? native : "none", cl ? nochain : "-", f4k_ups_key(saved), sz[1],
+           g_f4k.fg_held ? "held" : "off", g_f4k.stage_kind == 1 ? "blocks" : "new");
     __atomic_store_n(&g_f4_sharp_force, 0, __ATOMIC_RELEASE);
     F4L("F4k: Sharpness forced OFF for the upscaler shots (yours: %s)%s%s\n", k_f4_sharp_name[g_f4k.sharp_user],
         g_f4k.sharp_step >= 0 ? "; then LOW, MED, HIGH of " : "; no Sharpness sweep (RCAS not ready)",
@@ -648,7 +705,7 @@ static void f4k_arm(void)
         __atomic_load_n(&g_fg_hdr, __ATOMIC_ACQUIRE) ? "HDR 10-bit" : "SDR 8-bit");
     flog("/data/ps5-framegen-logs/ps5-worker.txt", "F4k: comparison armed (%s): %s\n", list, g_f4k.dir);
     /* about 6 s a shot (s8.82) + ~5 s a render switch (s8.83: not measured yet - the first set's live_s says) */
-    const int secs = ((g_f4k.npicks * 6 + (g_f4k.multi ? 15 : 0)) + 4) / 5 * 5;
+    const int secs = ((g_f4k.npicks * (g_f4k.out4k ? 13 : 6) + (g_f4k.multi ? 15 : 0)) + 4) / 5 * 5;
     f4k_last(0, "Running: stand still for about %d s.\nYour %s back at the end.", secs,
              g_f4k.multi ? "pick and render come" : "pick comes");
 }
@@ -667,6 +724,19 @@ static void f4k_arm_fg(void)
         return f4k_refuse(1, "a calibration capture runs");
     if (g_cal_allocator == VK_NULL_HANDLE)
         return f4k_refuse(1, "no allocator yet");
+    {
+        /* s8.84 (THIET-KE-F4Q 7.2 point 3): mvcalib.inc cap_alloc takes CAP_IMGS display buffers from the kernel -
+         * only with 64 MiB left beside them for the game (with Frame gen built the kernel stands at ~84) */
+        uint64_t big = 0, k = 0;
+        f4fg_free(&big, &k);
+        const uint64_t need = (uint64_t)CAP_IMGS * (uint64_t)g_buf_bytes + (64ull << 20);
+        if (k < need)
+        {
+            F4L("F4k: frame gen set: the kernel has %.1f MiB free, %.0f wanted (%d display buffers + 64 for the game)\n",
+                (double)k / 1048576.0, (double)need / 1048576.0, CAP_IMGS);
+            return f4k_refuse(1, "not enough memory beside Frame gen");
+        }
+    }
     if (!f4k_open_set(true))
         return f4k_refuse(1, "cannot make the folder in /data");
     g_f4k.t0 = tsc();
@@ -751,7 +821,8 @@ static void f4k_tick(void)
          * state is the older mode's), or a step past its time */
         const bool gave_up = g_f4k.rchange && ust == 2 && waited > F4K_RGIVEUP_S * 1000000000ull;
         if (gave_up ||
-            waited > (g_f4k.rchange ? F4K_RENDER_TIMEOUT_S : F4K_SWITCH_TIMEOUT_S) * 1000000000ull)
+            waited > (g_f4k.rchange || g_f4k.out4k ? (g_f4k.out4k ? F4K_SWITCH_TIMEOUT_4K_S : F4K_RENDER_TIMEOUT_S)
+                                                     : F4K_SWITCH_TIMEOUT_S) * 1000000000ull)
         {
             const bool again = g_f4k.step == g_f4k.again_step;
             uint32_t rs[4] = {};
@@ -776,6 +847,12 @@ static void f4k_tick(void)
                 f4k_mf("step render=%u failed=render-switch state=%d ups=%s%s", g_f4k.want_h, ust, f4k_ups_key(pick),
                        again ? " again=1" : "");
             }
+            else if (g_f4k.shape_odd && (pick == UPS_FSR4 || pick == UPS_FSR4FULL))
+            {
+                F4L("F4k: step %d/%d %s: the game's upscaler runs an extra pass (Focus?) - not shot\n", g_f4k.step + 1,
+                    g_f4k.npicks, f4k_ups_key(pick));
+                f4k_mf("step ups=%s failed=shape good=%u", f4k_ups_key(pick), g_f4k.good);
+            }
             else
             {
                 F4L("F4k: step %d/%d %s: FAILED - not live and settled after %.0f s (%u good checks); %s\n",
@@ -787,6 +864,8 @@ static void f4k_tick(void)
             f4k_next_step();
             break;
         }
+        if (f4q_shape_odd_now())
+            g_f4k.shape_odd = true;
         if (g_flips - g_f4k.f_check < F4K_CHECK_FRAMES)
             break;
         const uint64_t calls = __atomic_load_n(&g_f4c.calls, __ATOMIC_ACQUIRE),
@@ -858,13 +937,15 @@ static void f4k_tick(void)
         const int mode = g_ival[IT_MODE];
         snprintf(g_f4k.line, sizeof(g_f4k.line),
                  "img=%02d file=%02d-%s%s%s.raw kind=real ups=%s chain=%s rin=%ux%u rout=%ux%u mode=%d fg=%d gens=%u "
-                 "fps=%.2f chain_ms=%.2f taa_ms=%.2f skip=%d hdr=%d live_s=%.1f%s",
+                 "fps=%.2f chain_ms=%.2f taa_ms=%.2f skip=%d shape=%u hdr=%d live_s=%.1f out=%u%s%s",
                  img, img, f4k_ups_key(pick), rht, sfx, f4k_ups_key(pick),
                  (pick == UPS_FSR4 || pick == UPS_FSR4FULL) && lv >= 0 && lv < F4_NVAR ? f4_var_tab[lv].name : "-",
                  have ? K.lw : 0u, have ? K.lh : 0u, have ? K.ow : 0u, have ? K.oh : 0u, mode,
                  __atomic_load_n(&g_f4fg_on, __ATOMIC_ACQUIRE) ? 1 : 0, (unsigned)g_gens, fps, cms, tms,
-                 __atomic_load_n(&g_f4_skiptaa, __ATOMIC_ACQUIRE), __atomic_load_n(&g_fg_hdr, __ATOMIC_ACQUIRE) ? 1 : 0,
-                 g_f4k.live_s, again_of);
+                 __atomic_load_n(&g_f4_skiptaa, __ATOMIC_ACQUIRE), __atomic_load_n(&g_f4q_shape_nd, __ATOMIC_ACQUIRE),
+                 __atomic_load_n(&g_fg_hdr, __ATOMIC_ACQUIRE) ? 1 : 0,
+                 g_f4k.live_s, have ? K.oh : 0u,
+                 pick == UPS_FSR4 && have && K.ow * 10u >= K.lw * 25u ? " untrained=1" : "", again_of);
         F4L("F4k: step %d/%d %s: live after %.1f s; settled %u frames (%.1f fps%s); grabbing the next frame\n",
             g_f4k.step + 1, g_f4k.npicks, f4k_ups_key(pick), g_f4k.live_s, F4K_CHECK_FRAMES * F4K_SETTLE_CHECKS, fps,
             cms >= 0.0 ? ", chain GPU timed" : "");

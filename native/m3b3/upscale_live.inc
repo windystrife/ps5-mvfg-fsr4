@@ -238,7 +238,15 @@ static void ul_apply_after(uint64_t a, uint64_t b)
 static uint32_t ul_switch_mode(void)
 {
     uint32_t r = sw_on(UL_FLAG_720) ? UL_720 : sw_on(UL_FLAG_1080) ? UL_1080 : UL_KEEP;
+#if G6_FSR4_F4
+    /* F4q: the staged route's own render (step 1 of 1440p -> 4K at a launch with no upscale step), and the 4K gate */
+    const int step_r = __atomic_load_n(&g_f4q_step_r, __ATOMIC_ACQUIRE);
+    if (r == UL_KEEP && step_r > (int)UL_KEEP && step_r <= (int)UL_720)
+        r = (uint32_t)step_r;
+    const bool out4k = g_ul_out_ok && sw_on(UL_FLAG_OUT4K) && __atomic_load_n(&g_f4q_4k_go, __ATOMIC_ACQUIRE);
+#else
     const bool out4k = g_ul_out_ok && sw_on(UL_FLAG_OUT4K);
+#endif
     if (UL_4K_KEEP_IS_1080 && out4k && r == UL_KEEP)
         r = UL_1080; /* 4K: 1080 in either way (F4: 1440 in, the launch render) - one mode for the same images (no reset for nothing) */
     /* F4j: Output 1440P at a launch whose post chain is below 1440p (post = render): the post chain goes up to 2/3,

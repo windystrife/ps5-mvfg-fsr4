@@ -257,16 +257,35 @@ static volatile bool g_f4fg_on = false;
 /* F4n (THIET-KE-F4N-4K-FG.md, the owner 12-05: "lam luon ca phan de len 1080p - 4k duoc"): Output 4K picked while
  * MOTION runs - MOTION stops for the session and its store (the frame ring and the output images, the first 160 MiB of
  * the FG pool) holds the 4K chain's history and reprojected images. Written by the frame worker (fsr4_f4.inc
- * f4n_after_fg / f4n_yield_poll), read by upscale_live.inc and menu.inc. DONE and FAILED last the session. */
+ * f4n_after_fg / f4q_poll), read by upscale_live.inc and menu.inc. DONE lasts the session. */
 #ifndef F4N_Y_NO
 #define F4N_Y_NO 0       /* no yield this session (no Frame gen, it does not fit, or /data/ps5-fg-f4n-no-yield) */
 #define F4N_Y_CAN 1      /* MOTION runs and gives its store when Output 4K is picked */
 #define F4N_Y_STOPPING 2 /* 4K picked: MOTION stopped, the frames in flight are being waited out */
 #define F4N_Y_DONE 3     /* the 4K pairs are back (the store given, or Frame gen asked but not built) */
-#define F4N_Y_FAILED 4   /* the store was given but 4K could not use it: Output 1440P, Frame gen off */
+#define F4N_Y_WAITK 4    /* F4q (was FAILED, final): the store was given, the kernel is short of F4Q_RESET_NEED for the
+                          * game's reset - looked at again every poll, DONE once it has it */
 #endif
 static volatile int g_f4n_yield = F4N_Y_NO;
 static volatile bool g_f4n_gave = false; /* F4n: MOTION stopped for Output 4K this session (the menu's Frame gen help) */
+/* F4q (THIET-KE-F4Q-4K-FG-KIT.md 4.1-4.3): the 4K gate. Output 4K reaches the game only through it: the kernel is looked
+ * at BEFORE anything that cannot be undone (MOTION's stop), a short kernel waits (no final state), and a launch with no
+ * upscale step yet (QUALITY, render = post) goes there in steps - Render 1080P first, then Output 4K, then the render
+ * back. Written by the frame worker (fsr4_f4.inc f4q_poll), read by upscale_live.inc ul_switch_mode and menu.inc. */
+enum { F4Q_G_IDLE = 0, F4Q_G_STEP1 = 1, F4Q_G_WAITK = 2, F4Q_G_OPEN = 3 };
+static volatile bool g_f4q_4k_go = false;      /* Output 4K may ask the game's reset (closed until the gate passes) */
+static volatile int g_f4q_step_r = -1;         /* the staged route's render (UL_1080) in place of "as launched"; -1 none */
+static volatile int g_f4q_gate = F4Q_G_IDLE;   /* the gate's state (the menu's Output help) */
+static volatile bool g_f4q_step_fail = false;  /* the render step did not come: Output went back to 1440P (help) */
+static volatile uint32_t g_f4q_kfree_mib = 0;  /* the kernel's free MiB at the gate's last look (help, log) */
+/* F4q 6 (THIET-KE-F4Q 6.4): the game's upscaler range on the last apply walked - 0 the plain shape (two direct
+ * dispatches, the render's grid of 8x8 then the output's), 1 another (the game's Focus, L3+R3, adds a third pass at half
+ * the render): no FSR4 block then. Written by the render thread with the time; read by f4q_poll (the Frame gen hold) and
+ * the kit (fsr4_f4k.inc). g_f4q_fg_hold: bits that keep generated frames out (8: the odd shape) */
+static volatile uint32_t g_f4q_shape_now = 0, g_f4q_shape_nd = 2;
+static volatile uint64_t g_f4q_shape_tsc = 0;
+static volatile uint32_t g_f4q_fg_hold = 0;
+static volatile bool g_f4q_focus_insert = false, g_f4q_focus_fg = false; /* the test switches (6.5) */
 /* F4j: UNLOCK FG 120HZ (Mode 60 -> 120 with MOTION beside FSR4, the base below 60): the generated frame's phase follows
  * the real frame rate - t = 1 - vblank / (EMA of the game's flip intervals), 0.5 .. 0.75 - because it is shown one
  * vblank before the next real frame, not halfway. Set by poll_live_switches (adapt), measured by flip_hook

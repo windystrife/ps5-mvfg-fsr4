@@ -338,11 +338,15 @@ static const char *const MD_OUT_NOLIVE_HELP =
 /* ... PSSR runs */
 static const char *const MD_OUT_PSSR_HELP = "PSSR upscales to the game’s own output.\nShown only.";
 /* F4n (THIET-KE-F4N-4K-FG.md): the Output row while Frame gen asked at launch can give way to 4K - [0] at 1440P (MOTION
- * runs, 4K not picked), [1] 4K picked (MOTION stopping), [2] the store was given but 4K could not use it */
-static const char *const MD_OUT_YIELD_HELP[3] = {
+ * runs, 4K not picked), [1] 4K picked (MOTION stopping); F4q (THIET-KE-F4Q-4K-FG-KIT.md 4.7): [2] 4K waits for the
+ * kernel (the gate's WAITK, or the store given and the kernel short), [3] the staged route of a launch with no upscale
+ * step, [4] its render step did not come */
+static const char *const MD_OUT_YIELD_HELP[5] = {
     "4K here stops Frame gen until the next launch: its\nmemory goes to FSR4’s 4K. 1440P keeps Frame gen.",
     "Stopping Frame gen for 4K (a few seconds), then the\ngame resets to 3840x2160. Frame gen: next launch.",
-    "4K could not get Frame gen’s memory (see the FSR4\nlog). Output stays 1440P; Frame gen: next launch."};
+    "4K waits for free memory (64 MiB for the game’s\nreset). It opens by itself; 1440P cancels.",
+    "4K in 3 steps: Render 1080P, Output 4K, then\nRender back to 1440P. About 15 s.",
+    "The render step for 4K did not come. Output stays\n1440P; pick 4K again to retry."};
 /* ... and the Frame gen row once Output 4K took its memory */
 static const char *const MD_F4FG_YIELD_HELP =
     "Stopped this session: Output 4K took its memory.\nStill ON: it runs again at the next launch.";
@@ -364,7 +368,9 @@ struct md_state
     /* when set (menu.inc, with what runs now): the Upscaler and Render rows' help, the greyed Output row's help */
     const char *ups_help = nullptr, *render_help = nullptr, *out_off_help = nullptr;
     bool f4fg_now = false; /* F4i: MOTION runs beside FSR4 this session (menu.inc: g_f4fg_on) */
-    int out_yield = 0;       /* F4n: g_f4n_yield (0 none, 1 can give way to 4K, 2 stopping, 3 done, 4 failed) */
+    int out_yield = 0;       /* F4n: g_f4n_yield (0 none, 1 can give way to 4K, 2 stopping, 3 done, 4 waits: F4q) */
+    int out_gate = 0;        /* F4q: g_f4q_gate (0 idle, 1 the render step, 2 waits for the kernel, 3 open) */
+    bool out_step_fail = false; /* F4q: the render step did not come (Output went back to 1440P) */
     bool f4fg_yield = false; /* F4n: Frame gen stopped this session for Output 4K (its row still ON) */
     const char *f4k_help = nullptr, *f4k_fg_help = nullptr; /* F4k: the rows' last result (menu.inc g_f4k_last) */
     bool rcas_f4 = false; /* F4l: the upscaler is FSR4 (either): the Sharpness row drives the chain's RCAS */
@@ -431,6 +437,12 @@ static void md_page_set(int page, const int *ids, int n, const md_state &s)
             it.help = MD_OUT_HELP[o][s.out_now >= 0 && s.out_now != o];
             if (s.out_off)
                 it.greyed = true, it.help = s.out_off_help ? s.out_off_help : MD_OUT_OFF_HELP;
+            else if (o == OUT_4K && (s.out_gate == 2 || s.out_yield == 4)) /* F4q: waits for the kernel */
+                it.help = MD_OUT_YIELD_HELP[2];
+            else if (o == OUT_4K && s.out_gate == 1) /* F4q: the staged route's render step */
+                it.help = MD_OUT_YIELD_HELP[3];
+            else if (o == OUT_1440 && s.out_step_fail)
+                it.help = MD_OUT_YIELD_HELP[4];
             else if (s.out_yield == 1 && o == OUT_1440) /* F4n: MOTION runs and would give way */
                 it.help = MD_OUT_YIELD_HELP[0];
             else if ((s.out_yield == 1 || s.out_yield == 2) && o == OUT_4K)
