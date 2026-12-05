@@ -28,6 +28,9 @@
 #   F4m: + 2560x1440 -> 2560x1440 (FSR4 as native AA, QUALITY 1440P launch + Render 1440P) for both families: the
 #   student from $RUN14/f4m_t9 (the f4j_t9 command + stun in --res), the teacher from $RUN14/f4mt (made here when it is
 #   not there). f4j_t9/ and f4jt/ stay F4k's / F4l's: every file they hold is byte for byte in f4m_t9/ f4mt/.
+#   F4m t10a (2026-12-05, the ghost fix, THIET-KE-GHOST-HOC-SINH.md): the student from $RUN14/f4m_t10a1500 = the f4m_t9
+#   command with runs/s3_t10a/step_1500.pt; only the weights and the pre kernels (they hold the student's pre layer)
+#   differ from f4m_t9. F4_STU=f4m_t9 builds the t9 student as F4m part A.
 set -euo pipefail
 export PATH=/usr/lib/llvm-18/bin:$PATH
 R="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"; TC=$R/toolchain; M3=$R/native/m3b3; F=$M3/fsr4
@@ -42,7 +45,7 @@ if [ "${G6_FSR4_F4:-0}" = 1 ]; then
   F4_OUT=${F4_OUT:-ps5-fg-f4.elf}
   # F4e: the chains whose last kernel keeps the output's alpha -> $RUN14/f4e (student) and $RUN14/f4et (teacher);
   # f4d/ and f4dt/ stay F4d's (the launch-profile pairs, alpha 0), f4/ and f4t/ F4c's
-  F4_STU=${F4_STU:-f4m_t9}
+  F4_STU=${F4_STU:-f4m_t10a1500}
   [ -f "$RUN14/$F4_STU/jobs.txt" ] || { echo "no F4j chains at $RUN14/$F4_STU (see this script's header)"; exit 1; }
   # F4c: the teacher (FSR4-Lite FP16 fp16P5h, menu "FSR4 FULL"): its kernels and weights from ps5-fsr4-lite/p2, copied to
   # $RUN14/f4t by fsr4/make_teacher_chain.py (made here when it is not there yet; delete the folder to remake it)
