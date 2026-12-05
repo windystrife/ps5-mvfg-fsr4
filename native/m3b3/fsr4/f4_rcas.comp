@@ -1,0 +1,92 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+// F4l (FSR4 fork): FSR4's own sharpening - RCAS as the last step of the chain, as AMD's SDK runs it.
+//
+// The filter is FsrRcasF of ffx_fsr1.h (MIT; the copy FSR 3.1 and FSR4 share: with lowerLimiterMultiplier, the noise
+// term on - rcas.hlsl defines FSR_RCAS_DENOISE 1 - and the medium-quality reciprocals) and the wrapper is FSR4's
+// rcas.hlsl: the input is the upscaled picture in the MODEL's colour space (mu-law of colour x exposure, the same
+// values the post kernel keeps as history), the result goes through RemoveMuLaw and is divided by the exposure, and
+// the strength is FsrRcasCon(2 - 2 s) = exp2(-(2 - 2 s)) (ffx_provider_fsr4_dx12.cpp: sharpenessRemapped).
+//
+// Here the input IS the chain's history image: the post kernel has just stored this frame's model colour there
+// (rw_history_color, before any sharpening), and nothing else writes it until the next frame's post. This kernel only
+// reads it, so what it stores never reaches the history. The output is the game's TAA image, which the post kernel
+// has already filled with the unsharpened picture: rgb is replaced, the alpha the texel holds is kept (F4e), and a
+// texel this kernel does not store (sharpness 0, a NaN) keeps the post kernel's value - never a hole.
+// The size comes from the UBO, never from gl_NumWorkGroups (it reads 0 on this driver: F1c). No shared memory.
+// Design: ps5-fsr4-lite/THIET-KE-F4L-SHARPNESS.md (Fable), section 9.1.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D r_rcas_input;          // the chain's history: this frame's model colour
+layout(set = 0, binding = 1) uniform texture2D r_input_exposure;      // the exposure state, texel 0 (f4_exp.comp)
+layout(set = 0, binding = 2, rgba16f) uniform image2D rw_rcas_output; // the game's TAA output, read-write
+layout(set = 0, binding = 3, std140) uniform MLSR_Optimized_Constants {
+    vec2 inv_size; vec2 scale; vec2 inv_scale; vec2 jitter; vec2 mv_scale; vec2 tex_size; vec2 max_renderSize;
+    vec2 fMotionVectorJitterCancellation; uint width; uint height; uint reset; uint width_lr; uint height_lr;
+    float preExposure; float previous_preExposure; uint rcas_enabled; float rcas_sharpness; float pad; };
+
+// ffxApproximateReciprocalMedium (ffx_core_gpu_common.h)
+float rcp_medium(float v)
+{
+    const float b = uintBitsToFloat(0x7ef19fffu - floatBitsToUint(v));
+    return b * (-b * v + 2.0);
+}
+// FsrRcasLoadF of rcas.hlsl: r_rcas_input[p]; a Load outside the image is 0 in the SDK
+vec3 load_in(ivec2 p, ivec2 hi)
+{
+    if (p.x < 0 || p.y < 0 || p.x > hi.x || p.y > hi.y)
+        return vec3(0.0);
+    return texelFetch(r_rcas_input, p, 0).rgb;
+}
+void main()
+{
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(width) || p.y >= int(height))
+        return;
+    if (!(rcas_sharpness > 0.0)) // enableSharpening = (sharpness != 0): the post kernel's picture stays
+        return;
+    const ivec2 hi = ivec2(int(width) - 1, int(height) - 1);
+    //    b
+    //  d e f
+    //    h
+    const vec3 b = load_in(p + ivec2(0, -1), hi);
+    const vec3 d = load_in(p + ivec2(-1, 0), hi);
+    const vec3 e = load_in(p, hi);
+    const vec3 f = load_in(p + ivec2(1, 0), hi);
+    const vec3 h = load_in(p + ivec2(0, 1), hi);
+    // luma times 2
+    const float bL = b.b * 0.5 + (b.r * 0.5 + b.g);
+    const float dL = d.b * 0.5 + (d.r * 0.5 + d.g);
+    const float eL = e.b * 0.5 + (e.r * 0.5 + e.g);
+    const float fL = f.b * 0.5 + (f.r * 0.5 + f.g);
+    const float hL = h.b * 0.5 + (h.r * 0.5 + h.g);
+    // noise detection
+    float nz = 0.25 * bL + 0.25 * dL + 0.25 * fL + 0.25 * hL - eL;
+    nz = clamp(abs(nz) * rcp_medium(max(max(max(bL, dL), eL), max(fL, hL)) - min(min(min(bL, dL), eL), min(fL, hL))), 0.0, 1.0);
+    nz = -0.5 * nz + 1.0;
+    // min and max of the ring
+    const vec3 mn4 = min(min(b, d), min(f, h));
+    const vec3 mx4 = max(max(b, d), max(f, h));
+    // limiters (peak range 1.0, -4.0). The SDK divides by 0 where a ring is black or at the peak (NaN / infinity,
+    // which HLSL's max / saturate drop); here those cases are spelled out and give no sharpening
+    const float mnL = min(min(bL, dL), min(fL, hL));
+    const float lower = mnL > 0.0 ? clamp(eL / mnL, 0.0, 1.0) : (eL > 0.0 ? 1.0 : 0.0);
+    const vec3 hitMin = mn4 / max(4.0 * mx4, vec3(1e-20)) * lower;
+    vec3 den = 4.0 * mn4 - 4.0;
+    den = mix(den, vec3(-1e-20), lessThan(abs(den), vec3(1e-20)));
+    const vec3 hitMax = (1.0 - mx4) / den;
+    const vec3 lobe3 = max(-hitMin, hitMax);
+    // FSR_RCAS_LIMIT = 0.25 - 1/16; the strength: FsrRcasCon(2 - 2 s)
+    float lobe = max(-0.1875, min(max(lobe3.r, max(lobe3.g, lobe3.b)), 0.0)) * exp2(2.0 * rcas_sharpness - 2.0);
+    lobe *= nz; // FSR_RCAS_DENOISE
+    const float rcpL = rcp_medium(4.0 * lobe + 1.0);
+    const vec3 c = (lobe * b + lobe * d + lobe * h + lobe * f + e) * rcpL;
+    if (any(isnan(c)) || any(isinf(c)))
+        return;
+    // rcas.hlsl CurrFilter: RemoveMuLaw(c) / LoadExposureValue() - the post kernel's own conversion and clamp
+    const float ie = texelFetch(r_input_exposure, ivec2(0), 0).r;
+    const float exposureValue = (ie == 0.0 ? 1.0 : ie) / preExposure;
+    const vec3 o = max(exp2(c * (8.51788 * 1.4426950409)) - 1.0, vec3(0.0)) * (1.0 / (150.0 * exposureValue));
+    if (any(isnan(o)))
+        return;
+    imageStore(rw_rcas_output, p, vec4(clamp(o, vec3(0.0), vec3(64000.0)), imageLoad(rw_rcas_output, p).a));
+}

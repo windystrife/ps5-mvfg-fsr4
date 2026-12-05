@@ -91,8 +91,9 @@
 #define F4_HEAD 25u /* a timestamp (8) + the opening barrier (17) */
 #define F4_TAIL 8u  /* a timestamp */
 #define F4_KMAX 14 /* a chain's kernels at the most: the student has 13, the teacher 14 (pre, 12 passes, post) */
-#define F4_NPIPE (F4_KMAX + 1) /* + the exposure kernel; a block is the chain's kernels + 1 dispatch (F4f) */
+#define F4_NPIPE (F4_KMAX + 2) /* + the exposure kernel (F4f) + the RCAS kernel (F4l) */
 #define F4_PIPE_EXP F4_KMAX
+#define F4_PIPE_RCAS (F4_KMAX + 1) /* F4l: FSR4's own sharpening, the block's last dispatch while Sharpness is not OFF */
 #define F4_NOP1 0xffff1000u /* a one-word type-3 NOP */
 /* F4f: the game's own TAA is timed too - one more timestamp packet (the block's own, 8 words) goes into the game's
  * command buffer BEFORE its upscaler records (f4_apply_before), only while a chain is live and the insertion is proven
@@ -166,6 +167,7 @@ struct f4_slot
     int var;
     uint32_t build;
     void *ubo; /* this block's own 112-byte UBO, mapped */
+    bool rcas; /* F4l: the block ends with the RCAS dispatch */
     /* F4e, the render thread's own (the worker never touches them): the block it last inserted from this slot (0:
      * none), the reset word it wrote into the UBO for it, and which UBO that was */
     uint64_t rt_seq;
@@ -207,7 +209,7 @@ static struct
     VkBuffer scratch, wbuf[F4_NW], ubo[F4_RING];
     VmaAllocation scratch_a, wbuf_a[F4_NW], ubo_a[F4_RING];
     void *ubo_map[F4_RING];
-    VkDescriptorSet set_mid[F4_KMAX], set_slot[F4_RING][3]; /* per block: pre, head, the exposure */
+    VkDescriptorSet set_mid[F4_KMAX], set_slot[F4_RING][4]; /* per block: pre, head, the exposure, RCAS (F4l) */
     uint64_t bytes, drain_t0, drain_calls;
     uint32_t build_id, fence_val;
     uint64_t next_call;
@@ -215,6 +217,7 @@ static struct
     f4_key hk[4];
     uint64_t hk_call[4];
     bool said_key, said_barriers, said_first, said_profile, said_inflight;
+    bool rcas_ok, said_rcas; /* F4l: the RCAS pipeline (and this chain's sets for it) are there; its first block said */
     /* F4b: the memory reserved at module start (one block, every chain's images and buffers are cut from it) */
     VmaPool pool;
     uint64_t pool_bytes, last_want;
@@ -231,6 +234,21 @@ static volatile int g_f4_expmode = 0;   /* F4e: 0 the exposure moves smoothly (d
 static volatile int g_f4_live_var = -1; /* the chain whose blocks the render thread may insert */
 static volatile int g_f4_layout = 0;    /* the game's command buffer: 0 not checked yet, 1 as expected, -1 not: off */
 static volatile int g_f4_nots = 0;
+/* F4l: the menu's Sharpness row (the /data/ps5-fg-rcas-low|med|high switches, f4_poll) drives FSR4's own RCAS, the
+ * block's last dispatch: OFF / LOW / MED / HIGH = s 0 / 0.35 / 0.70 / 0.95 on AMD's 0..1 scale, the strength
+ * exp2(-(2 - 2 s)) = 0 / 0.406 / 0.660 / 0.933 (the display RCAS of the plain mvfg builds used 0 / 0.40 / 0.68 / 0.92).
+ * g_f4_sharp_force (F4k): -1 follows the menu, 0 forces OFF for the comparison's upscaler shots. */
+static volatile int g_f4_sharp = 0;
+static volatile int g_f4_sharp_force = -1;
+static const float k_f4_sharp_s[4] = {0.0f, 0.35f, 0.70f, 0.95f};
+static const float k_f4_sharp_con[4] = {0.0f, 0.40613f, 0.65975f, 0.93303f}; /* exp2(2 s - 2), as logged */
+static const char *const k_f4_sharp_name[4] = {"OFF", "LOW", "MED", "HIGH"};
+static inline int f4_sharp_now(void)
+{
+    const int f = __atomic_load_n(&g_f4_sharp_force, __ATOMIC_ACQUIRE);
+    const int v = f >= 0 ? f : __atomic_load_n(&g_f4_sharp, __ATOMIC_ACQUIRE);
+    return v < 0 ? 0 : v > 3 ? 3 : v;
+}
 static volatile int g_f4_skiptaa = 0;   /* F4f: 1 the game's TAA dispatches are skipped under our block (the switch) */
 static volatile uint64_t g_f4_use = 1;  /* the next block the render thread takes (it alone writes this) */
 /* F4e: render threads between "may I insert" and "inserted" (f4_apply_after). The worker frees a chain only while
@@ -257,6 +275,7 @@ static struct
     /* F4f, SKIP: frames whose TAA dispatches were turned into NOPs, how many packets that was, and frames on which
      * the block went in but the TAA's words did not pass the list (nothing patched, the TAA ran) */
     volatile uint64_t skip_frames, skip_disp, skip_refused;
+    volatile uint64_t rcas_blocks; /* F4l: blocks with the RCAS dispatch that went into the game's stream */
 } g_f4c;
 /* F4f: why SKIP did not patch, the first time (the render thread writes the fields, then `set`; said once) */
 static struct
@@ -321,6 +340,12 @@ static inline volatile uint64_t *f4_ts(uint32_t slot, uint32_t which)
 static inline volatile uint64_t *f4_ts_taa(uint32_t slot)
 {
     return (volatile uint64_t *)((volatile uint8_t *)g_label + 0x1100 + F4_RING * 16u + slot * 8u);
+}
+/* F4l: the timestamp between the chain's last kernel and the RCAS dispatch of the block in `slot` (0x11C0..0x1200 of
+ * the label page; nothing else uses 0x1000 and up but this module). The three kinds: one flush of F4_RING * 32 bytes. */
+static inline volatile uint64_t *f4_ts_rcas(uint32_t slot)
+{
+    return (volatile uint64_t *)((volatile uint8_t *)g_label + 0x1100 + F4_RING * 24u + slot * 8u);
 }
 
 static inline void f4_desc(uint64_t obj, uint32_t w[8])
@@ -632,7 +657,11 @@ static void f4_apply_after(uint64_t a, uint64_t b, bool inputs_ok, bool cut)
         memcpy(u + 64, ui, 20);
         const float pe[2] = {1.0f, 1.0f};
         memcpy(u + 84, pe, 8);
-        memset(u + 92, 0, 12);
+        /* F4l: byte 92 (rcas_enabled) stays 0 - the post kernel reads it and would store mu-law colour into the
+         * game's image; byte 96 (rcas_sharpness) = s of the level now, read by f4_rcas.comp only (0: it stores
+         * nothing, for a block built with RCAS just before the row went OFF) */
+        const float rs[3] = {0.0f, k_f4_sharp_s[f4_sharp_now()], 0.0f};
+        memcpy(u + 92, rs, 12);
         /* word 26: the exposure state's tag; word 27 (F4e): 0 the exposure moves smoothly, 1 in steps (f4_exp.comp;
          * both are past what the chain's kernels read) */
         const uint32_t tail[2] = {s->build, __atomic_load_n(&g_f4_expmode, __ATOMIC_ACQUIRE) ? 1u : 0u};
@@ -664,6 +693,8 @@ static void f4_apply_after(uint64_t a, uint64_t b, bool inputs_ok, bool cut)
             g_f4c.words = s->words;
             __atomic_store_n(&g_f4c.last_seq, use, __ATOMIC_RELEASE);
             __atomic_store_n(&g_f4c.inserted, g_f4c.inserted + 1u, __ATOMIC_RELEASE);
+            if (s->rcas)
+                __atomic_store_n(&g_f4c.rcas_blocks, g_f4c.rcas_blocks + 1u, __ATOMIC_RELEASE);
             done = true;
             /* F4f: the TAA's own words, [g_f4_up0, up) - `here` above: in this buffer, before our block, written by
              * this thread during this call. Walked only when the census or SKIP asks for it. */
@@ -1109,6 +1140,10 @@ static VkResult f4_dpool_make(void)
 /* once a session, when FSR4 is first picked: what the chains share. One step a tick (a compile each) */
 /* f4_exp.comp: the game's colour, the exposure state, the block's UBO as a storage buffer (it writes the reset word) */
 static const f4_bind k_f4_exp_b[3] = {{0, F4K_TEX, F4R_COLOR}, {1, F4K_SIMG, 0}, {2, F4K_SSBO, F4R_UBO}};
+/* f4_rcas.comp (F4l): the chain's history (this frame's model colour, read only), the exposure state, the game's TAA
+ * output (rgb replaced, alpha kept), the block's UBO */
+static const f4_bind k_f4_rcas_b[4] = {
+    {0, F4K_TEX, F4R_HIST}, {1, F4K_TEX, F4R_EXP}, {2, F4K_SIMG, F4R_OUT}, {3, F4K_UBO, F4R_UBO}};
 static void f4_base_step(void)
 {
     bool ok = true;
@@ -1151,8 +1186,15 @@ static void f4_base_step(void)
         F4L("  command pool, %u command buffers, descriptor pool, sampler, 4 raw views, exposure state: %s (%d)\n",
             F4_RING, ok ? "ok" : "FAILED", (int)r);
     }
-    else
+    else if (g_f4.base_step == 1)
         ok = f4_pipeline(F4_PIPE_EXP, "exp", f4_spv_exp, (uint32_t)(sizeof(f4_spv_exp) / 4u), k_f4_exp_b, 3);
+    else
+    {
+        /* F4l: RCAS. Without it FSR4 runs as F4k and the Sharpness row does nothing this session */
+        g_f4.rcas_ok = f4_pipeline(F4_PIPE_RCAS, "rcas", f4_spv_rcas, (uint32_t)(sizeof(f4_spv_rcas) / 4u), k_f4_rcas_b, 4);
+        if (!g_f4.rcas_ok)
+            F4L("F4l: the RCAS kernel did not compile - Sharpness does nothing this session, FSR4 runs\n");
+    }
     if (!ok)
     {
         g_f4.base = -1;
@@ -1160,7 +1202,7 @@ static void f4_base_step(void)
         F4L("F4: the shared part could not be made - FSR4 is off for this session (GAME TAA shows)\n");
         return;
     }
-    if (++g_f4.base_step == 2)
+    if (++g_f4.base_step == 3)
         g_f4.base = 1;
 }
 
@@ -1338,6 +1380,13 @@ static void f4_build_step(void)
         g_f4.set_slot[i][2] = sb;
         ok = g_f4.set_slot[i][0] && g_f4.set_slot[i][1] && sb;
     }
+    /* F4l: RCAS's set per block (history, exposure, the game's output, this block's UBO); 8 more of the pool's 64 */
+    for (uint32_t i = 0; i < F4_RING && ok && g_f4.rcas_ok; i++)
+        if ((g_f4.set_slot[i][3] = f4_set(F4_PIPE_RCAS, k_f4_rcas_b, 4, i)) == VK_NULL_HANDLE)
+        {
+            g_f4.rcas_ok = false;
+            F4L("F4l: the RCAS sets could not be made - Sharpness does nothing this session, FSR4 runs\n");
+        }
     if (!ok)
     {
         f4_variant_fail("a descriptor set could not be made");
@@ -1415,9 +1464,19 @@ static bool f4_build_slot(uint64_t seq, const f4_key &K)
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     if (vkResetCommandBuffer(cmd, 0) != VK_SUCCESS || vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS)
         return false;
-    const int ndisp = V.nk + 1; /* F4f: one exposure dispatch (two up to F4e); every dispatch ends with its barrier */
+    /* F4l: + the RCAS dispatch while the Sharpness row is not OFF (a block at OFF is F4k's, word for word) */
+    const bool rcas = g_f4.rcas_ok && f4_sharp_now() != 0;
+    const int ndisp = V.nk + 1 + (rcas ? 1 : 0); /* F4f: one exposure dispatch; every dispatch ends with its barrier */
     for (int d = 0; d < ndisp; d++)
     {
+        if (rcas && d == ndisp - 1)
+        {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_f4.pipe[F4_PIPE_RCAS]);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_f4.pl[F4_PIPE_RCAS], 0, 1,
+                                    &g_f4.set_slot[i][3], 0, nullptr);
+            vkCmdDispatch(cmd, (K.ow + 7u) / 8u, (K.oh + 7u) / 8u, 1);
+            continue;
+        }
         /* the exposure first (the chain's pre and head read it), then the chain in order */
         const int k = d == 0 ? F4_PIPE_EXP : d - 1;
         const VkDescriptorSet set = d == 0          ? g_f4.set_slot[i][2]
@@ -1434,8 +1493,10 @@ static bool f4_build_slot(uint64_t seq, const f4_key &K)
     if (vkEndCommandBuffer(cmd) != VK_SUCCESS)
         return false;
     uint32_t *const body = s.buf + F4_HEAD;
-    const uint32_t n = ps5vk_ps5_build_inline(cmd, body, F4_MAX_WORDS - F4_HEAD - F4_TAIL, nullptr, 0,
-                                               (uint32_t *)f4_marker(), (uint32_t)seq);
+    const bool ts = !g_f4_nots;
+    const uint32_t mid = rcas && ts ? 8u : 0u; /* F4l: room for the timestamp in front of the RCAS dispatch */
+    uint32_t n = ps5vk_ps5_build_inline(cmd, body, F4_MAX_WORDS - F4_HEAD - F4_TAIL - mid, nullptr, 0,
+                                         (uint32_t *)f4_marker(), (uint32_t)seq);
     if (n == 0)
     {
         if (!g_f4.said_barriers)
@@ -1447,7 +1508,7 @@ static bool f4_build_slot(uint64_t seq, const f4_key &K)
     /* every dispatch's barrier: to our fence, with our values (rising in build order, which is the run order) */
     const uint64_t fence = (uint64_t)(uintptr_t)f4_fence();
     const uint32_t v0 = ++g_f4.fence_val;
-    uint32_t found = 0, w9 = 0, w16 = 0;
+    uint32_t found = 0, w9 = 0, w16 = 0, q_rcas = 0;
     for (uint32_t p = 0; p + 17u <= n;)
     {
         if (!f4_is_barrier(body + p))
@@ -1467,6 +1528,8 @@ static bool f4_build_slot(uint64_t seq, const f4_key &K)
         b[5] = b[12] = v;
         found++;
         p += 17u;
+        if (rcas && found == (uint32_t)ndisp - 1u)
+            q_rcas = p; /* F4l: right after the chain's last kernel's barrier - the RCAS dispatch's packets follow */
     }
     if (found != (uint32_t)ndisp)
     {
@@ -1479,8 +1542,25 @@ static bool f4_build_slot(uint64_t seq, const f4_key &K)
         g_f4.dead = true;
         return false;
     }
+    /* F4l: a timestamp between the chain's last kernel (its barrier waits for it: the stamp is when it is done) and
+     * the RCAS dispatch; the block is copied whole into the game's buffer, so a packet between two whole packets is
+     * safe (the barriers above hold their fence's address and value, nothing points inside the block) */
+    if (mid && q_rcas > 0 && q_rcas < n)
+    {
+        memmove(body + q_rcas + 8u, body + q_rcas, (size_t)(n - q_rcas) * 4u);
+        const uint64_t at = (uint64_t)(uintptr_t)f4_ts_rcas(i);
+        uint32_t *const q = body + q_rcas;
+        q[0] = k_f4_ts_packet[0];
+        q[1] = k_f4_ts_packet[1];
+        q[2] = k_f4_ts_packet[2];
+        q[3] = (uint32_t)at;
+        q[4] = (uint32_t)(at >> 32);
+        q[5] = q[6] = q[7] = 0u;
+        n += 8u;
+    }
+    else
+        q_rcas = 0;
     /* in front: a timestamp, then a barrier - all the game recorded before this (its TAA) is done and in memory */
-    const bool ts = !g_f4_nots;
     uint32_t *h = s.buf;
     for (int t = 0; t < 2; t++)
     {
@@ -1518,7 +1598,16 @@ static bool f4_build_slot(uint64_t seq, const f4_key &K)
     s.build = g_f4.build_id;
     s.ubo = g_f4.ubo_map[i];
     s.seq = seq;
+    s.rcas = rcas;
     __atomic_store_n(&s.state, F4S_READY, __ATOMIC_RELEASE);
+    if (rcas && !g_f4.said_rcas)
+    {
+        g_f4.said_rcas = true;
+        F4L("block %llu: %u words (%d dispatches, %u barriers), RCAS yes: %u x %u groups, reads the history %ux%u, "
+            "timestamp %s\n",
+            (unsigned long long)seq, s.words, ndisp, found + 1u, (K.ow + 7u) / 8u, (K.oh + 7u) / 8u, K.ow, K.oh,
+            q_rcas ? "in front of it" : "off");
+    }
     if (!g_f4.said_first)
     {
         g_f4.said_first = true;
@@ -1958,7 +2047,7 @@ static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
         if (fd >= 0)
             close(fd);
     }
-    F4L("F4b (FSR4 fork) F4i F4j F4k: module start; student weights: %s; teacher: %s\n", F4_WEIGHTS, F4_TEACHER);
+    F4L("F4b (FSR4 fork) F4i F4j F4k F4l: module start; student weights: %s; teacher: %s\n", F4_WEIGHTS, F4_TEACHER);
 #if G6_FSR4_FG
     /* F4i: Frame gen asked at launch - FSR4 keeps its 1440p-output pairs only and the Output row stays at 1440P, so
      * that memory goes to MOTION (f4fg_build, after the reservation) */
@@ -2090,6 +2179,33 @@ static void f4_poll(void)
     __atomic_store_n(&g_f4_expmode, sw_on(F4_FLAG_EXP_STEP) ? 1 : 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_f4_nots, sw_on(F4_FLAG_NOTS) ? 1 : 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_f4_skiptaa, sw_on(F4_FLAG_SKIP_TAA) ? 1 : 0, __ATOMIC_RELEASE); /* F4f, experimental */
+    {
+        /* F4l: the Sharpness row's switches (the same ones the display RCAS of the plain builds reads) */
+        const int sh = sw_on("/data/ps5-fg-rcas-high") ? 3 : sw_on("/data/ps5-fg-rcas-med") ? 2
+                     : sw_on("/data/ps5-fg-rcas-low")  ? 1 : 0;
+        static int sh_said = -1, force_said = -2;
+        const int force = __atomic_load_n(&g_f4_sharp_force, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&g_f4_sharp, sh, __ATOMIC_RELEASE);
+        if (sh != sh_said || force != force_said)
+        {
+            const int now = f4_sharp_now();
+            const bool live = __atomic_load_n(&g_f4_live_var, __ATOMIC_ACQUIRE) >= 0;
+            if (sh_said < 0)
+                F4L("F4l: Sharpness is FSR4's own RCAS (after the chain's last kernel, before the game's post): OFF / "
+                    "LOW / MED / HIGH = s 0 / 0.35 / 0.70 / 0.95, strength exp2(-(2 - 2 s)) = 0 / 0.406 / 0.660 / "
+                    "0.933; source: the chain's history image (no memory of its own); now %s\n",
+                    k_f4_sharp_name[now]);
+            else
+                F4L("F4l: Sharpness %s -> %s (s %.2f, strength %.3f)%s - %s\n",
+                    k_f4_sharp_name[sh_said < 0 ? 0 : sh_said], k_f4_sharp_name[sh], (double)k_f4_sharp_s[now],
+                    (double)k_f4_sharp_con[now],
+                    force == 0 ? "; forced OFF by the comparison capture" : "",
+                    live ? "in the blocks built from now on"
+                         : "no FSR4 chain is live (GAME TAA / OFF): nothing is sharpened in this build");
+            sh_said = sh;
+            force_said = force;
+        }
+    }
     /* F4j: after each game reset the live path asked for (a new render / output): the kernel's memory and the sizes
      * the game's upscaler holds now - the game's memory at every Output / Render pick, as evidence */
     static uint32_t resets_seen = 0;
@@ -2527,7 +2643,11 @@ static void *f4_status_thread(void *)
          * to the block's end (all); only a head that follows its TAA timestamp within 50 ms is the same frame's */
         double taa_min = 1e30, taa_sum = 0.0, all_sum = 0.0;
         int taa_n = 0;
-        ps5vk_flush_cpu_cache((const void *)f4_ts(0, 0), F4_RING * 24u);
+        /* F4l: RCAS - from the stamp in front of it to the block's end; only a stamp between the block's two is this
+         * block's (a slot's last RCAS stamp stays behind when its next block has none) */
+        double rc_min = 1e30, rc_sum = 0.0, ch_sum = 0.0;
+        int rc_n = 0;
+        ps5vk_flush_cpu_cache((const void *)f4_ts(0, 0), F4_RING * 32u); /* + F4l's RCAS stamps */
         ps5vk_flush_cpu_cache((const void *)f4_marker(), 4);
         ps5vk_flush_cpu_cache((const void *)f4_fence(), 8);
         for (uint32_t i = 0; i < F4_RING; i++)
@@ -2539,6 +2659,15 @@ static void *f4_status_thread(void *)
                 ms_min = ms < ms_min ? ms : ms_min;
                 ms_sum += ms;
                 ms_n++;
+                const uint64_t m = *f4_ts_rcas(i);
+                if (m > a && m < b)
+                {
+                    const double rm = (double)(b - m) / 100000.0;
+                    rc_min = rm < rc_min ? rm : rc_min;
+                    rc_sum += rm;
+                    ch_sum += (double)(m - a) / 100000.0;
+                    rc_n++;
+                }
                 const uint64_t t0 = *f4_ts_taa(i);
                 if (t0 != 0 && a > t0 && a - t0 < 5000000ull)
                 {
@@ -2574,6 +2703,21 @@ static void *f4_status_thread(void *)
             (unsigned long long)g_f4c.last_seq, (unsigned)*f4_fence(), g_f4.fence_val, (double)jlog[0], (double)jlog[1],
             k_f4_jitname[__atomic_load_n(&g_f4_jitmode, __ATOMIC_ACQUIRE) & 3]);
         memcpy(c0, c1, sizeof(c0));
+        {
+            /* F4l: the sharpness, what reached the GPU and what RCAS costs there */
+            static uint64_t w_rcas = 0, w_ins = 0;
+            const uint64_t rb = __atomic_load_n(&g_f4c.rcas_blocks, __ATOMIC_ACQUIRE);
+            const int now = f4_sharp_now();
+            F4L("15 s sharpness: %s (s %.2f)%s%s | blocks with RCAS inserted %llu of %llu | RCAS on the GPU %s%.2f ms min "
+                "%.2f ms avg (%d blocks: last chain kernel done -> block end) | chain without it %.2f ms avg\n",
+                k_f4_sharp_name[now], (double)k_f4_sharp_s[now],
+                __atomic_load_n(&g_f4_sharp_force, __ATOMIC_ACQUIRE) == 0 ? " forced OFF (comparison)" : "",
+                g_f4.rcas_ok ? "" : " - RCAS not built", (unsigned long long)(rb - w_rcas),
+                (unsigned long long)(ins - w_ins), rc_n ? "" : "(no stamps) ", rc_n ? rc_min : 0.0,
+                rc_n ? rc_sum / rc_n : 0.0, rc_n, rc_n ? ch_sum / rc_n : 0.0);
+            w_rcas = rb;
+            w_ins = ins;
+        }
         /* F4f: the game's TAA in GPU time, a line of its own. Both timestamps are written when the GPU's pipe reaches
          * them: "TAA" is what ran between the upscaler's first command and the block's head; if the TAA's compute
          * were still running at the head (the block's opening barrier, after the head, waits for it), that part shows

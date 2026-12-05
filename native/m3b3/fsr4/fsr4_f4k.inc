@@ -25,7 +25,7 @@
 #define F4K_GRAB_TIMEOUT_S 5ull
 #define F4K_FG_DELAY_FRAMES 90u /* the frame gen set: time to start moving the camera */
 #define F4K_FG_TIMEOUT_S 30ull
-#define F4K_BUILD "s8.78"
+#define F4K_BUILD "s8.81"
 
 enum
 {
@@ -44,6 +44,9 @@ static struct
     bool go_init, go_seen, go_fg_seen;
     int saved;               /* the player's Upscaler pick at the press: the first shot and the last */
     int picks[6], npicks, step;
+    /* F4l: the steps that are A' (the pick again) and the extra shot at the player's Sharpness (-1: none); the image
+     * A' became (for the extra shot's sharp_of), the player's Sharpness level at the press */
+    int again_step, sharp_step, again_img, sharp_user;
     uint64_t t0, t_step, t_grab, f_mark, f_check;
     uint64_t chk_calls, chk_ins, chk_tsc; /* the last check's counters */
     uint32_t good;                        /* live checks in a row */
@@ -130,15 +133,16 @@ static void f4k_make_stamp(char *s, size_t n)
 }
 /* the GPU time of FSR4's last blocks and of the game's TAA in front of them (fsr4_f4.inc's 15 s line, the same
  * timestamps); -1: none */
-static void f4k_gpu_ms(double *chain, double *taa)
+static void f4k_gpu_ms(double *chain, double *taa, double *rcas)
 {
     *chain = -1.0;
     *taa = -1.0;
+    *rcas = -1.0;
     if (g_label == nullptr)
         return;
-    ps5vk_flush_cpu_cache((const void *)f4_ts(0, 0), F4_RING * 24u);
-    double cs = 0.0, ts = 0.0;
-    int cn = 0, tn = 0;
+    ps5vk_flush_cpu_cache((const void *)f4_ts(0, 0), F4_RING * 32u); /* + F4l's RCAS stamps */
+    double cs = 0.0, ts = 0.0, rs = 0.0;
+    int cn = 0, tn = 0, rn = 0;
     for (uint32_t i = 0; i < F4_RING; i++)
     {
         const uint64_t a = *f4_ts(i, 0), b = *f4_ts(i, 1);
@@ -152,11 +156,19 @@ static void f4k_gpu_ms(double *chain, double *taa)
             ts += (double)(a - t0) / 100000.0;
             tn++;
         }
+        const uint64_t m = *f4_ts_rcas(i); /* F4l: only a stamp inside this block's pair is this block's */
+        if (m > a && m < b)
+        {
+            rs += (double)(b - m) / 100000.0;
+            rn++;
+        }
     }
     if (cn)
         *chain = cs / cn;
     if (tn)
         *taa = ts / tn;
+    if (rn)
+        *rcas = rs / rn;
 }
 /* the pick runs now, judged over the last check's window (dcalls upscaler calls, dins FSR4 blocks inserted) */
 static bool f4k_live(int pick, uint64_t dcalls, uint64_t dins)
@@ -246,10 +258,10 @@ static bool f4k_open_set(bool fg)
             return false;
     }
     const bool std4k = g_buf_bytes == 3840ull * 2176ull * 4ull;
-    f4k_mf("f4k=1 build=%s stamp=%s set=%s hdr=%d w=%u h=%u alloc_h=%u bytes=%llu tile=64KB_R_X settle=%u",
+    f4k_mf("f4k=1 build=%s stamp=%s set=%s hdr=%d w=%u h=%u alloc_h=%u bytes=%llu tile=64KB_R_X settle=%u%s",
            F4K_BUILD, g_f4k.stamp, fg ? "fg" : "upscalers", __atomic_load_n(&g_fg_hdr, __ATOMIC_ACQUIRE) ? 1 : 0,
            std4k ? 3840u : 0u, std4k ? 2160u : 0u, std4k ? 2176u : 0u, (unsigned long long)g_buf_bytes,
-           F4K_CHECK_FRAMES * F4K_SETTLE_CHECKS);
+           F4K_CHECK_FRAMES * F4K_SETTLE_CHECKS, fg ? "" : " sharp_forced=1");
     return true;
 }
 static void f4k_refuse(int which, const char *why)
@@ -313,6 +325,7 @@ static void f4k_fg_image_written(const char *file, uint64_t seq, const char *kin
 
 static void f4k_finish(const char *how)
 {
+    __atomic_store_n(&g_f4_sharp_force, -1, __ATOMIC_RELEASE); /* F4l: the player's Sharpness again */
     const unsigned long long s = (unsigned long long)(TSC_NS(g_f4k.t0, tsc()) / 1000000000ull);
     f4k_stage_free();
     f4k_mf("done=1 images=%d failed=%d total_s=%llu%s%s", g_f4k.nimg, g_f4k.nfail, s, how ? " note=" : "",
@@ -338,7 +351,20 @@ static void f4k_next_step(void)
             return;
         }
         const int pick = g_f4k.picks[g_f4k.step];
-        const bool again = g_f4k.step == g_f4k.npicks - 1;
+        const bool again = g_f4k.step == g_f4k.again_step;
+        if (g_f4k.step == g_f4k.sharp_step)
+        {
+            /* F4l: the extra shot - the same pick at the player's Sharpness (no chain rebuild: only the UBO's s and
+             * the block's last dispatch change); without A' there is nothing to set it against */
+            if (g_f4k.again_img < 0)
+            {
+                F4L("F4k: the shot at your Sharpness skipped - the repeat shot is missing\n");
+                continue;
+            }
+            __atomic_store_n(&g_f4_sharp_force, -1, __ATOMIC_RELEASE);
+            F4L("F4k: sharpness back to yours (%s) for one more shot of %s\n", k_f4_sharp_name[g_f4k.sharp_user & 3],
+                f4k_ups_key(pick));
+        }
         /* a chain for the pair running now (known only while a live pick runs: OFF at a post = render launch is
          * below the post chain FSR4 needs - the GAME TAA step before raises it) */
         if ((pick == UPS_FSR4 || pick == UPS_FSR4FULL) && MENU_UPS_LIVE(g_ival[IT_UPSCALER]))
@@ -365,7 +391,10 @@ static void f4k_next_step(void)
         g_f4k.live_s = -1.0;
         g_f4k.st = F4K_WAIT;
         F4L("F4k: step %d/%d %s%s: switch asked\n", g_f4k.step + 1, g_f4k.npicks, f4k_ups_key(pick),
-            again ? " (your pick again)" : g_f4k.step == 0 ? " (yours)" : "");
+            again                                ? " (your pick again)"
+            : g_f4k.step == g_f4k.sharp_step     ? " (yours, at your Sharpness)"
+            : g_f4k.step == 0                    ? " (yours)"
+                                                 : "");
         return;
     }
 }
@@ -410,6 +439,21 @@ static void f4k_arm(void)
         if (k_order[i] != saved)
             g_f4k.picks[g_f4k.npicks++] = k_order[i];
     g_f4k.picks[g_f4k.npicks++] = saved; /* A': the scene still the same? (and the pick restored) */
+    g_f4k.again_step = g_f4k.npicks - 1;
+    /* F4l: the upscaler shots at Sharpness OFF (GAME TAA has no sharpening in this build: the same footing for all);
+     * with FSR4 picked and Sharpness on, one more shot of it at the player's level after A' */
+    g_f4k.sharp_user = __atomic_load_n(&g_f4_sharp, __ATOMIC_ACQUIRE) & 3;
+    g_f4k.sharp_step = -1;
+    g_f4k.again_img = -1;
+    if (g_f4k.sharp_user != 0 && g_f4.rcas_ok && (saved == UPS_FSR4 || saved == UPS_FSR4FULL))
+    {
+        g_f4k.sharp_step = g_f4k.npicks;
+        g_f4k.picks[g_f4k.npicks++] = saved;
+    }
+    __atomic_store_n(&g_f4_sharp_force, 0, __ATOMIC_RELEASE);
+    if (g_f4k.sharp_user != 0)
+        F4L("F4k: sharpness forced OFF for the upscaler shots (yours: %s)%s\n", k_f4_sharp_name[g_f4k.sharp_user],
+            g_f4k.sharp_step >= 0 ? "; one more shot at yours at the end" : "");
     g_f4k.step = -1;
     g_f4k.nimg = 0;
     g_f4k.nfail = 0;
@@ -524,7 +568,7 @@ static void f4k_tick(void)
         const int pick = g_f4k.picks[g_f4k.step];
         if (TSC_NS(g_f4k.t_step, now) > F4K_SWITCH_TIMEOUT_S * 1000000000ull)
         {
-            const bool again = g_f4k.step == g_f4k.npicks - 1;
+            const bool again = g_f4k.step == g_f4k.again_step;
             F4L("F4k: step %d/%d %s: FAILED - not live and settled after %llu s (%u good checks); %s\n",
                 g_f4k.step + 1, g_f4k.npicks, f4k_ups_key(pick), F4K_SWITCH_TIMEOUT_S, g_f4k.good,
                 again ? "your pick is set, the repeat shot is missing" : "skipped");
@@ -560,25 +604,35 @@ static void f4k_tick(void)
         /* settled: what this window measured goes into the image's line; the next frame is the shot */
         const double secs = (double)TSC_NS(g_f4k.set_tsc, now) / 1e9;
         const double fps = secs > 0.0 ? (double)(calls - g_f4k.set_calls) / secs : 0.0;
-        double cms = -1.0, tms = -1.0;
+        double cms = -1.0, tms = -1.0, rms = -1.0;
         if (pick == UPS_FSR4 || pick == UPS_FSR4FULL)
-            f4k_gpu_ms(&cms, &tms);
+            f4k_gpu_ms(&cms, &tms, &rms);
         f4_key K = {};
         uint64_t kc = 0, kt = 0;
         const bool have = f4_pub_read(&K, &kc, &kt);
         const int lv = __atomic_load_n(&g_f4_live_var, __ATOMIC_ACQUIRE);
-        const bool again = g_f4k.step == g_f4k.npicks - 1;
+        const bool again = g_f4k.step == g_f4k.again_step;
+        const bool sharp = g_f4k.step == g_f4k.sharp_step;
+        const char *const sfx = again ? "-again" : sharp ? "-sharp" : "";
         const int img = g_f4k.nimg;
-        snprintf(g_f4k.file, sizeof(g_f4k.file), "%s/%02d-%s%s.raw", g_f4k.dir, img, f4k_ups_key(pick),
-                 again ? "-again" : "");
-        char again_of[24] = "";
+        snprintf(g_f4k.file, sizeof(g_f4k.file), "%s/%02d-%s%s.raw", g_f4k.dir, img, f4k_ups_key(pick), sfx);
+        char again_of[64] = "";
         if (again && g_f4k.first_img >= 0)
             snprintf(again_of, sizeof(again_of), " again_of=%02d", g_f4k.first_img);
+        else if (sharp && g_f4k.again_img >= 0)
+            snprintf(again_of, sizeof(again_of), " sharp_of=%02d", g_f4k.again_img);
+        /* F4l: the Sharpness this shot was taken at (only FSR4 picks have it), the player's, RCAS's GPU time */
+        const int shn = (pick == UPS_FSR4 || pick == UPS_FSR4FULL) && g_f4.rcas_ok ? f4_sharp_now() : 0;
+        const size_t aol = strlen(again_of);
+        snprintf(again_of + aol, sizeof(again_of) - aol, " sharp=%s s=%.2f sharp_user=%s rcas_ms=%.2f",
+                 shn == 0 ? "off" : shn == 1 ? "low" : shn == 2 ? "med" : "high", (double)k_f4_sharp_s[shn],
+                 g_f4k.sharp_user == 0 ? "off" : g_f4k.sharp_user == 1 ? "low" : g_f4k.sharp_user == 2 ? "med" : "high",
+                 shn ? rms : -1.0);
         const int mode = g_ival[IT_MODE];
         snprintf(g_f4k.line, sizeof(g_f4k.line),
                  "img=%02d file=%02d-%s%s.raw kind=real ups=%s chain=%s rin=%ux%u rout=%ux%u mode=%d fg=%d gens=%u "
                  "fps=%.2f chain_ms=%.2f taa_ms=%.2f skip=%d hdr=%d live_s=%.1f%s",
-                 img, img, f4k_ups_key(pick), again ? "-again" : "", f4k_ups_key(pick),
+                 img, img, f4k_ups_key(pick), sfx, f4k_ups_key(pick),
                  (pick == UPS_FSR4 || pick == UPS_FSR4FULL) && lv >= 0 && lv < F4_NVAR ? f4_var_tab[lv].name : "-",
                  have ? K.lw : 0u, have ? K.lh : 0u, have ? K.ow : 0u, have ? K.oh : 0u, mode,
                  __atomic_load_n(&g_f4fg_on, __ATOMIC_ACQUIRE) ? 1 : 0, (unsigned)g_gens, fps, cms, tms,
@@ -602,6 +656,8 @@ static void f4k_tick(void)
             g_f4k.grab = 0;
             if (g_f4k.first_img < 0)
                 g_f4k.first_img = g_f4k.nimg;
+            if (g_f4k.step == g_f4k.again_step)
+                g_f4k.again_img = g_f4k.nimg; /* F4l: the extra shot at the player's Sharpness is set against it */
             g_f4k.nimg++;
             F4L("F4k: step %d/%d %s: grabbed frame %llu (copy %llu ms) -> %s\n", g_f4k.step + 1, g_f4k.npicks,
                 f4k_ups_key(g_f4k.picks[g_f4k.step]), (unsigned long long)g_f4k.grab_seq,

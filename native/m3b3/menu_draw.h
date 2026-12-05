@@ -276,6 +276,14 @@ static const char *const MD_MODE_HELP[6] = {
     "No frame generation: the game’s own 30 fps, real\nframes only. The frame rate: at the next launch.",
     "Your /data switches make a mix no mode stands for.\nLeft / right picks a mode."};
 #endif
+#if G6_FSR4_F4
+/* F4l: the Sharpness row in FSR4 builds drives FSR4's own RCAS, the chain's last dispatch (fsr4_f4.inc); the display
+ * RCAS (post_rcas.inc) is not built there. Greyed while the upscaler is not FSR4 (md_state.rcas_f4, menu.inc) */
+static const char *const MD_RCAS_F4_HELP =
+    "FSR4’s own RCAS, as in AMD’s SDK: sharpens the upscaled\npicture before the game’s post and tonemap. At once.";
+static const char *const MD_RCAS_F4_OFF_HELP =
+    "Sharpens FSR4’s output only: pick FSR4-SOLIZ LITE or\nFSR 4.1.2 (Upscaling). GAME TAA is not sharpened here.";
+#endif
 /* F4i: the Frame gen row's help - [its value][MOTION runs beside FSR4 this session] - and, while it runs, the Mode
  * row's names and help (one generated frame a real frame; none in 40 -> 120: two do not fit beside FSR4) */
 static const char *const MD_F4FG_HELP[2][2] = {
@@ -348,6 +356,7 @@ struct md_state
     const char *ups_help = nullptr, *render_help = nullptr, *out_off_help = nullptr;
     bool f4fg_now = false; /* F4i: MOTION runs beside FSR4 this session (menu.inc: g_f4fg_on) */
     const char *f4k_help = nullptr, *f4k_fg_help = nullptr; /* F4k: the rows' last result (menu.inc g_f4k_last) */
+    bool rcas_f4 = false; /* F4l: the upscaler is FSR4 (either): the Sharpness row drives the chain's RCAS */
 };
 /* pages 0-2 and 4: the rows that apply now (md_build_pages), with the item each one is (page 3 is built in menu.inc) */
 static md_item g_md_rows[MD_PAGES][MD_MAX_ITEMS];
@@ -392,6 +401,13 @@ static void md_page_set(int page, const int *ids, int n, const md_state &s)
             if (s.f4k_fg_help)
                 it.help = s.f4k_fg_help;
         }
+#if G6_FSR4_F4
+        else if (id == IT_RCAS) /* F4l */
+        {
+            it.help = s.rcas_f4 ? MD_RCAS_F4_HELP : MD_RCAS_F4_OFF_HELP;
+            it.greyed = !s.rcas_f4;
+        }
+#endif
         else if (id == IT_GEN)
             it.help = MD_GEN_HELP[v >= 0 && v <= GEN_FSR3 ? v : 0];
         else if (id == IT_HUD)

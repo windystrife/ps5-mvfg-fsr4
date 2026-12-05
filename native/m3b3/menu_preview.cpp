@@ -101,6 +101,7 @@ static void page_samples(const int *v, bool hdr, int out_now, int render_top)
         s.ups_greyed = getenv("MD_UPS_GREYED") != nullptr;
     }
     s.f4fg_now = getenv("MD_F4FG_NOW") != nullptr; /* F4i/F4j: MOTION runs beside FSR4 (the Mode row's FG names) */
+    s.rcas_f4 = v[IT_UPSCALER] == UPS_FSR4 || v[IT_UPSCALER] == UPS_FSR4FULL; /* F4l: as menu.inc */
     md_build_pages(s);
 }
 
@@ -173,6 +174,10 @@ int main(int argc, char **argv)
         check("mode with frame gen", i, MD_MODE_FG_HELP[i]);
     for (int i = 0; i < 4; i++)
         check("frame gen", i, MD_F4FG_HELP[i / 2][i % 2]);
+#if G6_FSR4_F4
+    check("sharpness fsr4", 0, MD_RCAS_F4_HELP); /* F4l */
+    check("sharpness greyed", 0, MD_RCAS_F4_OFF_HELP);
+#endif
     for (int page = 0; page < MD_PAGES; page++)
     {
         int n = 0;

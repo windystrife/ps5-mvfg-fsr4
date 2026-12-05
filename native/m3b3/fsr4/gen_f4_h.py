@@ -174,6 +174,7 @@ def main():
          " * Holds pieces of the owner's student network and of FSR4: gitignored, never committed. */",
          "#pragma once", ""]
     o.append(c_words("f4_spv_exp", words(os.path.join(toy, "f4_exp.spv"))))
+    o.append(c_words("f4_spv_rcas", words(os.path.join(toy, "f4_rcas.spv"))))  # F4l: FSR4's own RCAS
     o += spv_c
     wsum = [0, 0]
     for i, (run, t) in enumerate(wt):

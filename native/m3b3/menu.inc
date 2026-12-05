@@ -694,6 +694,7 @@ static void menu_refresh(void)
 #if G6_FSR4_F4
     s.f4k_help = g_f4k_last[0][0] ? g_f4k_last[0] : nullptr; /* F4k */
     s.f4k_fg_help = g_f4k_last[1][0] ? g_f4k_last[1] : nullptr;
+    s.rcas_f4 = g_ival[IT_UPSCALER] == UPS_FSR4 || g_ival[IT_UPSCALER] == UPS_FSR4FULL; /* F4l */
 #endif
     md_build_pages(s);
     g_menu_change++;
