@@ -35,7 +35,11 @@ CHAINS = ((0, "S3_stuq", "1080p -> 1440p", SK), (0, "S3_stu4", "1080p -> 2160p",
           (0, "S3_stu33", "720p -> 1440p", SK), (1, "P5h_33", "720p -> 1440p", TK),
           # ... and -> 4K, 3.0x (FSR4's Ultra Performance ratio; the live path's QUALITY launch + Output 4K + Render
           # 720P). The student was trained for 1.333x-2.0x: its 3.0x chain runs outside that range (fsr4_f4.inc says so)
-          (0, "S3_stu4u", "720p -> 2160p", SK), (1, "P5h_4u", "720p -> 2160p", TK))
+          (0, "S3_stu4u", "720p -> 2160p", SK), (1, "P5h_4u", "720p -> 2160p", TK),
+          # F4j: the launch render profiles -> 4K (the live Output row opens at every launch, upscale_live.inc)
+          (0, "S3_stu460", "1260p -> 2160p", SK), (0, "S3_stu455", "1188p -> 2160p", SK),
+          (0, "S3_stu452", "1116p -> 2160p", SK),
+          (1, "P5h_460", "1260p -> 2160p", TK), (1, "P5h_455", "1188p -> 2160p", TK), (1, "P5h_452", "1116p -> 2160p", TK))
 
 
 def die(msg):

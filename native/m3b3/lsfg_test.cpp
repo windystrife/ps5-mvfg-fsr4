@@ -254,6 +254,18 @@ static lsfg::Backend *g_backend = nullptr;
  * launch, memory permitting); and the pool every allocation of that build step goes into (patch_lsfg_store.py gives
  * LSFG's image makers lsfg_alloc_pool(); mvfg.inc's fg_image / fg_buffer read g_alloc_pool). Null outside that step. */
 static volatile bool g_f4fg_on = false;
+/* F4j: UNLOCK FG 120HZ (Mode 60 -> 120 with MOTION beside FSR4, the base below 60): the generated frame's phase follows
+ * the real frame rate - t = 1 - vblank / (EMA of the game's flip intervals), 0.5 .. 0.75 - because it is shown one
+ * vblank before the next real frame, not halfway. Set by poll_live_switches (adapt), measured by flip_hook
+ * (loop_label_inline.inc f4j_sample), read by mvfg_record; /data/ps5-fg-f4j-fixed-t keeps F4i's 0.5 (A/B) */
+static volatile bool g_f4j_adapt = false;
+static volatile uint64_t g_f4j_ema = 0;     /* ticks */
+static volatile float g_f4j_t = 0.5f;
+static volatile uint64_t g_f4j_hist[5] = {}; /* real intervals of 2 / 3 / 4 / 5 / 6+ vblanks */
+static inline float f4j_t(void)
+{
+    return __atomic_load_n(&g_f4j_adapt, __ATOMIC_ACQUIRE) ? g_f4j_t : 0.5f;
+}
 static VmaPool g_alloc_pool = VK_NULL_HANDLE;
 extern "C" VmaPool lsfg_alloc_pool(void) { return g_alloc_pool; }
 static VkDevice g_vkdevice = VK_NULL_HANDLE;

@@ -100,6 +100,7 @@ static void page_samples(const int *v, bool hdr, int out_now, int render_top)
         s.ups_help = env_help;
         s.ups_greyed = getenv("MD_UPS_GREYED") != nullptr;
     }
+    s.f4fg_now = getenv("MD_F4FG_NOW") != nullptr; /* F4i/F4j: MOTION runs beside FSR4 (the Mode row's FG names) */
     md_build_pages(s);
 }
 
@@ -167,6 +168,11 @@ int main(int argc, char **argv)
     check("upscaler stuck", 0, MD_UPS_STUCK_HELP);
     check("render off", 0, MD_RENDER_OFF_HELP);
     check("output off", 0, MD_OUT_OFF_HELP);
+    check("output no live", 0, MD_OUT_NOLIVE_HELP);
+    for (int i = 0; i < 6; i++)
+        check("mode with frame gen", i, MD_MODE_FG_HELP[i]);
+    for (int i = 0; i < 4; i++)
+        check("frame gen", i, MD_F4FG_HELP[i / 2][i % 2]);
     for (int page = 0; page < MD_PAGES; page++)
     {
         int n = 0;

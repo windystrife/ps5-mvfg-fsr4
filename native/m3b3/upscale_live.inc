@@ -34,6 +34,10 @@
  *     /data/ps5-fg-output-4k: 4K output, with GAME TAA only):
  *       1080 = render 1/2 (1920x1080 at the 3840-wide display), 720 = render 1/3 (1280x720). At 4K output the
  *       render is 1080 or 720 (1440 into 4K is not offered).
+ *     F4j (FSR4 fork): the Output row opens at every launch whose render is at most 2/3 and whose post chain is 2/3
+ *     (QUALITY, PERF 1080P / 720P, a launch upscale) or the render's own scale (BALANCED / FAST / PERF 1116P without
+ *     the launch upscale: there Output 1440P = UL_OUT1440, the post chain raised to 2/3; 4K = 1.0); not while Frame
+ *     gen was asked at launch (F4i). The launch values come back with UL_KEEP (the patched original stores them).
  *     A new mode becomes the applied one only inside the game's reset (0xe3bdd41 == 1): queries before that keep the
  *     sizes the current images were made with, and inside the reset the size setup, the upscaler and the re-created
  *     targets all see the new mode together.
@@ -78,17 +82,28 @@ enum
  * 1080p -> 4K), so there UL_KEEP at 4K keeps the launch render (2560x1440 into 3840x2160). The heaviest mode for the
  * game's memory: the menu's Output help says so. */
 #define UL_OUT4K 0x10u
+/* F4j: the post chain raised to the game's own 2/3 (2560x1440) - only at a launch whose post chain is below it (a
+ * launch profile without the launch upscale: post = render, e.g. 2240x1260), so GAME TAA / FSR4 have an upscale step
+ * there with no restart. Never with UL_OUT4K */
+#define UL_OUT1440 0x20u
 #define UL_4K_KEEP_IS_1080 (!G6_FSR4_F4)
 static const char *const UL_NAMES[6] = {"as launched",
                                         "1080 (render 1/2)",
                                         "720 (render 1/3)",
-                                        UL_4K_KEEP_IS_1080 ? "4K output, 1080 in" : "4K output, 1440 in (as launched)",
+                                        UL_4K_KEEP_IS_1080 ? "4K output, 1080 in" : "4K output, render as launched",
                                         "4K output, 1080 (render 1/2)",
                                         "4K output, 720 (render 1/3)"};
+static const char *const UL_NAMES_1440[3] = {"1440p output (post chain raised), render as launched",
+                                             "1440p output (post chain raised), 1080 (render 1/2)",
+                                             "1440p output (post chain raised), 720 (render 1/3)"};
 static inline const char *ul_name(uint32_t m)
 {
     const uint32_t r = m & 0xfu;
-    return r < 3u ? UL_NAMES[r + ((m & UL_OUT4K) ? 3u : 0u)] : "?";
+    if (r >= 3u)
+        return "?";
+    if (m & UL_OUT1440)
+        return UL_NAMES_1440[r];
+    return UL_NAMES[r + ((m & UL_OUT4K) ? 3u : 0u)];
 }
 static const uint32_t UL_RENDER_BITS[3] = {0, 0x3f000000u, 0x3eaaaaabu}; /* 1/2, 1/3 */
 
@@ -99,7 +114,7 @@ static bool g_ul_removing = false;       /* OFF picked: back to the launch rende
 static uint32_t g_ul_boot_s90 = 0;     /* +0x90 when the hook went in (positive floats compare as their bits) */
 static uint32_t g_ul_boot_rh = 0;      /* the render height then (+0x48): the menu offers it and below */
 static uint32_t g_ul_boot_s94 = 0;     /* +0x94 then: the live 4K output needs the game's own 2/3 */
-static volatile bool g_ul_out_ok = false; /* the Output row can switch (the game launched at its own 1440p) */
+static volatile bool g_ul_out_ok = false; /* the Output row can switch (F4j: any launch at or below 2/3, Frame gen OFF) */
 static uint64_t g_ul_orig10 = 0;
 static volatile uint32_t g_ul_mode = UL_KEEP;    /* wanted: the worker writes, the hook reads */
 static volatile uint32_t g_ul_applied = UL_KEEP; /* the mode the current images were made with (latched in a reset) */
@@ -158,6 +173,8 @@ static void ul_slot10_hook(uint64_t self)
         *(volatile uint32_t *)(uintptr_t)(self + 0x90) = UL_RENDER_BITS[r];
     if (out4k && mv_plausible(self)) /* the original stored the game's own 2/3: the post chain at the display's 3840 */
         *(volatile uint32_t *)(uintptr_t)(self + 0x94) = UL_POST_4K;
+    else if ((m & UL_OUT1440) && g_ul_out_ok && mv_plausible(self)) /* F4j: a launch whose post chain = its render */
+        *(volatile uint32_t *)(uintptr_t)(self + 0x94) = UL_POST_1440;
     if (in_reset)
     {
         g_ul_s10_last[0] = m;
@@ -223,7 +240,10 @@ static uint32_t ul_switch_mode(void)
     const bool out4k = g_ul_out_ok && sw_on(UL_FLAG_OUT4K);
     if (UL_4K_KEEP_IS_1080 && out4k && r == UL_KEEP)
         r = UL_1080; /* 4K: 1080 in either way (F4: 1440 in, the launch render) - one mode for the same images (no reset for nothing) */
-    return r | (out4k ? UL_OUT4K : 0u);
+    /* F4j: Output 1440P at a launch whose post chain is below 1440p (post = render): the post chain goes up to 2/3,
+     * so the game's TAA has an upscale step (called only while the hook is in; OFF forces UL_KEEP in ul_poll) */
+    const bool up1440 = g_ul_out_ok && !out4k && g_ul_boot_s94 != UL_POST_1440;
+    return r | (out4k ? UL_OUT4K : 0u) | (up1440 ? UL_OUT1440 : 0u);
 }
 
 /* slot 10 <- ptr, over the pointer expected there (the RELRO page lifted for the store); false: not written */
@@ -328,11 +348,30 @@ static void ul_install(void)
     g_ul_boot_s90 = s90;
     g_ul_boot_rh = rh;
     g_ul_boot_s94 = ul_ld32(up, 0x94);
-    /* the 4K output only from the game's own 1440p launch (render and post chain 2/3) */
-    __atomic_store_n(&g_ul_out_ok, s90 == UL_POST_1440 && g_ul_boot_s94 == UL_POST_1440, __ATOMIC_RELEASE);
-    flog(UL_LOG, "upscale: Output: %s (launch scales %#x / %#x)\n",
-         g_ul_out_ok ? "1440P / 4K through the game's reset" : "no - the game did not launch at its own 1440p", s90,
-         g_ul_boot_s94);
+    /* F4j: the Output row at every launch whose render is at most the game's own 2/3 and whose post chain is either
+     * the game's 2/3 (QUALITY, PERF 1080P / 720P, a launch upscale: 4K is one reset, as from QUALITY) or the render's
+     * own scale (BALANCED / FAST / PERF 1116P without the launch upscale: GAME TAA raises the post chain to 1440p or 4K
+     * through the game's reset). The render never goes above the launch value (ul_slot10_hook). Up to F4i: QUALITY only */
+    const uint32_t s94 = g_ul_boot_s94;
+    const bool post1440 = s94 == UL_POST_1440, post_eq = s94 == s90;
+    bool out_ok = G6_FSR4_F4 ? s90 <= UL_POST_1440 && (post1440 || post_eq)
+                             : s90 == UL_POST_1440 && post1440; /* the other builds: QUALITY only, as before */
+#if G6_FSR4_F4 && G6_FSR4_FG
+    /* F4i: Frame gen asked at launch keeps the output at 1440p (its memory is MOTION's) - read here too, so the order
+     * of this bring-up and FSR4's module start (fsr4_f4.inc f4_defer) does not matter */
+    const bool fg_asked = sw_on("/data/ps5-fg-f4-fg");
+    out_ok = out_ok && !fg_asked;
+#else
+    const bool fg_asked = false;
+#endif
+    __atomic_store_n(&g_ul_out_ok, out_ok, __ATOMIC_RELEASE);
+    flog(UL_LOG, "F4j: Output %s at this launch: scales %#x / %#x - %s\n", out_ok ? "opens" : "stays as launched", s90,
+         s94,
+         out_ok      ? (post1440 ? "post already 1440p: 4K is one reset"
+                                 : "post = render: GAME TAA raises the post chain to 1440p / 4K through the game's reset")
+         : fg_asked  ? "Frame gen is ON this launch: the output stays 1440p (its memory is MOTION's)"
+         : s90 > UL_POST_1440 ? "the render is above the game's own 2/3"
+                              : "the post chain is neither 2/3 nor the render's scale");
     __atomic_store_n(&g_ul_ready, true, __ATOMIC_RELEASE);
     flog(UL_LOG, "upscale: Upscaler OFF: slot 10 left as the game's; launched with scales %#x / %#x, render %ux%u, "
                  "post %ux%u\n",

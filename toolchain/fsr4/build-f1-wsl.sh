@@ -20,6 +20,9 @@
 #   F4g: + 1280x720 in (720p -> 1440p, 720p -> 4K) for both families: the student from $RUN14/f4g (the same command
 #   with --res stuq,stu4,stu4q,stu60,stu55,stu52,stu33,stu4u), the teacher from $RUN14/f4gt (made here when it is
 #   not there). f4e/ and f4et/ stay F4e's / F4f's: every kernel and weight file they hold is byte for byte in f4g/ f4gt/.
+#   F4j: + 1260p / 1188p / 1116p -> 4K for both families (the live Output row opens at every launch): the student from
+#   $RUN14/f4j (the same command with --res stuq,stu4,stu4q,stu60,stu55,stu52,stu33,stu4u,stu460,stu455,stu452), the
+#   teacher from $RUN14/f4jt (made here when it is not there). f4g/ and f4gt/ stay F4g's - F4i's.
 set -euo pipefail
 export PATH=/usr/lib/llvm-18/bin:$PATH
 R="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"; TC=$R/toolchain; M3=$R/native/m3b3; F=$M3/fsr4
@@ -34,15 +37,15 @@ if [ "${G6_FSR4_F4:-0}" = 1 ]; then
   F4_OUT=${F4_OUT:-ps5-fg-f4.elf}
   # F4e: the chains whose last kernel keeps the output's alpha -> $RUN14/f4e (student) and $RUN14/f4et (teacher);
   # f4d/ and f4dt/ stay F4d's (the launch-profile pairs, alpha 0), f4/ and f4t/ F4c's
-  [ -f "$RUN14/f4g/jobs.txt" ] || { echo "no F4g chains at $RUN14/f4g (see this script's header)"; exit 1; }
+  [ -f "$RUN14/f4j/jobs.txt" ] || { echo "no F4j chains at $RUN14/f4j (see this script's header)"; exit 1; }
   # F4c: the teacher (FSR4-Lite FP16 fp16P5h, menu "FSR4 FULL"): its kernels and weights from ps5-fsr4-lite/p2, copied to
   # $RUN14/f4t by fsr4/make_teacher_chain.py (made here when it is not there yet; delete the folder to remake it)
-  [ -f "$RUN14/f4gt/jobs.txt" ] || python3 "$F/make_teacher_chain.py" "$RUN14/f4gt" --keep-alpha
+  [ -f "$RUN14/f4jt/jobs.txt" ] || python3 "$F/make_teacher_chain.py" "$RUN14/f4jt" --keep-alpha
   for n in f4_exp; do   # F4f: the exposure is one kernel (f4_exp_a + f4_exp_b up to F4e)
     glslangValidator -V --target-env vulkan1.1 -o "$T/$n.spv" "$F/$n.comp" > /dev/null
     spirv-val --target-env vulkan1.1 "$T/$n.spv"
   done
-  python3 -I "$F/gen_f4_h.py" "$RUN14/f4g" "$RUN14/f4gt" "$T" "$F/fsr4_f4_data.h"
+  python3 -I "$F/gen_f4_h.py" "$RUN14/f4j" "$RUN14/f4jt" "$T" "$F/fsr4_f4_data.h"
   [ -f native/one/ps5-fg.elf ] && [ ! -f native/one/ps5-fg-f0.elf ] && cp native/one/ps5-fg.elf native/one/ps5-fg-f0.elf
   (
     . "$TC/env.sh"

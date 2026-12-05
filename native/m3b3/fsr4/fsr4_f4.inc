@@ -1582,6 +1582,15 @@ static bool f4_has_pair(int family, uint32_t lw, uint32_t lh, uint32_t ow, uint3
  * (the render heights rising). F4g: one output a line - the output running (out_h 2160: 4K, anything else: 1440p) -
  * since all of them no longer fit the help's width, and the line then names only what can run at this output.
  * Written once per family and output; the same bytes whoever writes them. */
+/* F4j: a chain's render height the menu can reach at this launch - the launch render, or 1080 / 720 below it where the
+ * Render row exists (a 1440p or 1080p launch); every height before the bring-up knows the launch */
+static bool f4_pair_reachable(uint32_t lh)
+{
+    const uint32_t boot = g_ul_boot_rh;
+    if (!__atomic_load_n(&g_ul_ready, __ATOMIC_ACQUIRE) || boot == 0u || lh == boot)
+        return true;
+    return (boot == 1440u || boot == 1080u) && lh < boot && (lh == 1080u || lh == 720u);
+}
 static const char *f4_pairs_text(int family, uint32_t out_h)
 {
     static char text[2][2][96];
@@ -1599,7 +1608,8 @@ static const char *f4_pairs_text(int family, uint32_t out_h)
         uint32_t lh = UINT32_MAX;
         int at = -1;
         for (int v = 0; v < F4_NVAR; v++)
-            if (f4_var_tab[v].family == f && f4_var_tab[v].oh == oh && f4_var_tab[v].lh > last_lh && f4_var_tab[v].lh < lh)
+            if (f4_var_tab[v].family == f && f4_var_tab[v].oh == oh && f4_var_tab[v].lh > last_lh && f4_var_tab[v].lh < lh &&
+                f4_pair_reachable(f4_var_tab[v].lh)) /* F4j: only what this launch can reach (the text's width) */
                 lh = f4_var_tab[v].lh, at = v;
         if (lh == UINT32_MAX)
             break;
@@ -1613,7 +1623,8 @@ static const char *f4_pairs_text(int family, uint32_t out_h)
     else
         snprintf(t + n, sizeof(t) - (size_t)n, "p → %s.%s", o ? "4K" : "1440p", star ? " *untrained ratio." : "");
     memcpy(text[f][o], t, sizeof(t));
-    __atomic_store_n(&done[f][o], 1, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&g_ul_ready, __ATOMIC_ACQUIRE)) /* F4j: kept once the launch is known */
+        __atomic_store_n(&done[f][o], 1, __ATOMIC_RELEASE);
     return text[f][o];
 }
 /* F4d: the render the game runs at = the launch profile it was patched with (native/one/patches.inc gp_res_profile),
@@ -1631,10 +1642,11 @@ static void f4_log_profile(const char *when, uint32_t lw, uint32_t lh, uint32_t 
      * game's upscaler then has the same size in and out, and there is no upscale step for FSR4 to replace */
     const char *const hint =
         !(lw == ow && lh == oh) ? ""
-        : lw == 2560u ? " (render = output: nothing to upscale yet; GAME TAA / FSR4 with the Render row below 1440P)"
-                      : " (render = output: this launch profile lowered the post chain too, so there is NO upscale "
-                        "step and FSR4 cannot run; Game patches: Launch upscale TO 1440P, then restart the game - or "
-                        "PERF 1080P / PERF 720P, or QUALITY 1440P with the live Render row)";
+        : lw == 2560u ? " (render = output: nothing to upscale yet; GAME TAA / FSR4 with the Render row below 1440P, "
+                        "or Output 4K)"
+                      : " (render = output at launch: pick GAME TAA / FSR4 - the Output row raises the post chain to "
+                        "1440p or 4K through the game's reset (F4j), or Game patches: Launch upscale TO 1440P for no "
+                        "reset)";
     char s[640];
     snprintf(s, sizeof(s),
              "launch profile (%s): the game renders %ux%u, its upscaler's output is %ux%u - %s; launched at a render "
@@ -1646,6 +1658,8 @@ static void f4_log_profile(const char *when, uint32_t lw, uint32_t lh, uint32_t 
     flog("/data/ps5-framegen-logs/ps5-worker.txt", "fsr4 F4d: %s\n", s);
 }
 
+/* F4j: FSR4's reservation as it would be with its 4K pairs kept (f4_defer) - for the "4K beside Frame gen" line */
+static uint64_t g_f4j_need_all = 0;
 #if G6_FSR4_FG
 /* ================================================================ F4i: MOTION frame generation x2 beside FSR4 */
 /* The menu's Frame gen row (menu.inc, flag "f4-fg") asks for it at the next launch. Then, at module start:
@@ -1824,6 +1838,17 @@ static void f4fg_build(VkDevice device, VmaAllocator allocator)
         (double)need / 1048576.0, (double)store_bytes / 1048576.0, LSFG_W, LSFG_H, LSFG_W, LSFG_H,
         (double)(at - store_bytes) / 1048576.0, FG_RW, FG_RH, (double)F4FG_MARGIN / 1048576.0, (double)big / 1048576.0,
         (double)sum / 1048576.0, sum > need ? (double)(sum - need) / 1048576.0 : 0.0, (double)F4FG_HEADROOM / 1048576.0);
+    {
+        /* F4j: would 4K output fit beside Frame gen? FSR4 would reserve g_f4j_need_all (its 4K pairs kept) instead of
+         * g_f4.pool_bytes; the game keeps what is left after that and the pool. The output stays 1440p either way in
+         * F4j: this line is the console's evidence for a later build */
+        const int64_t keep = (int64_t)sum + (int64_t)g_f4.pool_bytes - (int64_t)g_f4j_need_all - (int64_t)need;
+        F4L("F4j: 4K beside Frame gen: FSR4 would take %.1f MiB (now %.1f), the pool %.1f: the game would keep %.1f MiB "
+            "(%.0f wanted)%s - Output stays 1440P\n",
+            (double)g_f4j_need_all / 1048576.0, (double)g_f4.pool_bytes / 1048576.0, (double)need / 1048576.0,
+            keep > 0 ? (double)keep / 1048576.0 : 0.0, (double)F4FG_HEADROOM / 1048576.0,
+            keep > 0 ? "" : " (short of memory)");
+    }
     if (big < need || sum < need + F4FG_HEADROOM)
     {
         f4fg_refuse("not enough memory beside FSR4: the pool needs %.1f MiB in one block (the largest is %.1f) and %.0f MiB "
@@ -1933,7 +1958,7 @@ static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
         if (fd >= 0)
             close(fd);
     }
-    F4L("F4b (FSR4 fork) F4i: module start; student weights: %s; teacher: %s\n", F4_WEIGHTS, F4_TEACHER);
+    F4L("F4b (FSR4 fork) F4i F4j: module start; student weights: %s; teacher: %s\n", F4_WEIGHTS, F4_TEACHER);
 #if G6_FSR4_FG
     /* F4i: Frame gen asked at launch - FSR4 keeps its 1440p-output pairs only and the Output row stays at 1440P, so
      * that memory goes to MOTION (f4fg_build, after the reservation) */
@@ -1958,7 +1983,7 @@ static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
          * if that is 400 MiB at the most; else the teacher pairs that do not fit are left out (their size pair then
          * shows GAME TAA under FSR4 FULL) and the block is the largest of the rest */
         const uint64_t margin = 16ull << 20, cap = 400ull << 20;
-        uint64_t one[F4_NVAR], need = 0;
+        uint64_t one[F4_NVAR], need = 0, need_all = 0; /* F4j: need_all = the block with the 4K pairs kept too */
         for (int v = 0; v < F4_NVAR; v++)
         {
             const f4_variant &V = f4_var_tab[v];
@@ -1981,9 +2006,12 @@ static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
                 f4_untrained(V) ? " - outside the student's trained range (1.333x-2.0x)" : "");
             if (!g_f4.left_out[v])
                 need = one[v] > need ? one[v] : need;
+            if (!over)
+                need_all = one[v] > need_all ? one[v] : need_all;
         }
         need += margin;
         need = (need + 0x1fffffull) & ~0x1fffffull;
+        g_f4j_need_all = (need_all + margin + 0x1fffffull) & ~0x1fffffull;
         VmaAllocationCreateInfo aci = {};
         aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
         uint32_t type = 0;
@@ -2062,6 +2090,18 @@ static void f4_poll(void)
     __atomic_store_n(&g_f4_expmode, sw_on(F4_FLAG_EXP_STEP) ? 1 : 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_f4_nots, sw_on(F4_FLAG_NOTS) ? 1 : 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_f4_skiptaa, sw_on(F4_FLAG_SKIP_TAA) ? 1 : 0, __ATOMIC_RELEASE); /* F4f, experimental */
+    /* F4j: after each game reset the live path asked for (a new render / output): the kernel's memory and the sizes
+     * the game's upscaler holds now - the game's memory at every Output / Render pick, as evidence */
+    static uint32_t resets_seen = 0;
+    const uint32_t rd = __atomic_load_n(&g_ul_resets_done, __ATOMIC_ACQUIRE);
+    if (rd != resets_seen && g_f4.deferred)
+    {
+        resets_seen = rd;
+        f4_mem_report("F4j: after a game reset", 0, true);
+        if (mv_plausible(MV_OBJ_FALLBACK))
+            f4_log_profile("F4j: after a game reset", ul_ld32(MV_OBJ_FALLBACK, 0x44), ul_ld32(MV_OBJ_FALLBACK, 0x48),
+                           ul_ld32(MV_OBJ_FALLBACK, 0x4c), ul_ld32(MV_OBJ_FALLBACK, 0x50));
+    }
 }
 /* every loop of the frame worker: one slow step at the most, then this frame's blocks */
 static void f4_tick(void)
@@ -2581,10 +2621,37 @@ static void *f4_status_thread(void *)
                 "frame rate %u (0 = free) | limiter %.2f fps (%llu vblank%s a frame%s) | output %.2f Hz\n",
                 w_s > 0.0 ? (double)w_dc / w_s : 0.0, (unsigned long long)w_dc, w_s,
                 w_s > 0.0 ? (double)w_df / w_s : 0.0, (unsigned long long)w_df,
-                mode >= 0 && mode <= MODE_OTHER ? MD_IT[IT_MODE].vals[mode] : "?", gfps,
+                mode < 0 || mode > MODE_OTHER ? "?"
+                : __atomic_load_n(&g_f4fg_on, __ATOMIC_ACQUIRE) ? MD_MODE_FG_NAMES[mode] /* F4i/F4j: MOTION runs */
+                                                                 : MD_IT[IT_MODE].vals[mode],
+                gfps,
                 per ? (double)hz / (double)per : 0.0, (unsigned long long)(vbl ? (per + vbl / 2u) / vbl : 0u),
                 vbl && (per + vbl / 2u) / vbl == 1u ? "" : "s", g_hold2 ? ", 30 held at 120 Hz" : "",
                 vbl ? (double)hz / (double)vbl : 0.0);
+            /* F4j: UNLOCK FG 120HZ - the real frame interval, the generated frame's phase and how the intervals fall
+             * on the vblanks (the flip hook's counts), this window */
+            static uint64_t w_hist[5] = {}, w_gen = 0, w_ronly = 0;
+            uint64_t dh[5];
+            for (int i = 0; i < 5; i++)
+            {
+                const uint64_t h = __atomic_load_n(&g_f4j_hist[i], __ATOMIC_RELAXED);
+                dh[i] = h - w_hist[i];
+                w_hist[i] = h;
+            }
+            const uint64_t gen = __atomic_load_n(&g_generated, __ATOMIC_RELAXED),
+                           ronly = __atomic_load_n(&g_real_only, __ATOMIC_RELAXED);
+            if (__atomic_load_n(&g_f4j_adapt, __ATOMIC_ACQUIRE))
+            {
+                const uint64_t ema = __atomic_load_n(&g_f4j_ema, __ATOMIC_RELAXED);
+                F4L("F4j: unlock + FG: real interval %.2f ms = %.2f vblanks, t %.3f | real intervals of 2/3/4/5/6+ "
+                    "vblanks: %llu/%llu/%llu/%llu/%llu | generated shown %llu, real only %llu\n",
+                    hz ? (double)ema * 1000.0 / (double)hz : 0.0, vbl ? (double)ema / (double)vbl : 0.0, (double)g_f4j_t,
+                    (unsigned long long)dh[0], (unsigned long long)dh[1], (unsigned long long)dh[2],
+                    (unsigned long long)dh[3], (unsigned long long)dh[4], (unsigned long long)(gen - w_gen),
+                    (unsigned long long)(ronly - w_ronly));
+            }
+            w_gen = gen;
+            w_ronly = ronly;
         }
     }
     return nullptr;

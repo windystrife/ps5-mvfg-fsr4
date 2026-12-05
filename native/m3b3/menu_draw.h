@@ -275,13 +275,16 @@ static const char *const MD_F4FG_HELP[2][2] = {
     {"MOTION frame generation beside FSR4, 30→60. ON: at the\nnext launch, with PERF 1080P / PERF 720P.",
      "OFF at the next launch: real frames only then.\nIt runs this session until the game closes."},
     {"ON at the next launch (PERF 1080P / PERF 720P). If\nit cannot fit beside FSR4, the FSR4 log says why.",
-     "MOTION beside FSR4: one generated frame after each\nreal one (Mode 30→60 or 60→120). OFF: next launch."}};
-static const char *const MD_MODE_FG_NAMES[6] = {"40 LOCK 120HZ", "60→120", "30→60", "UNLOCK 60HZ", "OFF (30)", "OTHER"};
+     "MOTION beside FSR4: one generated frame after each\nreal one (Mode 30→60 or UNLOCK FG). OFF: next launch."}};
+/* F4j: slot 1 (MODE_60_120) is UNLOCK FG 120HZ - no cap, 1 generated after each real frame, its phase following the
+ * real frame rate (loop_label_inline.inc f4j_sample, mvfg.inc pc.t0) */
+static const char *const MD_MODE_FG_NAMES[6] = {"40 LOCK 120HZ", "UNLOCK FG 120HZ", "30→60", "UNLOCK 60HZ", "OFF (30)",
+                                                "OTHER"};
 static const char *const MD_MODE_FG_HELP[6] = {
     "No generated frames: two do not fit beside FSR4.\n40 real fps; 120 Hz at once where the screen offers it.",
-    "Up to 60 real fps, 1 generated after each: 120 Hz.\nFSR4 rarely holds 60 fps: expect uneven pacing.",
+    "No cap, up to 60 real fps, 1 generated after each.\nThe generated frame is timed to the real frame rate.",
     "30 real fps, 1 generated after each: 60 on screen.\nThe pair for FSR4. Applies at once.",
-    "No generated frames. No 30 fps cap, at once:\nup to the output’s rate. FPS: Overlay → GAME FPS.",
+    "No generated frames at a 60 Hz output. With Frame gen:\nMode UNLOCK FG 120HZ. No 30 fps cap, at once.",
     "No generated frames. The game’s own 30 fps.\nThe frame rate: at the next launch.",
     "Your /data switches make a mix no mode stands for.\nLeft / right picks a mode."};
 static const char *const MD_GEN_HELP[3] = {
@@ -310,8 +313,13 @@ static const char *const MD_OUT_HELP[2][2] = {
 static const char *const MD_OUT_OFF_HELP =
     "The game’s own 1440p, no upscaling.\nPick GAME TAA for 4K.";
 /* ... the game did not launch at its own 1440p (Launch resolution), or its upscaler is not hooked */
+#if G6_FSR4_F4 /* F4j: the output is live at every launch profile, except with Frame gen asked at launch */
+static const char *const MD_OUT_NOLIVE_HELP =
+    "Frame gen is ON this launch: the output stays 1440p.\n4K: Frame gen OFF (main page), then restart the game.";
+#else
 static const char *const MD_OUT_NOLIVE_HELP =
     "4K output needs the game’s own 1440p launch: Launch\nresolution QUALITY 1440P (Game patches).";
+#endif
 /* ... PSSR runs */
 static const char *const MD_OUT_PSSR_HELP = "PSSR upscales to the game’s own output.\nShown only.";
 

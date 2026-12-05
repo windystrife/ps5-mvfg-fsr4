@@ -45,7 +45,12 @@ PAIRS = (('P5h_q', 2560, 1440, 1920, 1080, 2.0 / 3.0),
          # F4g: 1280x720 in (the launch value PERF 720P, or the live Render row's 720P) -> 1440p, 2.0x. As P5h_q
          ('P5h_33', 2560, 1440, 1280, 720, 2.0 / 3.0),
          # ... and -> 4K, 3.0x (FSR4's own Ultra Performance ratio). As P5h_4 / P5h_4q: all of the 4K grid
-         ('P5h_4u', 3840, 2160, 1280, 720, 1.0))
+         ('P5h_4u', 3840, 2160, 1280, 720, 1.0),
+         # F4j: the launch render profiles (BALANCED, FAST, PERF 1116P) -> 4K: the live Output row opens at every
+         # launch (upscale_live.inc). As P5h_4: all of the 4K grid
+         ('P5h_460', 3840, 2160, 2240, 1260, 1.0),
+         ('P5h_455', 3840, 2160, 2112, 1188, 1.0),
+         ('P5h_452', 3840, 2160, 1984, 1116, 1.0))
 
 
 def post_keep_alpha(post, out):

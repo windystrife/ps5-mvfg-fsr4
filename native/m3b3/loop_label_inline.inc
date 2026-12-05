@@ -722,6 +722,23 @@ static void poll_live_switches(void)
              "live: 30 -> 60 at 120 Hz %s (each frame %u vblank%s, limiter %.2f fps base)\n", hold ? "ON" : "off",
              hold ? 2u : 1u, hold ? "s" : "", g_period_ticks ? (double)g_tsc_hz / (double)g_period_ticks : 0.0);
     }
+#if G6_FSR4_F4
+    /* F4j: UNLOCK FG 120HZ - Mode 60 -> 120 with MOTION beside FSR4 (the base stays below the 60 cap): the generated
+     * frame's phase follows the real frame rate (f4j_sample); /data/ps5-fg-f4j-fixed-t keeps F4i's 0.5 */
+    {
+        const bool adapt = g_f4fg_on && g_ival[IT_MODE] == MODE_60_120 && want == 1u && !hold &&
+                           !sw_on("/data/ps5-fg-f4j-fixed-t");
+        if (adapt != g_f4j_adapt)
+        {
+            g_f4j_ema = 0;
+            g_f4j_t = 0.5f;
+            __atomic_store_n(&g_f4j_adapt, adapt, __ATOMIC_RELEASE);
+            flog("/data/ps5-framegen-logs/ps5-worker.txt",
+                 "F4j: unlock + FG pacing %s (the generated frame's phase follows the real frame rate)\n",
+                 adapt ? "ON" : "off");
+        }
+    }
+#endif
     if (want != g_gens)
     {
         const uint32_t was = g_gens;
@@ -1717,6 +1734,28 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
         stop_loop("burst complete");
 }
 
+/* F4j: one interval between two of the game's flips (the render thread only writes these): its EMA (1/8), its count
+ * by vblanks, and the generated frame's phase from it. A pause or a cut (under 1.5 or over 8 vblanks) is skipped */
+static void f4j_sample(uint64_t dt)
+{
+    const uint64_t vb = g_vblank_ticks;
+    if (!vb || dt < 3u * vb / 2u || dt > 8u * vb)
+        return;
+    const uint64_t e0 = g_f4j_ema;
+    const uint64_t ema = e0 ? (uint64_t)((int64_t)e0 + ((int64_t)dt - (int64_t)e0) / 8) : dt;
+    g_f4j_ema = ema;
+    const uint64_t k = (dt + vb / 2u) / vb;
+    __atomic_fetch_add(&g_f4j_hist[k <= 2u ? 0 : k >= 6u ? 4 : (int)(k - 2u)], 1u, __ATOMIC_RELAXED);
+    const double d = (double)ema / (double)vb;
+    float t = 0.5f;
+    if (d >= 2.25) /* below ~53 fps on a 120 Hz output; above it the generated frame stands about halfway anyway */
+    {
+        t = (float)(1.0 - 1.0 / d);
+        t = t < 0.5f ? 0.5f : t > 0.75f ? 0.75f : t;
+    }
+    g_f4j_t = t;
+}
+
 typedef uint64_t (*fn6)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 static uint64_t flip_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f)
 {
@@ -1732,6 +1771,8 @@ static uint64_t flip_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64
             g_loop_start_tsc = now;
         {
             static uint64_t prev_entry = 0;
+            if (prev_entry != 0 && __atomic_load_n(&g_f4j_adapt, __ATOMIC_RELAXED))
+                f4j_sample(now - prev_entry); /* F4j: UNLOCK FG's real frame interval */
             if (prev_entry != 0 && (now - prev_entry) > g_period_ticks + g_period_ticks * 2 / 5)
                 EV("%llu ms: game gap %llu ms before flip %llu (worker done %llu)\n", (unsigned long long)ev_ms(),
                    (unsigned long long)(TSC_NS(prev_entry, now) / 1000000ull), (unsigned long long)(g_flip_seq + 1),

@@ -1836,7 +1836,7 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
     fg_push pc = {};
     pc.seq = (uint32_t)seq;
     pc.ntimes = gens;
-    pc.t0 = gens == 2 ? 1.0f / 3.0f : 0.5f;
+    pc.t0 = gens == 2 ? 1.0f / 3.0f : f4j_t(); /* F4j: UNLOCK FG's phase (0.5 unless lsfg_test.cpp g_f4j_adapt) */
     pc.t1 = 2.0f / 3.0f;
     /* bit 1 = the display buffers are 10-bit (HDR): the input images hold packed 2:10:10:10 words;
      * bit 2 = the money, the status bars and the vehicle popup, each held while it is seen on screen (mvfg.comp);
