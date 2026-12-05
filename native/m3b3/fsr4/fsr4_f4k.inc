@@ -14,7 +14,13 @@
  * the old /data/ps5-fg-capture set (real, generated, real) into a folder of its own; its staging is freed after.
  * Everything runs on the frame worker and the writer thread; the game's render thread is not touched. Files: raw
  * 64KB_R_X tiles as shown + manifest.txt, its last line "done=1"; ps5-fsr4-lite/tools/f4k_compare.py makes the
- * pictures. */
+ * pictures.
+ * s8.83 (F4m, owner 12-05: 720p = FSR4 Performance, set against GAME TAA 1440p and 1080p; THIET-KE-F4M-NATIVE-AA-FSR3.md
+ * 7.3): at a launch with a Render row and Output 1440P the set also walks the Render row - 1440 (GAME TAA native, FSR4 /
+ * FSR 4.1.2 native AA), 1080 (GAME TAA, FSR4 + its Sharpness sweep, FSR 4.1.2), 720 (FSR4, FSR 4.1.2: Performance) -
+ * the render set with the Upscaler in one menu write (g_render_size: upscale_live.inc asks for the game's reset), a
+ * step live only once the sizes running are the wanted ones; a render that does not come drops its group; the
+ * player's render and pick come back for A'. Output 4K or no Render row: the single-render set of s8.82. */
 #define F4K_DIR "/data/ps5-fg-compare"
 #define F4K_GO "/data/ps5-fg-compare-go"
 #define F4K_FG_GO "/data/ps5-fg-compare-fg-go"
@@ -22,10 +28,13 @@
 #define F4K_CHECK_FRAMES 30u    /* a "live" check every 30 frames ... */
 #define F4K_SETTLE_CHECKS 4u    /* ... and 4 of them in a row (120 frames) before the shot */
 #define F4K_SWITCH_TIMEOUT_S 25ull
+#define F4K_RENDER_TIMEOUT_S 40ull /* s8.83: a step that changes the render (the game's reset: 3 quick asks + slow ones) */
+#define F4K_RGIVEUP_S 3ull         /* ... "given up" counts only after this (an older mode's state before ul_poll reads) */
+#define F4K_MAX_STEPS 16
 #define F4K_GRAB_TIMEOUT_S 5ull
 #define F4K_FG_DELAY_FRAMES 90u /* the frame gen set: time to start moving the camera */
 #define F4K_FG_TIMEOUT_S 30ull
-#define F4K_BUILD "s8.82"
+#define F4K_BUILD "s8.83"
 
 enum
 {
@@ -43,13 +52,20 @@ static struct
     uint32_t req_seen, req_fg_seen;
     bool go_init, go_seen, go_fg_seen;
     int saved;               /* the player's Upscaler pick at the press: the first shot and the last */
-    int picks[10], npicks, step;
+    int picks[F4K_MAX_STEPS], npicks, step;
     /* F4l: the step that is A' (the pick again), the image it became, the player's Sharpness level at the press.
      * s8.82: the Sharpness sweep - right after the first shot of an FSR4 pick (the player's if FSR4 / FSR 4.1.2, else
      * FSR4-SOLIZ LITE) three more shots of it at LOW, MED, HIGH: sharp_step = the first of them (-1: none),
      * sharp_lv[step] = 1..3 on them (0: Sharpness OFF), sweep_base_img = the OFF shot they are set against */
     int again_step, sharp_step, again_img, sharp_user;
-    int sharp_lv[10], sweep_base_img;
+    int sharp_lv[F4K_MAX_STEPS], sweep_base_img;
+    /* s8.83: the multi-render set - rsz[step] the render (MD_RENDER_VALS' index; -1: the single-render set, the render
+     * left alone); saved_rsz the player's g_render_size at the press, saved_eff the render it runs at (never above the
+     * launch render, ltop); bad_rsz a render whose switch failed (its group is dropped); want_* the step's render size,
+     * out_* the output at the press (kept), launch_* the launch render */
+    int rsz[F4K_MAX_STEPS], saved_rsz, saved_eff, ltop, bad_rsz;
+    bool multi, rchange, restore_fail;
+    uint32_t want_w, want_h, out_w, out_h, launch_w, launch_h;
     uint64_t t0, t_step, t_grab, f_mark, f_check;
     uint64_t chk_calls, chk_ins, chk_tsc; /* the last check's counters */
     uint32_t good;                        /* live checks in a row */
@@ -195,12 +211,60 @@ static bool f4k_live(int pick, uint64_t dcalls, uint64_t dins)
         return false;
     }
 }
-static void f4k_set_upscaler(int pick)
+/* the Upscaler (and, s8.83, the Render row's pick: rsz >= 0) set as a press does, in one write */
+static void f4k_set_step(int pick, int rsz)
 {
     mpad_lock();
     g_ival[IT_UPSCALER] = pick;
+    if (rsz >= 0)
+        g_render_size = rsz; /* menu_render_write: the switches render-1080 / render-720 -> ul_poll asks for a reset */
     mpad_unlock();
     __atomic_add_fetch(&g_menu_values, 1u, __ATOMIC_RELEASE); /* menu_poll writes the switches (this worker, the next poll) */
+}
+/* s8.83: a Render row value (MD_RENDER_VALS' index) as the size it renders at Output 1440P (upscale_live.inc: 1080 =
+ * 1/2 of the 3840-wide display, 720 = 1/3; the QUALITY launch renders 2560x1440) */
+static void f4k_rdim(int r, uint32_t *w, uint32_t *h)
+{
+    *w = r <= 0 ? 2560u : r == 1 ? 1920u : 1280u;
+    *h = r <= 0 ? 1440u : r == 1 ? 1080u : 720u;
+}
+/* the render a g_render_size value runs at: never above the launch render (a PERF 1080P launch with 0 runs 1080) */
+static int f4k_eff(int raw)
+{
+    return raw > g_f4k.ltop ? raw : g_f4k.ltop;
+}
+/* s8.83: the game runs the step's render (its reset took it) at the output of the press; for FSR4 the chain running is
+ * the new pair's, not the last render's (it keeps running until F4c's own switch) */
+static bool f4k_render_ok(int pick)
+{
+    uint32_t sz[4];
+    if (!menu_ups_sizes(sz) || sz[0] != g_f4k.want_w || sz[1] != g_f4k.want_h || sz[2] != g_f4k.out_w ||
+        sz[3] != g_f4k.out_h)
+        return false;
+    if (pick != UPS_FSR4 && pick != UPS_FSR4FULL)
+        return true;
+    const int lv = __atomic_load_n(&g_f4_live_var, __ATOMIC_ACQUIRE);
+    return lv >= 0 && lv < F4_NVAR && f4_var_tab[lv].lw == g_f4k.want_w && f4_var_tab[lv].lh == g_f4k.want_h;
+}
+/* the step list: one shot; right after the sweep's base shot (sweep_u at sweep_r) its LOW / MED / HIGH shots */
+static void f4k_add(int u, int r, int lv)
+{
+    if (g_f4k.npicks >= F4K_MAX_STEPS)
+        return;
+    g_f4k.picks[g_f4k.npicks] = u;
+    g_f4k.rsz[g_f4k.npicks] = r;
+    g_f4k.sharp_lv[g_f4k.npicks] = lv;
+    g_f4k.npicks++;
+}
+static void f4k_add_shot(int u, int r, int sweep_u, int sweep_r)
+{
+    f4k_add(u, r, 0);
+    if (u == sweep_u && r == sweep_r && g_f4k.sharp_step < 0 && g_f4k.npicks + 4 <= F4K_MAX_STEPS)
+    {
+        g_f4k.sharp_step = g_f4k.npicks;
+        for (int lv = 1; lv <= 3; lv++)
+            f4k_add(u, r, lv);
+    }
 }
 static bool f4k_stage_alloc(void)
 {
@@ -338,8 +402,12 @@ static void f4k_finish(const char *how)
         g_f4k.dir);
     flog("/data/ps5-framegen-logs/ps5-worker.txt", "F4k: comparison done - %d images, %d failed, %llu s: %s\n",
          g_f4k.nimg, g_f4k.nfail, s, g_f4k.dir);
-    f4k_last(0, "Last: %d images in %llu s%s. Files in\n%s", g_f4k.nimg, s,
-             g_f4k.nfail ? " (some failed)" : "", g_f4k.dir);
+    if (g_f4k.restore_fail)
+        f4k_last(0, "Last: %d images in %llu s. Your render did NOT come back:\nset the Render row again. Files in\n%s",
+                 g_f4k.nimg, s, g_f4k.dir);
+    else
+        f4k_last(0, "Last: %d images in %llu s%s. Files in\n%s", g_f4k.nimg, s, g_f4k.nfail ? " (some failed)" : "",
+                 g_f4k.dir);
     g_f4k.st = F4K_IDLE;
 }
 /* the next step: the pick set as a press would, the "live" checks from scratch */
@@ -356,6 +424,15 @@ static void f4k_next_step(void)
         const int pick = g_f4k.picks[g_f4k.step];
         const bool again = g_f4k.step == g_f4k.again_step;
         const int lvl = g_f4k.sharp_lv[g_f4k.step];
+        const int r = g_f4k.rsz[g_f4k.step];
+        if (r >= 0 && !again && r == g_f4k.bad_rsz)
+        {
+            uint32_t rw, rh;
+            f4k_rdim(r, &rw, &rh);
+            F4L("F4k: step %d/%d %s at %up skipped - that render did not come\n", g_f4k.step + 1, g_f4k.npicks,
+                f4k_ups_key(pick), rh);
+            continue;
+        }
         if (lvl > 0)
         {
             /* s8.82: the sweep - the same pick at LOW / MED / HIGH (no chain rebuild: only the UBO's s and the block's
@@ -372,11 +449,21 @@ static void f4k_next_step(void)
         else
             __atomic_store_n(&g_f4_sharp_force, 0, __ATOMIC_RELEASE); /* the upscaler shots: OFF, as F4l */
         /* a chain for the pair running now (known only while a live pick runs: OFF at a post = render launch is
-         * below the post chain FSR4 needs - the GAME TAA step before raises it) */
-        if ((pick == UPS_FSR4 || pick == UPS_FSR4FULL) && MENU_UPS_LIVE(g_ival[IT_UPSCALER]))
+         * below the post chain FSR4 needs - the GAME TAA step before raises it); s8.83: for the step's render */
+        if (pick == UPS_FSR4 || pick == UPS_FSR4FULL)
         {
             uint32_t sz[4];
-            if (menu_ups_sizes(sz) && !f4_has_pair(pick == UPS_FSR4FULL ? 1 : 0, sz[0], sz[1], sz[2], sz[3]))
+            bool known = false;
+            if (r >= 0)
+            {
+                f4k_rdim(r, &sz[0], &sz[1]);
+                sz[2] = g_f4k.out_w;
+                sz[3] = g_f4k.out_h;
+                known = true;
+            }
+            else if (MENU_UPS_LIVE(g_ival[IT_UPSCALER]))
+                known = menu_ups_sizes(sz);
+            if (known && !f4_has_pair(pick == UPS_FSR4FULL ? 1 : 0, sz[0], sz[1], sz[2], sz[3]))
             {
                 F4L("F4k: step %d/%d %s: no chain for %ux%u -> %ux%u - skipped\n", g_f4k.step + 1, g_f4k.npicks,
                     f4k_ups_key(pick), sz[0], sz[1], sz[2], sz[3]);
@@ -386,8 +473,17 @@ static void f4k_next_step(void)
                     continue;
             }
         }
-        if (g_ival[IT_UPSCALER] != pick)
-            f4k_set_upscaler(pick);
+        /* s8.83: the step's render with its Upscaler, one write (A and A': the player's own g_render_size back) */
+        int want_raw = -1;
+        g_f4k.rchange = false;
+        if (r >= 0)
+        {
+            f4k_rdim(r, &g_f4k.want_w, &g_f4k.want_h);
+            want_raw = r == g_f4k.saved_eff ? g_f4k.saved_rsz : r;
+            g_f4k.rchange = f4k_eff(g_render_size) != r;
+        }
+        if (g_ival[IT_UPSCALER] != pick || (want_raw >= 0 && g_render_size != want_raw))
+            f4k_set_step(pick, want_raw);
         g_f4k.t_step = tsc();
         g_f4k.f_check = g_flips;
         g_f4k.chk_calls = __atomic_load_n(&g_f4c.calls, __ATOMIC_ACQUIRE);
@@ -396,13 +492,18 @@ static void f4k_next_step(void)
         g_f4k.good = 0;
         g_f4k.live_s = -1.0;
         g_f4k.st = F4K_WAIT;
-        F4L("F4k: step %d/%d %s%s: switch asked\n", g_f4k.step + 1, g_f4k.npicks, f4k_ups_key(pick),
-            again                            ? " (your pick again)"
-            : lvl == 1                       ? " (Sharpness LOW)"
-            : lvl == 2                       ? " (Sharpness MED)"
-            : lvl == 3                       ? " (Sharpness HIGH)"
-            : g_f4k.step == 0                ? " (yours)"
-                                             : "");
+        char at[64] = "";
+        if (r >= 0)
+            snprintf(at, sizeof(at), " at %ux%u%s", g_f4k.want_w, g_f4k.want_h,
+                     g_f4k.rchange ? " (render switch: the game resets)" : "");
+        F4L("F4k: step %d/%d %s%s%s: switch asked\n", g_f4k.step + 1, g_f4k.npicks, f4k_ups_key(pick),
+            again             ? " (your pick again)"
+            : lvl == 1        ? " (Sharpness LOW)"
+            : lvl == 2        ? " (Sharpness MED)"
+            : lvl == 3        ? " (Sharpness HIGH)"
+            : g_f4k.step == 0 ? " (yours)"
+                              : "",
+            at);
         return;
     }
 }
@@ -449,28 +550,72 @@ static void f4k_arm(void)
     g_f4k.sharp_step = -1;
     g_f4k.again_img = -1;
     g_f4k.sweep_base_img = -1;
-    for (int i = 0; i < 10; i++)
-        g_f4k.sharp_lv[i] = 0;
+    for (int i = 0; i < F4K_MAX_STEPS; i++)
+        g_f4k.sharp_lv[i] = 0, g_f4k.rsz[i] = -1;
     const int sweep = !g_f4.rcas_ok ? -1 : (saved == UPS_FSR4 || saved == UPS_FSR4FULL) ? saved : UPS_FSR4;
     static const int k_order[3] = {UPS_TAA, UPS_FSR4, UPS_FSR4FULL};
-    for (int i = -1; i < 3; i++)
+    /* s8.83: the multi-render set needs the Render row (a 1440p or 1080p launch) and Output 1440P (720 -> 2160 is
+     * outside what the student learnt); the sizes at the press are the player's pick's */
+    g_f4k.ltop = menu_render_launch_top();
+    g_f4k.out_w = sz[2];
+    g_f4k.out_h = sz[3];
+    g_f4k.multi = g_f4k.ltop >= 0 && sz[2] == 2560u && sz[3] == 1440u;
+    g_f4k.saved_rsz = g_render_size;
+    g_f4k.saved_eff = g_f4k.ltop >= 0 ? f4k_eff(g_render_size) : -1;
+    g_f4k.bad_rsz = -1;
+    g_f4k.restore_fail = false;
+    f4k_rdim(g_f4k.ltop, &g_f4k.launch_w, &g_f4k.launch_h);
+    char renders[24] = "single", native[40] = "", nochain[96] = "";
+    size_t nl = 0, cl = 0;
+    if (g_f4k.multi)
     {
-        const int u = i < 0 ? saved : k_order[i];
-        if (i >= 0 && u == saved)
-            continue;
-        g_f4k.picks[g_f4k.npicks++] = u;
-        if (u == sweep && g_f4k.sharp_step < 0)
+        /* A, then by render (1440 -> 1080 -> 720: 3 resets at most), GAME TAA first in each; no GAME TAA at 720; a
+         * shot equal to A dropped; the sweep on FSR4 (or the player's FSR 4.1.2) at 1080 */
+        const int sweep_r = 1;
+        f4k_add_shot(saved, g_f4k.saved_eff, sweep, sweep_r);
+        size_t rl = 0;
+        renders[0] = 0;
+        for (int r = g_f4k.ltop; r <= 2; r++)
         {
-            g_f4k.sharp_step = g_f4k.npicks;
-            for (int lv = 1; lv <= 3; lv++)
+            uint32_t rw, rh;
+            f4k_rdim(r, &rw, &rh);
+            f4_cat(renders, sizeof(renders), &rl, "%s%u", r > g_f4k.ltop ? "," : "", rh);
+            for (int i = 0; i < 3; i++)
             {
-                g_f4k.sharp_lv[g_f4k.npicks] = lv;
-                g_f4k.picks[g_f4k.npicks++] = u;
+                const int u = k_order[i];
+                if (u == UPS_TAA && r == 2)
+                    continue;
+                if (u != UPS_TAA && !f4_has_pair(u == UPS_FSR4FULL ? 1 : 0, rw, rh, sz[2], sz[3]))
+                {
+                    f4_cat(nochain, sizeof(nochain), &cl, "%s%s-%u", cl ? "," : "", f4k_ups_key(u), rh);
+                    continue;
+                }
+                if (r == 0)
+                    f4_cat(native, sizeof(native), &nl, "%s%s", nl ? "," : "", f4k_ups_key(u));
+                if (u == saved && r == g_f4k.saved_eff)
+                    continue;
+                f4k_add_shot(u, r, sweep, sweep_r);
             }
         }
+        f4k_add(saved, g_f4k.saved_eff, 0); /* A': the scene still the same? (and the pick and render restored) */
     }
-    g_f4k.picks[g_f4k.npicks++] = saved; /* A': the scene still the same? (and the pick restored) */
+    else
+    {
+        f4k_add_shot(saved, -1, sweep, -1);
+        for (int i = 0; i < 3; i++)
+            if (k_order[i] != saved)
+                f4k_add_shot(k_order[i], -1, sweep, -1);
+        f4k_add(saved, -1, 0); /* A': the scene still the same? (and the pick restored) */
+        if (g_f4k.ltop < 0)
+            F4L("F4k: no Render row at this launch - shooting the single-render set\n");
+        else
+            F4L("F4k: the multi-render set needs Output 1440P (now %ux%u) - shooting the single-render set\n", sz[2],
+                sz[3]);
+    }
     g_f4k.again_step = g_f4k.npicks - 1;
+    f4k_mf("set kit=%s launch=%ux%u out=%ux%u renders=%s native=%s nochain=%s yours=%s-%u", F4K_BUILD,
+           g_f4k.ltop >= 0 ? g_f4k.launch_w : 0u, g_f4k.ltop >= 0 ? g_f4k.launch_h : 0u, sz[2], sz[3], renders,
+           !g_f4k.multi ? "-" : nl ? native : "none", cl ? nochain : "-", f4k_ups_key(saved), sz[1]);
     __atomic_store_n(&g_f4_sharp_force, 0, __ATOMIC_RELEASE);
     F4L("F4k: Sharpness forced OFF for the upscaler shots (yours: %s)%s%s\n", k_f4_sharp_name[g_f4k.sharp_user],
         g_f4k.sharp_step >= 0 ? "; then LOW, MED, HIGH of " : "; no Sharpness sweep (RCAS not ready)",
@@ -484,18 +629,28 @@ static void f4k_arm(void)
     g_f4k.st = F4K_ARMING;
     g_menu_open = false; /* the menu goes; the shots start F4K_ARM_FRAMES later */
     __atomic_add_fetch(&g_menu_change, 1u, __ATOMIC_RELEASE);
-    char list[160] = "";
+    char list[400] = "";
     size_t ln = 0;
     for (int i = 0; i < g_f4k.npicks; i++)
-        f4_cat(list, sizeof(list), &ln, "%s%s%s", i ? ", " : "", f4k_ups_key(g_f4k.picks[i]),
+    {
+        uint32_t rw = 0, rh = 0;
+        if (g_f4k.rsz[i] >= 0)
+            f4k_rdim(g_f4k.rsz[i], &rw, &rh);
+        char rt[12] = "";
+        if (rh)
+            snprintf(rt, sizeof(rt), "-%u", rh);
+        f4_cat(list, sizeof(list), &ln, "%s%s%s%s", i ? ", " : "", f4k_ups_key(g_f4k.picks[i]), rt,
                g_f4k.sharp_lv[i] == 1 ? "@low" : g_f4k.sharp_lv[i] == 2 ? "@med" : g_f4k.sharp_lv[i] == 3 ? "@high" : "");
+    }
     F4L("F4k: armed - picks to shoot: %s (the first and the last are yours); render %ux%u -> %ux%u; staging %llu "
         "bytes; folder %s; %s\n",
         list, sz[0], sz[1], sz[2], sz[3], (unsigned long long)g_buf_bytes, g_f4k.dir,
         __atomic_load_n(&g_fg_hdr, __ATOMIC_ACQUIRE) ? "HDR 10-bit" : "SDR 8-bit");
     flog("/data/ps5-framegen-logs/ps5-worker.txt", "F4k: comparison armed (%s): %s\n", list, g_f4k.dir);
-    f4k_last(0, g_f4k.sharp_step >= 0 ? "Running: stand still for about 50 s.\nYour pick comes back at the end."
-                                       : "Running: stand still for about 30 s.\nYour pick comes back at the end.");
+    /* about 6 s a shot (s8.82) + ~5 s a render switch (s8.83: not measured yet - the first set's live_s says) */
+    const int secs = ((g_f4k.npicks * 6 + (g_f4k.multi ? 15 : 0)) + 4) / 5 * 5;
+    f4k_last(0, "Running: stand still for about %d s.\nYour %s back at the end.", secs,
+             g_f4k.multi ? "pick and render come" : "pick comes");
 }
 static void f4k_arm_fg(void)
 {
@@ -589,13 +744,45 @@ static void f4k_tick(void)
     case F4K_WAIT:
     {
         const int pick = g_f4k.picks[g_f4k.step];
-        if (TSC_NS(g_f4k.t_step, now) > F4K_SWITCH_TIMEOUT_S * 1000000000ull)
+        const int rstep = g_f4k.rsz[g_f4k.step];
+        const uint64_t waited = TSC_NS(g_f4k.t_step, now);
+        const int ust = ul_menu_state();
+        /* s8.83: a render switch the game gave up on (after F4K_RGIVEUP_S: before ul_poll reads the new switches the
+         * state is the older mode's), or a step past its time */
+        const bool gave_up = g_f4k.rchange && ust == 2 && waited > F4K_RGIVEUP_S * 1000000000ull;
+        if (gave_up ||
+            waited > (g_f4k.rchange ? F4K_RENDER_TIMEOUT_S : F4K_SWITCH_TIMEOUT_S) * 1000000000ull)
         {
             const bool again = g_f4k.step == g_f4k.again_step;
-            F4L("F4k: step %d/%d %s: FAILED - not live and settled after %llu s (%u good checks); %s\n",
-                g_f4k.step + 1, g_f4k.npicks, f4k_ups_key(pick), F4K_SWITCH_TIMEOUT_S, g_f4k.good,
-                again ? "your pick is set, the repeat shot is missing" : "skipped");
-            f4k_mf("step ups=%s failed=timeout good=%u", f4k_ups_key(pick), g_f4k.good);
+            uint32_t rs[4] = {};
+            const bool rfail = rstep >= 0 && pick != UPS_OFF &&
+                               (gave_up || !menu_ups_sizes(rs) || rs[0] != g_f4k.want_w || rs[1] != g_f4k.want_h);
+            if (rfail)
+            {
+                if (again)
+                {
+                    g_f4k.restore_fail = true;
+                    F4L("F4k: your render %ux%u did NOT come back (state %d) - set the Render row again\n",
+                        g_f4k.want_w, g_f4k.want_h, ust);
+                }
+                else
+                {
+                    g_f4k.bad_rsz = rstep;
+                    F4L("F4k: step %d/%d %s: FAILED - the render %ux%u did not come in %.1f s (state %d, running "
+                        "%ux%u); the %up group is dropped\n",
+                        g_f4k.step + 1, g_f4k.npicks, f4k_ups_key(pick), g_f4k.want_w, g_f4k.want_h,
+                        (double)waited / 1e9, ust, rs[0], rs[1], g_f4k.want_h);
+                }
+                f4k_mf("step render=%u failed=render-switch state=%d ups=%s%s", g_f4k.want_h, ust, f4k_ups_key(pick),
+                       again ? " again=1" : "");
+            }
+            else
+            {
+                F4L("F4k: step %d/%d %s: FAILED - not live and settled after %.0f s (%u good checks); %s\n",
+                    g_f4k.step + 1, g_f4k.npicks, f4k_ups_key(pick), (double)waited / 1e9, g_f4k.good,
+                    again ? "your pick is set, the repeat shot is missing" : "skipped");
+                f4k_mf("step ups=%s failed=timeout good=%u", f4k_ups_key(pick), g_f4k.good);
+            }
             g_f4k.nfail++;
             f4k_next_step();
             break;
@@ -604,7 +791,9 @@ static void f4k_tick(void)
             break;
         const uint64_t calls = __atomic_load_n(&g_f4c.calls, __ATOMIC_ACQUIRE),
                        ins = __atomic_load_n(&g_f4c.inserted, __ATOMIC_ACQUIRE);
-        const bool live = f4k_live(pick, calls - g_f4k.chk_calls, ins - g_f4k.chk_ins);
+        /* s8.83: and the step's render is the one running (OFF runs the launch render whatever the row says) */
+        const bool live = f4k_live(pick, calls - g_f4k.chk_calls, ins - g_f4k.chk_ins) &&
+                          (rstep < 0 || pick == UPS_OFF || f4k_render_ok(pick));
         if (live)
         {
             if (g_f4k.good == 0)
@@ -643,7 +832,12 @@ static void f4k_tick(void)
                                 : slv == 3 ? "-sharp-high"
                                            : "";
         const int img = g_f4k.nimg;
-        snprintf(g_f4k.file, sizeof(g_f4k.file), "%s/%02d-%s%s.raw", g_f4k.dir, img, f4k_ups_key(pick), sfx);
+        /* s8.83: NN-<ups>-<rh>[-sharp-<lv>|-again].raw in the multi-render set (OFF: the launch render) */
+        char rht[12] = "";
+        const uint32_t rh_shot = rstep < 0 ? 0u : pick == UPS_OFF ? g_f4k.launch_h : g_f4k.want_h;
+        if (rh_shot)
+            snprintf(rht, sizeof(rht), "-%u", rh_shot);
+        snprintf(g_f4k.file, sizeof(g_f4k.file), "%s/%02d-%s%s%s.raw", g_f4k.dir, img, f4k_ups_key(pick), rht, sfx);
         char again_of[96] = "";
         if (again && g_f4k.first_img >= 0)
             snprintf(again_of, sizeof(again_of), " again_of=%02d", g_f4k.first_img);
@@ -656,11 +850,16 @@ static void f4k_tick(void)
                  shn == 0 ? "off" : shn == 1 ? "low" : shn == 2 ? "med" : "high", (double)k_f4_sharp_s[shn],
                  g_f4k.sharp_user == 0 ? "off" : g_f4k.sharp_user == 1 ? "low" : g_f4k.sharp_user == 2 ? "med" : "high",
                  shn ? rms : -1.0);
+        if (rh_shot)
+        {
+            const size_t l2 = strlen(again_of);
+            snprintf(again_of + l2, sizeof(again_of) - l2, " rh=%u", rh_shot);
+        }
         const int mode = g_ival[IT_MODE];
         snprintf(g_f4k.line, sizeof(g_f4k.line),
-                 "img=%02d file=%02d-%s%s.raw kind=real ups=%s chain=%s rin=%ux%u rout=%ux%u mode=%d fg=%d gens=%u "
+                 "img=%02d file=%02d-%s%s%s.raw kind=real ups=%s chain=%s rin=%ux%u rout=%ux%u mode=%d fg=%d gens=%u "
                  "fps=%.2f chain_ms=%.2f taa_ms=%.2f skip=%d hdr=%d live_s=%.1f%s",
-                 img, img, f4k_ups_key(pick), sfx, f4k_ups_key(pick),
+                 img, img, f4k_ups_key(pick), rht, sfx, f4k_ups_key(pick),
                  (pick == UPS_FSR4 || pick == UPS_FSR4FULL) && lv >= 0 && lv < F4_NVAR ? f4_var_tab[lv].name : "-",
                  have ? K.lw : 0u, have ? K.lh : 0u, have ? K.ow : 0u, have ? K.oh : 0u, mode,
                  __atomic_load_n(&g_f4fg_on, __ATOMIC_ACQUIRE) ? 1 : 0, (unsigned)g_gens, fps, cms, tms,

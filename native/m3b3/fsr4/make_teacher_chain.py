@@ -50,7 +50,11 @@ PAIRS = (('P5h_q', 2560, 1440, 1920, 1080, 2.0 / 3.0),
          # launch (upscale_live.inc). As P5h_4: all of the 4K grid
          ('P5h_460', 3840, 2160, 2240, 1260, 1.0),
          ('P5h_455', 3840, 2160, 2112, 1188, 1.0),
-         ('P5h_452', 3840, 2160, 1984, 1116, 1.0))
+         ('P5h_452', 3840, 2160, 1984, 1116, 1.0),
+         # F4m: render = output 1440p, FSR4 as native AA (QUALITY 1440P launch, Render 1440P). The same kernels and
+         # grids as P5h_q: the grid share follows the OUTPUT size (2/3 of 4K), not the ratio. FSR4's own Native AA
+         # model (fsr4_model_v07_i8_native) is not used: BASE stays the quality model, as for every pair
+         ('P5h_n', 2560, 1440, 2560, 1440, 2.0 / 3.0))
 
 
 def post_keep_alpha(post, out):

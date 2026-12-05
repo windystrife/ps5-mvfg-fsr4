@@ -145,11 +145,17 @@ struct f4_variant
 };
 #include "fsr4_f4_data.h"
 static_assert(F4_MAXK <= F4_KMAX, "fsr4_f4_data.h: a chain with more kernels than F4_KMAX");
-/* F4g: the student (FSR4) was trained for 1.333x-2.0x; a chain of it above 2.0x (720p into 4K, 3.0x) runs, outside
- * that range - the logs and the menu's pairs line say so. FSR4 FULL is FSR4's own model: 3.0x is its Ultra Performance */
+/* F4g: the student (FSR4) was trained for 1.333x-2.0x; a chain of it above 2.0x (720p into 4K, 3.0x) or at 1.0x (F4m,
+ * native AA) runs, outside that range - the logs and the menu's pairs line say so. FSR4 FULL is FSR4's own model: 3.0x is its Ultra Performance */
+/* F4m: render = output - FSR4 as native AA (the game's TAA does not upscale there; QUALITY 1440P + Render 1440P) */
+static inline bool f4_native(const f4_variant &V)
+{
+    return V.lw == V.ow && V.lh == V.oh;
+}
+/* F4m: also 1.0x (native AA) is outside the student's trained range */
 static inline bool f4_untrained(const f4_variant &V)
 {
-    return V.family == 0 && V.oh > 2u * V.lh;
+    return V.family == 0 && (V.oh > 2u * V.lh || f4_native(V));
 }
 
 /* the four game images a block is built for, and the sizes the upscaler runs at */
@@ -217,6 +223,7 @@ static struct
     f4_key hk[4];
     uint64_t hk_call[4];
     bool said_key, said_barriers, said_first, said_profile, said_inflight;
+    bool said_native; /* F4m: the native AA key line (render = output), again after each game reset */
     bool rcas_ok, said_rcas; /* F4l: the RCAS pipeline (and this chain's sets for it) are there; its first block said */
     /* F4b: the memory reserved at module start (one block, every chain's images and buffers are cut from it) */
     VmaPool pool;
@@ -1430,7 +1437,9 @@ static bool f4_key_ok(const f4_key &K, const f4_variant &V)
         mv_desc_size(w[1], w[2], &dw, &dh);
         ok = ((w[1] >> 20) & 0x1ffu) == want_fmt[i] && dw == (i == 3 ? K.ow : K.lw) && dh == (i == 3 ? K.oh : K.lh);
     }
-    return ok && K.w[3][3] == 0x91b00facu && K.w[3][6] == 0u && K.w[3][7] == 0u;
+    /* F4m: at render = output the TAA could write in place - then its output is our colour input too: no block */
+    return ok && K.w[3][3] == 0x91b00facu && K.w[3][6] == 0u && K.w[3][7] == 0u &&
+           !(K.w[3][0] == K.w[0][0] && (K.w[3][1] & 0xffu) == (K.w[0][1] & 0xffu));
 }
 /* the descriptors the apply call `target` will most likely bring: the last ones, or - if the game alternates between
  * two sets of images - the ones of two calls before */
@@ -1689,28 +1698,36 @@ static const char *f4_pairs_text(int family, uint32_t out_h)
         return text[f][o];
     const uint32_t oh = o ? 2160u : 1440u;
     char t[96];
-    int n = snprintf(t, sizeof(t), "%s:", f ? "FSR 4.1.2" : "FSR4-SOLIZ LITE"); /* the menu's names (MD_UPS_NAMES) */
-    uint32_t last_lh = 0;
-    bool star = false;
-    for (int k = 0; k < F4_NVAR && n < (int)sizeof(t) - 48; k++)
+    /* F4m: the native AA pair (render = output) only while the line still fits the help's width (before the bring-up
+     * every height is listed: 720/1080/1116/1188/1260/1440*p is 1079 px of the 848) */
+    for (int skip_native = 0; skip_native < 2; skip_native++)
     {
-        uint32_t lh = UINT32_MAX;
-        int at = -1;
-        for (int v = 0; v < F4_NVAR; v++)
-            if (f4_var_tab[v].family == f && f4_var_tab[v].oh == oh && f4_var_tab[v].lh > last_lh && f4_var_tab[v].lh < lh &&
-                f4_pair_reachable(f4_var_tab[v].lh)) /* F4j: only what this launch can reach (the text's width) */
-                lh = f4_var_tab[v].lh, at = v;
-        if (lh == UINT32_MAX)
+        int n = snprintf(t, sizeof(t), "%s:", f ? "FSR 4.1.2" : "FSR4-SOLIZ LITE"); /* the menu's names (MD_UPS_NAMES) */
+        uint32_t last_lh = 0;
+        bool star = false;
+        for (int k = 0; k < F4_NVAR && n < (int)sizeof(t) - 48; k++)
+        {
+            uint32_t lh = UINT32_MAX;
+            int at = -1;
+            for (int v = 0; v < F4_NVAR; v++)
+                if (f4_var_tab[v].family == f && f4_var_tab[v].oh == oh && f4_var_tab[v].lh > last_lh &&
+                    f4_var_tab[v].lh < lh && (!skip_native || !f4_native(f4_var_tab[v])) &&
+                    f4_pair_reachable(f4_var_tab[v].lh)) /* F4j: only what this launch can reach (the text's width) */
+                    lh = f4_var_tab[v].lh, at = v;
+            if (lh == UINT32_MAX)
+                break;
+            const bool un = f4_untrained(f4_var_tab[at]); /* "720*" into 4K: above the student's 2.0x; "1440*": 1.0x */
+            star = star || un;
+            n += snprintf(t + n, sizeof(t) - (size_t)n, "%s%u%s", last_lh ? "/" : " ", lh, un ? "*" : "");
+            last_lh = lh;
+        }
+        if (!last_lh)
+            snprintf(t + n, sizeof(t) - (size_t)n, " no chain into %s.", o ? "4K" : "1440p");
+        else
+            snprintf(t + n, sizeof(t) - (size_t)n, "p → %s.%s", o ? "4K" : "1440p", star ? " *untrained ratio." : "");
+        if (md_text_w(MF_HELP, t, 0.f) <= (float)(MD_W - 2 * MD_L))
             break;
-        const bool un = f4_untrained(f4_var_tab[at]); /* "720*": above the student's trained 2.0x */
-        star = star || un;
-        n += snprintf(t + n, sizeof(t) - (size_t)n, "%s%u%s", last_lh ? "/" : " ", lh, un ? "*" : "");
-        last_lh = lh;
     }
-    if (!last_lh)
-        snprintf(t + n, sizeof(t) - (size_t)n, " no chain into %s.", o ? "4K" : "1440p");
-    else
-        snprintf(t + n, sizeof(t) - (size_t)n, "p → %s.%s", o ? "4K" : "1440p", star ? " *untrained ratio." : "");
     memcpy(text[f][o], t, sizeof(t));
     if (__atomic_load_n(&g_ul_ready, __ATOMIC_ACQUIRE)) /* F4j: kept once the launch is known */
         __atomic_store_n(&done[f][o], 1, __ATOMIC_RELEASE);
@@ -1731,8 +1748,8 @@ static void f4_log_profile(const char *when, uint32_t lw, uint32_t lh, uint32_t 
      * game's upscaler then has the same size in and out, and there is no upscale step for FSR4 to replace */
     const char *const hint =
         !(lw == ow && lh == oh) ? ""
-        : lw == 2560u ? " (render = output: nothing to upscale yet; GAME TAA / FSR4 with the Render row below 1440P, "
-                        "or Output 4K)"
+        : lw == 2560u ? " (render = output: FSR4 / FSR4 FULL run as native AA (F4m); GAME TAA is the game's plain "
+                        "TAA)"
                       : " (render = output at launch: pick GAME TAA / FSR4 - the Output row raises the post chain to "
                         "1440p or 4K through the game's reset (F4j), or Game patches: Launch upscale TO 1440P for no "
                         "reset)";
@@ -2047,7 +2064,7 @@ static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
         if (fd >= 0)
             close(fd);
     }
-    F4L("F4b (FSR4 fork) F4i F4j F4k F4l: module start; student weights: %s; teacher: %s\n", F4_WEIGHTS, F4_TEACHER);
+    F4L("F4b (FSR4 fork) F4i F4j F4k F4l F4m: module start; student weights: %s; teacher: %s\n", F4_WEIGHTS, F4_TEACHER);
 #if G6_FSR4_FG
     /* F4i: Frame gen asked at launch - FSR4 keeps its 1440p-output pairs only and the Output row stays at 1440P, so
      * that memory goes to MOTION (f4fg_build, after the reservation) */
@@ -2087,12 +2104,14 @@ static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
             const bool fg_out = false;
 #endif
             g_f4.left_out[v] = over || fg_out;
-            F4L("  chain %-8s (%s, %s): %d kernels, needs %.1f MiB%s%s\n", V.name, V.family ? "FSR4 FULL" : "FSR4", V.what, V.nk,
-                (double)one[v] / 1048576.0,
+            F4L("  chain %-8s (%s, %s): %d kernels, needs %.1f MiB%s%s%s\n", V.name, V.family ? "FSR4 FULL" : "FSR4", V.what,
+                V.nk, (double)one[v] / 1048576.0,
                 over     ? " - LEFT OUT: over the 400 MiB the reservation may take"
                 : fg_out ? " - LEFT OUT: Frame gen is on (F4i), its memory is MOTION's"
                          : "",
-                f4_untrained(V) ? " - outside the student's trained range (1.333x-2.0x)" : "");
+                f4_untrained(V) ? " - outside the student's trained range (1.333x-2.0x)" : "",
+                f4_native(V) && V.family == 1 ? " - native AA with FSR4's QUALITY model (its Native AA model is not embedded)"
+                                              : "");
             if (!g_f4.left_out[v])
                 need = one[v] > need ? one[v] : need;
             if (!over)
@@ -2213,6 +2232,7 @@ static void f4_poll(void)
     if (rd != resets_seen && g_f4.deferred)
     {
         resets_seen = rd;
+        g_f4.said_native = false; /* F4m: the native AA key line again at the new sizes */
         f4_mem_report("F4j: after a game reset", 0, true);
         if (mv_plausible(MV_OBJ_FALLBACK))
             f4_log_profile("F4j: after a game reset", ul_ld32(MV_OBJ_FALLBACK, 0x44), ul_ld32(MV_OBJ_FALLBACK, 0x48),
@@ -2243,6 +2263,42 @@ static void f4_tick(void)
     {
         g_f4.said_profile = true;
         f4_log_profile("the first upscaler call", K.lw, K.lh, K.ow, K.oh);
+    }
+    if (have && K.lw == K.ow && K.lh == K.oh && __atomic_load_n(&g_ul_on, __ATOMIC_ACQUIRE) && !g_f4.said_native)
+    {
+        /* F4m: what the game's plain TAA brings at render = output - the shape FSR4 needs, on the first run */
+        g_f4.said_native = true;
+        uint32_t sz[4][2] = {};
+        for (int i = 0; i < 4; i++)
+            if (K.w[i][0] != 0u && (K.w[i][1] | K.w[i][2]) != 0u)
+                mv_desc_size(K.w[i][1], K.w[i][2], &sz[i][0], &sz[i][1]);
+        float jx = 0.0f, jy = 0.0f;
+        uint32_t jmod = 0;
+        if (mv_plausible(MV_OBJ_FALLBACK))
+        {
+            const uint32_t jb[2] = {ul_ld32(MV_OBJ_FALLBACK, 0xf8), ul_ld32(MV_OBJ_FALLBACK, 0xfc)};
+            memcpy(&jx, &jb[0], 4);
+            memcpy(&jy, &jb[1], 4);
+            jmod = ul_ld32(MV_OBJ_FALLBACK, 0x1c0);
+        }
+        int nv = -1;
+        for (int v = 0; v < F4_NVAR && nv < 0; v++)
+            if (f4_native(f4_var_tab[v]) && f4_var_tab[v].lw == K.lw && f4_var_tab[v].lh == K.lh)
+                nv = v;
+        const bool same = K.w[3][0] == K.w[0][0] && (K.w[3][1] & 0xffu) == (K.w[0][1] & 0xffu);
+        char s[512];
+        snprintf(s, sizeof(s),
+                 "F4m: native AA key (render = output %ux%u): colour fmt %u %ux%u | depth fmt %u %ux%u | motion fmt %u "
+                 "%ux%u | TAA out fmt %u %ux%u, word 3 %08x, words 6/7 %08x %08x, %s | jitter %+.5f %+.5f, phase mod %u | "
+                 "chains: FSR4 %s, FSR4 FULL %s -> key %s",
+                 K.lw, K.lh, (K.w[0][1] >> 20) & 0x1ffu, sz[0][0], sz[0][1], (K.w[1][1] >> 20) & 0x1ffu, sz[1][0],
+                 sz[1][1], (K.w[2][1] >> 20) & 0x1ffu, sz[2][0], sz[2][1], (K.w[3][1] >> 20) & 0x1ffu, sz[3][0],
+                 sz[3][1], K.w[3][3], K.w[3][6], K.w[3][7], same ? "THE SAME image as colour" : "another image than colour",
+                 (double)jx, (double)jy, jmod, f4_has_pair(0, K.lw, K.lh, K.ow, K.oh) ? "yes" : "NO",
+                 f4_has_pair(1, K.lw, K.lh, K.ow, K.oh) ? "yes" : "NO",
+                 nv < 0 ? "- (no 1:1 chain)" : f4_key_ok(K, f4_var_tab[nv]) ? "OK" : "REFUSED");
+        F4L("%s\n", s);
+        flog("/data/ps5-framegen-logs/ps5-worker.txt", "fsr4 %s\n", s);
     }
     if (have && g_f4.hk_call[call & 3u] != call)
     {

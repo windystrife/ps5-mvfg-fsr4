@@ -9,7 +9,7 @@ and the descriptors), and identical SPIR-V is embedded once. Plus the exposure k
 
 usage: python3 -I gen_f4_h.py <student dir> <teacher dir> <exposure spv dir> <out .h>
   <student dir>: m3/make_student_chain.py <dir> runs/s3_t7/best.pt --res
-                 stuq,stu4,stu4q,stu60,stu55,stu52,stu33,stu4u --nf 1 --keep-alpha  (jobs.txt, spv/, in/w_*.bin)
+                 stuq,stu4,stu4q,stu60,stu55,stu52,stu33,stu4u,stu460,stu455,stu452,stun --nf 1 --keep-alpha  (jobs.txt, spv/, in/w_*.bin)
   <teacher dir>: fsr4/make_teacher_chain.py <dir> --keep-alpha                                    (the same three)
   --keep-alpha (F4e): each chain's last kernel keeps the alpha the game's TAA wrote into its output this frame (it
   stored 0 up to F4d); nothing here depends on it - the output image was a storage image before and still is.
@@ -39,7 +39,9 @@ CHAINS = ((0, "S3_stuq", "1080p -> 1440p", SK), (0, "S3_stu4", "1080p -> 2160p",
           # F4j: the launch render profiles -> 4K (the live Output row opens at every launch, upscale_live.inc)
           (0, "S3_stu460", "1260p -> 2160p", SK), (0, "S3_stu455", "1188p -> 2160p", SK),
           (0, "S3_stu452", "1116p -> 2160p", SK),
-          (1, "P5h_460", "1260p -> 2160p", TK), (1, "P5h_455", "1188p -> 2160p", TK), (1, "P5h_452", "1116p -> 2160p", TK))
+          (1, "P5h_460", "1260p -> 2160p", TK), (1, "P5h_455", "1188p -> 2160p", TK), (1, "P5h_452", "1116p -> 2160p", TK),
+          # F4m: render = output 1440p - FSR4 as native AA (QUALITY 1440P launch, Render 1440P); same kernels as *_q
+          (0, "S3_stun", "1440p -> 1440p (native AA)", SK), (1, "P5h_n", "1440p -> 1440p (native AA)", TK))
 
 
 def die(msg):

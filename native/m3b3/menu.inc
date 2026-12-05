@@ -589,7 +589,17 @@ static void menu_ups_helps(int ups, bool greyed, const char **ups_help, const ch
     const int st = menu_ups_state();
     char now[96] = "";
     if (known && sz[0] == sz[2] && sz[1] == sz[3])
-        snprintf(now, sizeof(now), "Now: %ux%u, no upscaling.%s", sz[0], sz[1], st == 1 ? " Switching..." : "");
+    {
+#if G6_FSR4_F4
+        /* F4m: FSR4 / FSR 4.1.2 at render = output run as native AA when the table has the pair */
+        const bool naa = (ups == UPS_FSR4 || ups == UPS_FSR4FULL) &&
+                         f4_has_pair(ups == UPS_FSR4FULL ? 1 : 0, sz[0], sz[1], sz[2], sz[3]);
+#else
+        const bool naa = false;
+#endif
+        snprintf(now, sizeof(now), "Now: %ux%u, %s.%s", sz[0], sz[1], naa ? "native AA" : "no upscaling",
+                 st == 1 ? " Switching..." : "");
+    }
     else if (known)
         snprintf(now, sizeof(now), "Now: %ux%u → %ux%u.%s", sz[0], sz[1], sz[2], sz[3],
                  st == 1 ? " Switching..." : "");
