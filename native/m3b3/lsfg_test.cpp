@@ -265,6 +265,8 @@ static volatile bool g_f4fg_on = false;
 #define F4N_Y_DONE 3     /* the 4K pairs are back (the store given, or Frame gen asked but not built) */
 #define F4N_Y_WAITK 4    /* F4q (was FAILED, final): the store was given, the kernel is short of F4Q_RESET_NEED for the
                           * game's reset - looked at again every poll, DONE once it has it */
+#define F4N_Y_BOTH 5     /* F4q 4.4: the diet store fits beside FSR4 with its 4K pairs - the Output row is open and MOTION
+                          * runs at 1440P and at 4K; nothing is given way */
 #endif
 static volatile int g_f4n_yield = F4N_Y_NO;
 static volatile bool g_f4n_gave = false; /* F4n: MOTION stopped for Output 4K this session (the menu's Frame gen help) */
@@ -286,6 +288,15 @@ static volatile uint32_t g_f4q_shape_now = 0, g_f4q_shape_nd = 2;
 static volatile uint64_t g_f4q_shape_tsc = 0;
 static volatile uint32_t g_f4q_fg_hold = 0;
 static volatile bool g_f4q_focus_insert = false, g_f4q_focus_fg = false; /* the test switches (6.5) */
+/* F4q 5 (THIET-KE-F4Q 5, F4P 2.1-2.3): the diet store - MOTION's previous frame in one image P (the current one through a
+ * raw view on the game's display buffer: mvfg.inc), one output image, one pyramid. Decided at module start (fsr4_f4.inc
+ * f4_defer) before FSR4's reservation and f4fg_build; g_f4q_gsrc / g_f4q_prev_ok are the frame worker's, set right
+ * before it records a block (mvfg_record reads them); g_f4q_pseq[seq % 3] = seq once the block of seq recorded the copy
+ * of the game's frame into P (the worker writes, the present thread reads) */
+static bool g_f4q_diet = false;
+static uintptr_t g_f4q_gsrc = 0;
+static bool g_f4q_prev_ok = false;
+static uint64_t g_f4q_pseq[3] = {~0ull, ~0ull, ~0ull};
 /* F4j: UNLOCK FG 120HZ (Mode 60 -> 120 with MOTION beside FSR4, the base below 60): the generated frame's phase follows
  * the real frame rate - t = 1 - vblank / (EMA of the game's flip intervals), 0.5 .. 0.75 - because it is shown one
  * vblank before the next real frame, not halfway. Set by poll_live_switches (adapt), measured by flip_hook

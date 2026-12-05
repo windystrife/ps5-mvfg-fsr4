@@ -52,7 +52,8 @@ static uint32_t g_menu_values_applied = 0;
 #if G6_FSR4_F4
 /* F4k (fsr4/fsr4_f4k.inc): the action rows' presses, and each row's last result as its help ("Last: ...") */
 static volatile uint32_t g_f4k_req = 0, g_f4k_req_fg = 0, g_f4k_last_seq = 0;
-static char g_f4k_last[2][160] = {"", ""};
+static volatile uint32_t g_f4r_kit_req = 0; /* F4r: the render-switch test's presses */
+static char g_f4k_last[3][160] = {"", "", ""}; /* the rows' last results: comparison, frame gen set, render-switch test */
 #endif
 static bool g_menu_was_open = false;
 static uint64_t g_menu_orig_pad = 0;
@@ -711,6 +712,7 @@ static void menu_refresh(void)
 #if G6_FSR4_F4
     s.f4k_help = g_f4k_last[0][0] ? g_f4k_last[0] : nullptr; /* F4k */
     s.f4k_fg_help = g_f4k_last[1][0] ? g_f4k_last[1] : nullptr;
+    s.f4r_help = g_f4k_last[2][0] ? g_f4k_last[2] : nullptr; /* F4r */
     s.rcas_f4 = g_ival[IT_UPSCALER] == UPS_FSR4 || g_ival[IT_UPSCALER] == UPS_FSR4FULL; /* F4l */
 #endif
     md_build_pages(s);
@@ -1328,6 +1330,8 @@ static void menu_input(uint32_t b, uint64_t now)
             __atomic_add_fetch(&g_f4k_req, 1u, __ATOMIC_RELEASE); /* the worker shoots (fsr4/fsr4_f4k.inc) */
         else if (id == IT_F4K_FG && (pressed & MB_CROSS) && !items[s].greyed)
             __atomic_add_fetch(&g_f4k_req_fg, 1u, __ATOMIC_RELEASE);
+        else if (id == IT_F4R_KIT && (pressed & MB_CROSS) && !items[s].greyed) /* F4r */
+            __atomic_add_fetch(&g_f4r_kit_req, 1u, __ATOMIC_RELEASE);
 #endif
         return;
     }

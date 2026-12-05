@@ -234,6 +234,33 @@ static struct
 
 static f4_slot g_f4_slots[F4_RING];
 static volatile int g_f4_flag = 0;      /* the worker's poll: 0 no FSR4, 1 FSR4 (the student), 2 FSR4 FULL (the teacher) */
+/* F4r (THIET-KE-F4R P3): a test factor on the motion's scale in the UBO (floats 8-9, 1/LW and 1/LH), per mille:
+ * 1000 as before (the default, bit for bit); /data/ps5-fg-fsr4-mvk holds a number, clamped to -2000..2000. The kit's
+ * render-switch set forces its own (g_f4r_mvk_force, F4R_MVK_NONE: not forced) */
+#define F4R_MVK_FILE "/data/ps5-fg-fsr4-mvk"
+#define F4R_MVK_NONE (-100000)
+static volatile int g_f4r_mvk = 1000, g_f4r_mvk_force = F4R_MVK_NONE;
+static inline int f4r_mvk_now(void)
+{
+    const int f = __atomic_load_n(&g_f4r_mvk_force, __ATOMIC_ACQUIRE);
+    return f != F4R_MVK_NONE ? f : __atomic_load_n(&g_f4r_mvk, __ATOMIC_ACQUIRE);
+}
+/* a small number in a file (def: no file, or nothing readable in it) */
+static int f4r_read_int(const char *path, int def)
+{
+    const int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return def;
+    char t[24];
+    const ssize_t n = read(fd, t, sizeof(t) - 1u);
+    close(fd);
+    if (n <= 0)
+        return def;
+    t[n] = 0;
+    char *e = nullptr;
+    const long v = strtol(t, &e, 10);
+    return e == t ? def : v < -2000 ? -2000 : v > 2000 ? 2000 : (int)v;
+}
 static volatile int g_f4_jitmode = 0;   /* F4d: 0 both negated (default), 1 as the game holds it, 2 x negated, 3 y negated */
 static const char *const k_f4_jitname[4] = {"BOTH FLIPPED (the default)", "GAME: as the game holds it", "X FLIPPED",
                                             "Y FLIPPED"};
@@ -411,6 +438,53 @@ static struct
     uint64_t call;
     uint32_t w[F4_DUMP_WORDS];
 } g_f4_dump;
+/* F4r (THIET-KE-F4R P4): at one jitter phase (the counter after the apply, modulo its cycle, = 3), the first time a
+ * chain is live and at the first such apply after each reset of the game's: the upscaler object +0x40..+0x1ff, the
+ * apply's 22 inputs, the TAA's 208-byte constants (the source of the range's first DMA_DATA, when readable). The
+ * render thread fills it between two moves of g_f4r_seq (odd while written); the status thread writes it out, and
+ * the words that differ from the first one when the sizes are the same (the clean state against a broken one) */
+#define F4R_OBJ_WORDS 112u
+#define F4R_CB_WORDS 52u
+struct f4r_dump
+{
+    uint64_t gen, call, cb_src; /* gen: the slot-10 calls inside resets at the capture */
+    uint32_t lw, lh, ow, oh, cnt, cyc, cb_ok, cb_ctl, cb_bytes, ndma;
+    uint32_t obj[F4R_OBJ_WORDS];
+    uint64_t in[22];
+    uint32_t cb[F4R_CB_WORDS];
+};
+static volatile uint32_t g_f4r_seq = 0;
+static f4r_dump g_f4r_dump;
+static uint64_t g_f4r_gen_done = ~0ull; /* the render thread's: the reset generation last dumped */
+static void f4r_capture(uint64_t b, uint64_t gen, uint64_t call, const f4_key &K, bool walked, uint32_t cnt, uint32_t cyc)
+{
+    const uint32_t sq = g_f4r_seq;
+    __atomic_store_n(&g_f4r_seq, sq + 1u, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    f4r_dump &d = g_f4r_dump;
+    d.gen = gen;
+    d.call = call;
+    d.lw = K.lw, d.lh = K.lh, d.ow = K.ow, d.oh = K.oh, d.cnt = cnt, d.cyc = cyc;
+    for (uint32_t i = 0; i < F4R_OBJ_WORDS; i++)
+        d.obj[i] = ul_ld32(b, 0x40u + 4u * (uint64_t)i);
+    memcpy(d.in, g_mv_in, sizeof(d.in));
+    d.cb_src = 0, d.cb_ok = 0, d.cb_ctl = 0, d.cb_bytes = 0, d.ndma = walked ? g_f4_walk.ndma : 0u;
+    memset(d.cb, 0, sizeof(d.cb));
+    if (walked && g_f4_walk.ndma != 0u)
+    {
+        d.cb_ctl = g_f4_walk.dma_ctl;
+        d.cb_src = g_f4_walk.dma_src;
+        d.cb_bytes = g_f4_walk.dma_bytes;
+        const uint32_t sm = f4pm_dma_src(d.cb_ctl); /* 0 an address, 3 an address via L2; 1 GDS, 2 immediate data */
+        if ((sm == 0u || sm == 3u) && mv_plausible(d.cb_src) && dcbp_readable(d.cb_src, F4R_CB_WORDS * 4u))
+        {
+            memcpy(d.cb, (const void *)(uintptr_t)d.cb_src, F4R_CB_WORDS * 4u);
+            d.cb_ok = 1u;
+        }
+    }
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&g_f4r_seq, sq + 2u, __ATOMIC_RELEASE);
+}
 /* F4h: the first frame SKIP patched - its waits, for the log (the render thread writes, then `set`) */
 static struct
 {
@@ -679,6 +753,16 @@ static void f4_apply_after(uint64_t a, uint64_t b, bool inputs_ok, bool cut)
             g_f4_cen_left--;
         }
     }
+    {
+        /* F4r (P4): the dump, at the phase where the jitter is (0, 0), once a chain is live and after each reset */
+        const uint64_t gen = __atomic_load_n(&g_ul_s10_reset_calls, __ATOMIC_ACQUIRE);
+        const uint32_t cyc = ul_ld32(b, 0x1c0), cnt = ul_ld32(b, 0x1c8);
+        if (gen != g_f4r_gen_done && cyc != 0u && cyc <= 64u && cnt % cyc == 3u % cyc)
+        {
+            g_f4r_gen_done = gen;
+            f4r_capture(b, gen, call, K, here, cnt, cyc);
+        }
+    }
     /* the next block, if it was built for exactly these images and sizes; one built for others is dropped */
     f4_slot *s = nullptr;
     uint64_t use = 0;
@@ -753,8 +837,9 @@ static void f4_apply_after(uint64_t a, uint64_t b, bool inputs_ok, bool cut)
         }
         const float OW = (float)K.ow, OH = (float)K.oh, LW = (float)K.lw, LH = (float)K.lh;
         const float sx = OW / LW, sy = OH / LH;
+        const float mk = (float)f4r_mvk_now() / 1000.0f; /* F4r P3: 1 unless the test asks (x 1.0f: the same bits) */
         const float u16[16] = {1.0f / OW, 1.0f / OH, sx, sy, 1.0f / sx, 1.0f / sy, jxu, jyu,
-                               1.0f / LW, 1.0f / LH, OW, OH, LW, LH, 0.0f, 0.0f};
+                               (1.0f / LW) * mk, (1.0f / LH) * mk, OW, OH, LW, LH, 0.0f, 0.0f};
         uint8_t *const u = (uint8_t *)s->ubo;
         /* F4e: did the GPU raise the reset of the block that used this UBO before (f4_exp.comp writes word 18)?
          * Only when that block has run to its end - the marker, written by the last packet of a block, is at it or
@@ -2037,6 +2122,91 @@ static void f4fg_refuse(const char *fmt, ...)
     F4L("F4i: Frame gen NOT built: %s - real frames only this session (FSR4 as F4h)\n", s);
     flog("/data/ps5-framegen-logs/ps5-worker.txt", "fsr4 F4i: Frame gen NOT built: %s\n", s);
 }
+/* the Frame gen pool as the driver sizes it, everything in the order the store and mvfg_init make it: F4i's store (frame
+ * ring 3 + outputs 2) and MOTION with two pyramids, or F4q's diet store (P - a storage image too - + one output) and one
+ * pyramid. 0 when the driver refused a throw-away image or buffer */
+static uint64_t f4fg_size(VkDevice device, VmaAllocator allocator, bool diet, uint64_t *store_out, uint64_t *motion_out)
+{
+    VmaAllocatorInfo vai = {};
+    vmaGetAllocatorInfo(allocator, &vai);
+    VkPhysicalDeviceProperties pp = {};
+    vkGetPhysicalDeviceProperties(vai.physicalDevice, &pp);
+    const uint64_t gran = pp.limits.bufferImageGranularity ? pp.limits.bufferImageGranularity : 1u;
+    const VkImageUsageFlags ring_use = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                       (diet ? VK_IMAGE_USAGE_STORAGE_BIT : 0u); /* patch_lsfg_store.py */
+    const VkImageUsageFlags out_use = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    const VkImageUsageFlags fg_use = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT; /* mvfg.inc fg_image */
+    uint64_t at = 0;
+    bool ok = true;
+    for (int i = 0; i < (diet ? 1 : 3) && ok; i++)
+        ok = f4fg_place_image(device, LSFG_W, LSFG_H, LSFG_FORMAT, ring_use, gran, &at);
+    for (int i = 0; i < (diet ? 1 : 2) && ok; i++)
+        ok = f4fg_place_image(device, LSFG_W, LSFG_H, VK_FORMAT_R8G8B8A8_UNORM, out_use, gran, &at);
+    const uint64_t store_bytes = at;
+    const uint64_t rn = (uint64_t)FG_RW * FG_RH;
+    ok = ok && f4fg_place_buffer(device, rn * 8u * 3u, gran, &at) && f4fg_place_buffer(device, rn * 4u * 2u, gran, &at) &&
+         f4fg_place_buffer(device, FG_TAGS_BYTES, gran, &at) && f4fg_place_buffer(device, FG_MASK_BYTES, gran, &at) &&
+         f4fg_place_image(device, FG_RW, FG_RH, VK_FORMAT_R16G16B16A16_SFLOAT, fg_use, gran, &at);
+    {
+        uint32_t lw = FG_RW, lh = FG_RH;
+        for (int l = 0; l <= FG_LEVELS && ok; l++)
+        {
+            if (l > 0)
+                lw = (lw + 1u) / 2u, lh = (lh + 1u) / 2u;
+            for (int h = 0; h < (diet ? 1 : 2) && ok; h++) /* F4q C0: the diet store's MOTION makes one pyramid */
+                ok = f4fg_place_image(device, lw, lh, VK_FORMAT_R16G16B16A16_SFLOAT, fg_use, gran, &at);
+        }
+    }
+    if (!ok)
+        return 0;
+    *store_out = store_bytes;
+    *motion_out = at - store_bytes;
+    return f4fg_align(at + F4FG_MARGIN, 2ull << 20);
+}
+
+/* F4q 2 (THIET-KE-F4Q 2): at module start, before FSR4's reservation - does the diet store fit beside FSR4 with its 4K
+ * pairs (all = that reservation)? The kernel's free sum K0 - all - pool >= F4FG_HEADROOM, and the largest block holds
+ * each; 8 MiB short is taken from FSR4's 16 MiB margin (rung 2: its largest chain still has 8 left). True: *take is
+ * FSR4's reservation. False (short, refused, or /data/ps5-fg-f4q-ring3): F4n's layout (168 + 296, the store given for 4K) */
+#define F4Q_RING3_FLAG "/data/ps5-fg-f4q-ring3"
+static bool f4q_diet_decide(VkDevice device, VmaAllocator allocator, uint64_t all, uint64_t *take)
+{
+    uint64_t store = 0, motion = 0;
+    const uint64_t pool = f4fg_size(device, allocator, true, &store, &motion);
+    uint64_t big = 0, sum = 0;
+    f4fg_free(&big, &sum);
+    const bool off = sw_on(F4Q_RING3_FLAG);
+    const uint64_t m8 = 8ull << 20;
+    const int64_t keep = (int64_t)sum - (int64_t)all - (int64_t)pool;
+    const char *v = "SHORT: Frame gen gives its store for 4K (F4n)";
+    bool ok = false;
+    *take = all;
+    if (off)
+        v = "OFF by " F4Q_RING3_FLAG ": Frame gen gives its store for 4K (F4n)";
+    else if (!pool)
+        v = "SHORT: the driver refused a throw-away image while sizing the diet store - F4n's layout";
+    else if (keep >= (int64_t)F4FG_HEADROOM && big >= all && big >= pool)
+    {
+        v = "BOTH: Output 4K and Frame gen together";
+        ok = true;
+    }
+    else if (keep + (int64_t)m8 >= (int64_t)F4FG_HEADROOM && all > m8 && big >= all - m8 && big >= pool)
+    {
+        *take = all - m8;
+        v = "BOTH (margin 8): FSR4's margin 16 -> 8 MiB, Output 4K and Frame gen together";
+        ok = true;
+    }
+    const int64_t kept = (int64_t)sum - (int64_t)*take - (int64_t)pool;
+    F4L("F4q: 4K with Frame gen: FSR4 %.1f + pool %.1f (store %.1f - previous frame 1 x %ux%u + output 1 x %ux%u; MOTION "
+        "%.1f, one pyramid) of the kernel's %.1f (largest block %.1f): the game keeps %.1f (%.0f wanted) - %s\n",
+        (double)*take / 1048576.0, (double)pool / 1048576.0, (double)store / 1048576.0, LSFG_W, LSFG_H, LSFG_W, LSFG_H,
+        (double)motion / 1048576.0, (double)sum / 1048576.0, (double)big / 1048576.0,
+        kept > 0 ? (double)kept / 1048576.0 : 0.0, (double)F4FG_HEADROOM / 1048576.0, v);
+    return ok;
+}
+
 /* module start, after FSR4's reservation (f4_defer): the FG pool, the store and MOTION - or nothing */
 static void f4fg_build(VkDevice device, VmaAllocator allocator)
 {
@@ -2064,59 +2234,34 @@ static void f4fg_build(VkDevice device, VmaAllocator allocator)
                     z[0], z[1], FG_RW, FG_RH);
         return;
     }
-    if (z[2] != 2560u || z[3] != 1440u)
+    const bool diet = g_f4q_diet; /* F4q: the diet store (f4_defer decided it before FSR4's reservation) */
+    if (!((z[2] == 2560u && z[3] == 1440u) || (diet && z[2] == 3840u && z[3] == 2160u)))
     {
-        f4fg_refuse("the game's upscaler outputs %u x %u, not the 1440p FSR4 runs at beside Frame gen", z[2], z[3]);
+        f4fg_refuse("the game's upscaler outputs %u x %u, not the 1440p FSR4 runs at beside Frame gen%s", z[2], z[3],
+                    diet ? " (or 4K with the diet store)" : "");
         return;
     }
     /* 2. the pool's size: everything the store and mvfg_init make, as the driver sizes it, in that order */
     VmaAllocatorInfo vai = {};
     vmaGetAllocatorInfo(allocator, &vai);
-    VkPhysicalDeviceProperties pp = {};
-    vkGetPhysicalDeviceProperties(vai.physicalDevice, &pp);
-    const uint64_t gran = pp.limits.bufferImageGranularity ? pp.limits.bufferImageGranularity : 1u;
-    const VkImageUsageFlags ring_use = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-                                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    const VkImageUsageFlags out_use = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    const VkImageUsageFlags fg_use = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT; /* mvfg.inc fg_image */
-    uint64_t at = 0;
-    bool ok = true;
-    for (int i = 0; i < 3 && ok; i++)
-        ok = f4fg_place_image(device, LSFG_W, LSFG_H, LSFG_FORMAT, ring_use, gran, &at);
-    for (int i = 0; i < 2 && ok; i++)
-        ok = f4fg_place_image(device, LSFG_W, LSFG_H, VK_FORMAT_R8G8B8A8_UNORM, out_use, gran, &at);
-    const uint64_t store_bytes = at;
-    g_f4fg_store_bytes = store_bytes; /* F4n */
-    const uint64_t rn = (uint64_t)FG_RW * FG_RH;
-    ok = ok && f4fg_place_buffer(device, rn * 8u * 3u, gran, &at) && f4fg_place_buffer(device, rn * 4u * 2u, gran, &at) &&
-         f4fg_place_buffer(device, FG_TAGS_BYTES, gran, &at) && f4fg_place_buffer(device, FG_MASK_BYTES, gran, &at) &&
-         f4fg_place_image(device, FG_RW, FG_RH, VK_FORMAT_R16G16B16A16_SFLOAT, fg_use, gran, &at);
-    {
-        uint32_t lw = FG_RW, lh = FG_RH;
-        for (int l = 0; l <= FG_LEVELS && ok; l++)
-        {
-            if (l > 0)
-                lw = (lw + 1u) / 2u, lh = (lh + 1u) / 2u;
-            for (int h = 0; h < 2 && ok; h++)
-                ok = f4fg_place_image(device, lw, lh, VK_FORMAT_R16G16B16A16_SFLOAT, fg_use, gran, &at);
-        }
-    }
-    if (!ok)
+    uint64_t store_bytes = 0, motion_bytes = 0;
+    const uint64_t need = f4fg_size(device, allocator, diet, &store_bytes, &motion_bytes);
+    if (!need)
     {
         f4fg_refuse("the driver refused a throw-away image or buffer while sizing the pool");
         return;
     }
-    const uint64_t need = f4fg_align(at + F4FG_MARGIN, 2ull << 20);
+    g_f4fg_store_bytes = store_bytes; /* F4n */
     g_f4fg_need = need;
     /* 3. the kernel must have it in one block, and the game keep F4FG_HEADROOM after it */
     uint64_t big = 0, sum = 0;
     f4fg_free(&big, &sum);
-    F4L("F4i: Frame gen pool: %.1f MiB (the store %.1f - frame ring 3 x %ux%u + outputs 2 x %ux%u; MOTION %.1f at its %ux%u "
-        "ring; + %.0f margin); the kernel has %.1f MiB in its largest block, %.1f MiB free in all; after the pool the game "
+    F4L("F4i: Frame gen pool: %.1f MiB (the store %.1f - %s %ux%u + outputs %d x %ux%u; MOTION %.1f at its %ux%u "
+        "ring%s; + %.0f margin); the kernel has %.1f MiB in its largest block, %.1f MiB free in all; after the pool the game "
         "would keep %.1f MiB (at least %.0f wanted)\n",
-        (double)need / 1048576.0, (double)store_bytes / 1048576.0, LSFG_W, LSFG_H, LSFG_W, LSFG_H,
-        (double)(at - store_bytes) / 1048576.0, FG_RW, FG_RH, (double)F4FG_MARGIN / 1048576.0, (double)big / 1048576.0,
+        (double)need / 1048576.0, (double)store_bytes / 1048576.0, diet ? "previous frame 1 x" : "frame ring 3 x", LSFG_W,
+        LSFG_H, diet ? 1 : 2, LSFG_W, LSFG_H, (double)motion_bytes / 1048576.0, FG_RW, FG_RH,
+        diet ? ", one pyramid (F4q diet)" : "", (double)F4FG_MARGIN / 1048576.0, (double)big / 1048576.0,
         (double)sum / 1048576.0, sum > need ? (double)(sum - need) / 1048576.0 : 0.0, (double)F4FG_HEADROOM / 1048576.0);
     {
         /* F4j: would 4K output fit beside Frame gen? FSR4 would reserve g_f4j_need_all (its 4K pairs kept) instead of
@@ -2160,7 +2305,8 @@ static void f4fg_build(VkDevice device, VmaAllocator allocator)
     g_alloc_pool = pool;
     lsfg::Backend *const b = new lsfg::Backend();
     std::string err;
-    bool store_ok = b->CreateStore(vai.physicalDevice, device, allocator, LSFG_W, LSFG_H, LSFG_FORMAT, err);
+    bool store_ok = b->CreateStore(vai.physicalDevice, device, allocator, LSFG_W, LSFG_H, LSFG_FORMAT, err, diet ? 1u : 3u,
+                                   diet ? 1u : 2u); /* F4q: the diet store - P + one output */
     if (store_ok)
     {
         /* the copy-out is a plain memcpy into the display buffers only when the output is tiled as they are (ps5vk:
@@ -2215,9 +2361,10 @@ static void f4fg_build(VkDevice device, VmaAllocator allocator)
     __atomic_store_n(&g_f4fg_on, true, __ATOMIC_RELEASE);
     F4L("F4i: Frame gen READY - MOTION x2 beside FSR4 (render up to %ux%u -> 4K display buffers): pool %.1f MiB, %.1f MiB "
         "of it used by %u allocations; one generated frame a real frame (Mode 30->60 / 60->120; none in 40->120 / "
-        "UNLOCKED / OFF)\n",
+        "UNLOCKED / OFF)%s\n",
         FG_RW, FG_RH, (double)need / 1048576.0, (double)st.statistics.allocationBytes / 1048576.0,
-        st.statistics.allocationCount);
+        st.statistics.allocationCount,
+        diet ? "; F4q diet store: the current frame read from the game's display buffer, the previous one in P" : "");
     flog("/data/ps5-framegen-logs/ps5-worker.txt", "fsr4 F4i: Frame gen READY (MOTION beside FSR4, pool %.1f MiB)\n",
          (double)need / 1048576.0);
     f4_mem_report("after F4i's Frame gen pool", 0, true);
@@ -2257,6 +2404,21 @@ static void f4n_pairs_back(void)
 /* module start, after f4fg_build and the FSR 3.1 dry run (f4_defer) */
 static void f4n_after_fg(VkDevice device, VmaAllocator allocator)
 {
+    if (g_f4q_diet)
+    {
+        /* F4q 4.4: FSR4 reserved its 4K pairs beside the diet store - nothing to give way: the Output row is open, with
+         * Frame gen (BOTH) or without it (it was not built: DONE, as F4n's case (b)) */
+        const bool on = __atomic_load_n(&g_f4fg_on, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&g_f4n_yield, on ? F4N_Y_BOTH : F4N_Y_DONE, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&g_ul_out_ok, __atomic_load_n(&g_ul_out_can, __ATOMIC_SEQ_CST), __ATOMIC_SEQ_CST);
+        F4L("F4q: %s - FSR4's reservation %.1f MiB holds its 4K pairs\n",
+            on ? "BOTH: the Output row is open and Frame gen runs at 1440P and at 4K (the diet store)"
+               : "the diet store was not built: the Output row is open, real frames only",
+            (double)g_f4.pool_bytes / 1048576.0);
+        flog("/data/ps5-framegen-logs/ps5-worker.txt", "fsr4 F4q: %s\n",
+             on ? "BOTH: Output open, Frame gen at 1440P and 4K" : "diet store not built: Output open, real frames");
+        return;
+    }
     if (g_f4n_rest == 0)
         return; /* no 4K pair in this build's table */
     if (__atomic_load_n(&g_f4fg_on, __ATOMIC_ACQUIRE))
@@ -2493,6 +2655,56 @@ static void f4q_shape_poll(void)
     }
 }
 
+/* F4q 4.3: Frame gen held through the game's resets (bit 1 of g_f4q_fg_hold) - from the poll that sees one wanted or run
+ * until 30 real frames after the last one ran, 15 s at the most (a reset the game does not take holds it no longer; the
+ * same request does not hold it again). The frames in between go out real (direct_frame); generated frames come back
+ * through the worker's restart (MOTION's history over, loop_label_inline.inc) and mvfg_poll looks for the UI layer again */
+static void f4q_reset_hold(void)
+{
+    static bool s_init = false, s_expired = false;
+    static uint32_t s_resets = 0;
+    static uint64_t s_t0 = 0, s_seq0 = 0;
+    const uint32_t rs = __atomic_load_n(&g_ul_resets_done, __ATOMIC_ACQUIRE);
+    if (!s_init)
+    {
+        s_init = true;
+        s_resets = rs;
+    }
+    const bool ran = rs != s_resets;
+    s_resets = rs;
+    const bool wanted = __atomic_load_n(&g_ul_ready, __ATOMIC_ACQUIRE) && __atomic_load_n(&g_ul_on, __ATOMIC_ACQUIRE) &&
+                        __atomic_load_n(&g_ul_mode, __ATOMIC_ACQUIRE) != g_ul_applied;
+    if (!wanted)
+        s_expired = false;
+    const uint64_t seq = __atomic_load_n(&g_flip_seq, __ATOMIC_ACQUIRE);
+    const uint32_t hold = __atomic_load_n(&g_f4q_fg_hold, __ATOMIC_ACQUIRE);
+    const bool fg = __atomic_load_n(&g_f4fg_on, __ATOMIC_ACQUIRE);
+    if ((wanted && !s_expired) || ran)
+    {
+        s_seq0 = seq;
+        if (!(hold & 1u))
+        {
+            s_t0 = tsc();
+            __atomic_or_fetch(&g_f4q_fg_hold, 1u, __ATOMIC_ACQ_REL);
+            if (fg)
+                F4L("F4q: Frame gen held through the game's reset (%s; real frames only)\n",
+                    ran ? "it ran" : "asked");
+        }
+        return;
+    }
+    if (!(hold & 1u))
+        return;
+    const bool late = TSC_NS(s_t0, tsc()) >= 15000000000ull;
+    if (seq - s_seq0 >= 30u || late)
+    {
+        __atomic_and_fetch(&g_f4q_fg_hold, ~1u, __ATOMIC_ACQ_REL);
+        s_expired = late && wanted;
+        if (fg)
+            F4L("F4q: Frame gen back after the reset (%s; MOTION's history starts over)\n",
+                late ? "15 s: the reset did not come" : "30 real frames since it ran");
+    }
+}
+
 /* twice a second (f4_poll, the frame worker: the same thread that records MOTION's frames) */
 static void f4q_poll(void)
 {
@@ -2500,8 +2712,9 @@ static void f4q_poll(void)
     static uint64_t s_step_t0 = 0, s_step_k0 = 0;
     static uint32_t s_step_resets = 0, s_step3_said = ~0u;
     f4q_shape_poll();
+    f4q_reset_hold();
     int y = __atomic_load_n(&g_f4n_yield, __ATOMIC_SEQ_CST);
-    if (y == F4N_Y_DONE)
+    if (y == F4N_Y_DONE || y == F4N_Y_BOTH)
     {
         /* ul_install may have come after (it reads g_f4n_yield too); a cheap repeat either way */
         if (__atomic_load_n(&g_ul_out_can, __ATOMIC_SEQ_CST) && !__atomic_load_n(&g_ul_out_ok, __ATOMIC_SEQ_CST))
@@ -3146,9 +3359,9 @@ static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
     if (g_f4fg_asked)
     {
         __atomic_store_n(&g_ul_out_ok, false, __ATOMIC_RELEASE);
-        F4L("F4i: Frame gen ON at launch (" F4FG_FLAG "): FSR4's 4K-output pairs are left out of its reservation and "
-            "the Output row starts at 1440P; picking 4K stops MOTION for this session and gives its store to those pairs "
-            "(F4n)\n");
+        F4L("F4i: Frame gen ON at launch (" F4FG_FLAG "): with the diet store beside FSR4's 4K pairs if the kernel has "
+            "both (F4q, the line below); else FSR4's 4K-output pairs are left out of its reservation and the Output row "
+            "starts at 1440P - picking 4K stops MOTION for this session and gives its store to those pairs (F4n)\n");
     }
     else
         F4L("F4i: Frame gen OFF at launch (the menu's Frame gen row, then restart the game): real frames only\n");
@@ -3166,6 +3379,29 @@ static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
         const uint64_t margin = 16ull << 20, cap = 400ull << 20;
         uint64_t one[F4_NVAR], need = 0, need_all = 0; /* F4j: need_all = the block with the 4K pairs kept too */
         uint64_t need_1440 = 0;                        /* F4m: the block with the 1440p-output pairs only */
+#if G6_FSR4_FG
+        /* F4q 2: Frame gen asked - the diet store beside FSR4 WITH its 4K pairs, if the kernel has both (decided here,
+         * before anything is reserved); else F4n's layout below (the 4K pairs left out, given back when 4K is picked) */
+        uint64_t diet_take = 0;
+        if (g_f4fg_asked)
+        {
+            uint64_t all = 0;
+            for (int v = 0; v < F4_NVAR; v++)
+            {
+                const f4_variant &V = f4_var_tab[v];
+                uint64_t o = (uint64_t)V.ow * V.oh * (8u + 8u + 4u) + V.scratch;
+                for (int i = 0; i < F4_NW; i++)
+                    if (f4_w_used(V, i))
+                        o += f4_w_tab[i].bytes + 0x10000u;
+                const bool over = V.family == 1 && ((o + margin + 0x1fffffull) & ~0x1fffffull) > cap;
+                if (!over && o > all)
+                    all = o;
+            }
+            all = (all + margin + 0x1fffffull) & ~0x1fffffull;
+            g_f4q_diet = f4q_diet_decide(device, allocator, all, &diet_take);
+        }
+        const bool fg_holds_4k = g_f4fg_asked && !g_f4q_diet;
+#endif
         for (int v = 0; v < F4_NVAR; v++)
         {
             const f4_variant &V = f4_var_tab[v];
@@ -3175,7 +3411,7 @@ static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
                     one[v] += f4_w_tab[i].bytes + 0x10000u;
             const bool over = V.family == 1 && ((one[v] + margin + 0x1fffffull) & ~0x1fffffull) > cap;
 #if G6_FSR4_FG
-            const bool fg_out = g_f4fg_asked && V.oh == 2160u; /* F4i: Frame gen holds the 4K pairs' memory */
+            const bool fg_out = fg_holds_4k && V.oh == 2160u; /* F4i: Frame gen holds the 4K pairs' memory (not F4q's diet) */
 #else
             const bool fg_out = false;
 #endif
@@ -3207,6 +3443,10 @@ static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
         need = (need + 0x1fffffull) & ~0x1fffffull;
         g_f4j_need_all = (need_all + margin + 0x1fffffull) & ~0x1fffffull;
         g_f4m_need_1440 = (need_1440 + margin + 0x1fffffull) & ~0x1fffffull;
+#if G6_FSR4_FG
+        if (g_f4q_diet && diet_take)
+            need = diet_take; /* F4q: all the pairs (rung 2: 8 MiB less margin) */
+#endif
         VmaAllocationCreateInfo aci = {};
         aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
         uint32_t type = 0;
@@ -3289,6 +3529,18 @@ static void f4_poll(void)
     __atomic_store_n(&g_f4_expmode, sw_on(F4_FLAG_EXP_STEP) ? 1 : 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_f4_nots, sw_on(F4_FLAG_NOTS) ? 1 : 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_f4_skiptaa, sw_on(F4_FLAG_SKIP_TAA) ? 1 : 0, __ATOMIC_RELEASE); /* F4f, experimental */
+    {
+        /* F4r (P3): the motion factor's file (opened only while the switch cache says it is there) */
+        const int k = sw_on(F4R_MVK_FILE) ? f4r_read_int(F4R_MVK_FILE, 1000) : 1000;
+        static int k_said = 1000;
+        __atomic_store_n(&g_f4r_mvk, k, __ATOMIC_RELEASE);
+        if (k != k_said)
+        {
+            k_said = k;
+            F4L("F4r: the motion's scale in FSR4's UBO x %.3f (" F4R_MVK_FILE "%s)\n", (double)k / 1000.0,
+                k == 1000 ? ": gone or 1000, as before" : ", TEST");
+        }
+    }
     {
         /* F4q 6.5: the Focus test switches (none by default) */
         const bool fi = sw_on("/data/ps5-fg-f4q-focus-insert"), ff = sw_on("/data/ps5-fg-f4q-focus-fg");
@@ -3706,6 +3958,94 @@ static void *f4_status_thread(void *)
                 }
             }
         }
+        /* F4r (P4): the dumps - three lines (the object in two), then the words that differ from the first dump */
+        {
+            static uint32_t r_seen = 0;
+            static bool have_first = false;
+            static f4r_dump D, F; /* this thread's alone: the one just read, the first one */
+            const uint32_t s0 = __atomic_load_n(&g_f4r_seq, __ATOMIC_ACQUIRE);
+            if (s0 != r_seen && !(s0 & 1u))
+            {
+                memcpy(&D, &g_f4r_dump, sizeof(D));
+                __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                if (__atomic_load_n(&g_f4r_seq, __ATOMIC_ACQUIRE) == s0) /* else: written meanwhile, next second */
+                {
+                    r_seen = s0;
+                    const uint32_t nsw = __atomic_load_n(&g_ul_render_switches, __ATOMIC_ACQUIRE),
+                                   nsm = __atomic_load_n(&g_ul_same_resets, __ATOMIC_ACQUIRE),
+                                   nrs = __atomic_load_n(&g_ul_resets_seen, __ATOMIC_ACQUIRE);
+                    char tag[64];
+                    if (!have_first)
+                        snprintf(tag, sizeof(tag), "%s", nrs == 0u ? "launch" : "first (after resets)");
+                    else
+                        snprintf(tag, sizeof(tag), "reset %u", nrs);
+                    F4L("F4r dump %s render %ux%u output %ux%u | apply %llu, phase %u of %u, resets seen %u (live render "
+                        "switches %u, same-size %u), slot-10 calls inside resets %llu\n",
+                        tag, D.lw, D.lh, D.ow, D.oh, (unsigned long long)D.call, D.cnt % (D.cyc ? D.cyc : 1u), D.cyc, nrs,
+                        nsw, nsm, (unsigned long long)D.gen);
+                    for (uint32_t h = 0; h < 2u; h++)
+                    {
+                        char t[600];
+                        size_t tl = 0;
+                        t[0] = 0;
+                        for (uint32_t j = h * 56u; j < (h + 1u) * 56u; j++)
+                            f4_cat(t, sizeof(t), &tl, " %08x", D.obj[j]);
+                        F4L("F4r dump %s | obj+%#x:%s\n", tag, 0x40u + h * 56u * 4u, t);
+                    }
+                    {
+                        char t[440];
+                        size_t tl = 0;
+                        t[0] = 0;
+                        for (uint32_t j = 0; j < 22u; j++)
+                            f4_cat(t, sizeof(t), &tl, " %016llx", (unsigned long long)D.in[j]);
+                        F4L("F4r dump %s | in:%s\n", tag, t);
+                    }
+                    if (D.cb_ok)
+                    {
+                        char t[520];
+                        size_t tl = 0;
+                        t[0] = 0;
+                        for (uint32_t j = 0; j < F4R_CB_WORDS; j++)
+                            f4_cat(t, sizeof(t), &tl, " %08x", D.cb[j]);
+                        F4L("F4r dump %s | taa cb @%#llx (DMA_DATA control %08x, %u bytes, %u in the range):%s\n", tag,
+                            (unsigned long long)D.cb_src, D.cb_ctl, D.cb_bytes & 0x3ffffffu, D.ndma, t);
+                    }
+                    else
+                        F4L("F4r dump %s | taa cb: not readable (%s; source %#llx, control %08x)\n", tag,
+                            D.ndma == 0u ? "no DMA_DATA in the range, or no range walked" : "not an address in memory",
+                            (unsigned long long)D.cb_src, D.cb_ctl);
+                    if (!have_first)
+                    {
+                        memcpy(&F, &D, sizeof(F));
+                        have_first = true;
+                    }
+                    else if (D.lw == F.lw && D.lh == F.lh && D.ow == F.ow && D.oh == F.oh)
+                    {
+                        char to[420], tc[300];
+                        size_t ol = 0, cl = 0;
+                        to[0] = tc[0] = 0;
+                        uint32_t no = 0, nc = 0, ni = 0;
+                        for (uint32_t j = 0; j < F4R_OBJ_WORDS; j++)
+                            if (D.obj[j] != F.obj[j] && no++ < 40u)
+                                f4_cat(to, sizeof(to), &ol, " +%#x", 0x40u + 4u * j);
+                        for (uint32_t j = 0; j < 22u; j++)
+                            ni += D.in[j] != F.in[j];
+                        if (D.cb_ok && F.cb_ok)
+                            for (uint32_t j = 0; j < F4R_CB_WORDS; j++)
+                                if (D.cb[j] != F.cb[j] && nc++ < 40u)
+                                    f4_cat(tc, sizeof(tc), &cl, " %u", j);
+                        F4L("F4r diff %s vs the first dump (same render %ux%u, output %ux%u): obj words differ: %u%s%s ; in "
+                            "words differ: %u of 22 ; cb words differ: %s%u%s%s\n",
+                            tag, D.lw, D.lh, D.ow, D.oh, no, no ? " at" : "", to, ni, D.cb_ok && F.cb_ok ? "" : "(not both readable) ",
+                            nc, nc ? " at" : "", tc);
+                    }
+                    else
+                        F4L("F4r diff %s: render %ux%u output %ux%u, the first dump %ux%u -> %ux%u - not the same sizes, "
+                            "no diff\n",
+                            tag, D.lw, D.lh, D.ow, D.oh, F.lw, F.lh, F.ow, F.oh);
+                }
+            }
+        }
         /* F4h: the first census frame's words, whole: hex, then every packet decoded (fsr4_f4_pm4.h) */
         {
             const uint32_t s0 = __atomic_load_n(&g_f4_dump.seq, __ATOMIC_ACQUIRE);
@@ -3873,11 +4213,21 @@ static void *f4_status_thread(void *)
         float jlog[2];
         memcpy(jlog, jbits, 8);
         static const char *const pn[4] = {"none", "building", "ready", "draining"};
+        char f4r_line[200]; /* F4r (P5): how dirty the pictures are, and the motion factor when it is a test */
+        {
+            const int mk = f4r_mvk_now();
+            const int ml = snprintf(f4r_line, sizeof(f4r_line),
+                                    " | live render switches %u (same-size resets %u), render at launch %ux%u",
+                                    __atomic_load_n(&g_ul_render_switches, __ATOMIC_ACQUIRE),
+                                    __atomic_load_n(&g_ul_same_resets, __ATOMIC_ACQUIRE), g_ul_boot_rw, g_ul_boot_rh);
+            if (mk != 1000 && ml > 0 && (size_t)ml < sizeof(f4r_line))
+                snprintf(f4r_line + ml, sizeof(f4r_line) - (size_t)ml, " | mv k %.3f", (double)mk / 1000.0);
+        }
         F4L("15 s: chain %s (%s%s) render %ux%u output %ux%u | applies %llu, inserted %llu, skipped: not ready %llu, "
             "other images %llu, no room %llu | history resets %llu | totals: inserted %llu of %llu, not ready %llu, "
             "other images %llu, no room %llu, not in the buffer %llu, layout bad %llu | blocks built %llu, build "
             "fails %llu, images refused %llu, chain builds %llu | block %llu words, GPU %s%.2f ms min %.2f ms avg "
-            "(%d blocks), TAA %.2f ms (%d) | marker %u of %llu, fence %u of %u | jitter in the UBO %+.4f %+.4f (%s)\n",
+            "(%d blocks), TAA %.2f ms (%d) | marker %u of %llu, fence %u of %u | jitter in the UBO %+.4f %+.4f (%s)%s\n",
             var >= 0 ? f4_var_tab[var].name : "-", pn[phase & 3], g_f4.dead ? ", OFF for the session" : "", have ? K.lw : 0u,
             have ? K.lh : 0u, have ? K.ow : 0u, have ? K.oh : 0u, (unsigned long long)(c1[0] - c0[0]),
             (unsigned long long)(c1[1] - c0[1]), (unsigned long long)(c1[2] - c0[2]), (unsigned long long)(c1[3] - c0[3]),
@@ -3889,7 +4239,7 @@ static void *f4_status_thread(void *)
             ms_n ? ms_min : 0.0, ms_n ? ms_sum / ms_n : 0.0, ms_n, taa_n ? taa_sum / taa_n : 0.0, taa_n,
             (unsigned)*f4_marker(),
             (unsigned long long)g_f4c.last_seq, (unsigned)*f4_fence(), g_f4.fence_val, (double)jlog[0], (double)jlog[1],
-            k_f4_jitname[__atomic_load_n(&g_f4_jitmode, __ATOMIC_ACQUIRE) & 3]);
+            k_f4_jitname[__atomic_load_n(&g_f4_jitmode, __ATOMIC_ACQUIRE) & 3], f4r_line);
         memcpy(c0, c1, sizeof(c0));
         {
             /* F4l: the sharpness, what reached the GPU and what RCAS costs there */

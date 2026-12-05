@@ -25,7 +25,15 @@
  * in every render (the 4K baseline of each pair), FSR4 at 720 -> 4K marked untrained (3.0x: outside what the student
  * learnt); 40 s a step at 4K (each switch frees and builds a 4K chain). Frame gen is held for the whole set (real frames
  * of a still scene; a render switch stops it anyway). The staging buffer comes from the allocator's own blocks first (no
- * kernel memory); a new allocation only when the kernel keeps 64 MiB beside it, else the set is refused. */
+ * kernel memory); a new allocation only when the kernel keeps 64 MiB beside it, else the set is refused.
+ * s8.85 (F4r, THIET-KE-F4R-RENDER-SWITCH.md 3, owner 12-06: the wires break into dots after a live Render switch, never
+ * at the launch render): Upscaling > "Capture render-switch test" (or /data/ps5-fg-f4r-kit-go) - eight states, FSR4-SOLIZ
+ * and GAME TAA in each: the launch render (clean); a same-size reset; 720 (FSR4-SOLIZ also with the motion factor at
+ * 2/3, 3/2, 0, -1: g_f4r_mvk_force); a same-size reset; the launch render again (the factor again); three same-size
+ * resets (FSR4-SOLIZ only in the last two); then the player's pick and render. A same-size reset is the game's own
+ * reset with the mode unchanged (ul_same_size_reset), asked before its step and waited for (F4K_RESET). Files
+ * NN-<ups>-<rh>[-k<n>][-rs<m>].raw; every image line of every set now says rswitch= (the session's live render
+ * switches), mvk= and rs= (same-size resets so far in this set). */
 #define F4K_DIR "/data/ps5-fg-compare"
 #define F4K_GO "/data/ps5-fg-compare-go"
 #define F4K_FG_GO "/data/ps5-fg-compare-fg-go"
@@ -35,12 +43,14 @@
 #define F4K_SWITCH_TIMEOUT_S 25ull
 #define F4K_RENDER_TIMEOUT_S 40ull /* s8.83: a step that changes the render (the game's reset: 3 quick asks + slow ones) */
 #define F4K_RGIVEUP_S 3ull         /* ... "given up" counts only after this (an older mode's state before ul_poll reads) */
-#define F4K_MAX_STEPS 16
+#define F4K_MAX_STEPS 32 /* s8.85: the render-switch set is 23 */
 #define F4K_GRAB_TIMEOUT_S 5ull
 #define F4K_FG_DELAY_FRAMES 90u /* the frame gen set: time to start moving the camera */
 #define F4K_FG_TIMEOUT_S 30ull
 #define F4K_SWITCH_TIMEOUT_4K_S 40ull /* s8.84: at Output 4K */
-#define F4K_BUILD "s8.84"
+#define F4K_BUILD "s8.85"
+#define F4R_KIT_GO "/data/ps5-fg-f4r-kit-go" /* s8.85: the render-switch set, as the menu row */
+#define F4R_RESET_TIMEOUT_S 40ull           /* s8.85: a same-size reset asked and run */
 
 enum
 {
@@ -50,7 +60,8 @@ enum
     F4K_GRAB,    /* the next frame goes into the staging buffer (f4k_grab) */
     F4K_WRITE,   /* the writer thread writes it */
     F4K_FG_WAIT, /* the frame gen set: the delay */
-    F4K_FG_RUN   /* ... the old capture runs into our folder */
+    F4K_FG_RUN,  /* ... the old capture runs into our folder */
+    F4K_RESET    /* s8.85: the render-switch set's same-size reset, asked and waited for before its step */
 };
 static struct
 {
@@ -72,6 +83,19 @@ static struct
     int rsz[F4K_MAX_STEPS], saved_rsz, saved_eff, ltop, bad_rsz;
     bool multi, rchange, restore_fail;
     bool out4k, fg_held; /* s8.84: the set at Output 4K; Frame gen held by the set (g_f4q_fg_hold bit 2) */
+    /* s8.85 (F4r): which menu row's result this set writes (0 comparison, 2 render-switch test), the render-switch set;
+     * per step the motion factor (F4R_MVK_NONE: not forced) and a same-size reset before it; the resets done in this
+     * set, the step whose reset has run, the reset asked / its counters at the ask */
+    int which;
+    bool rswitch;
+    uint32_t req_rs_seen;
+    bool go_rs_seen;
+    int mvk[F4K_MAX_STEPS];
+    bool rs_before[F4K_MAX_STEPS];
+    int rs_done, rs_step_done;
+    bool rs_asked, rs_said;
+    uint64_t rs_gen0, rs_t_ask;
+    uint32_t rs_done0;
     int stage_kind;      /* s8.84: 1 inside the allocator's blocks, 2 a new allocation, -1 refused (kernel) */
     uint32_t want_w, want_h, out_w, out_h, launch_w, launch_h;
     uint64_t t0, t_step, t_grab, f_mark, f_check;
@@ -87,7 +111,7 @@ static struct
     int nimg, nfail, first_img; /* first_img: the image A' repeats */
     volatile int grab;          /* 0 nothing, 1 the next frame please (tick), 2 taken (f4k_grab) */
     uint64_t grab_seq, copy_ns;
-    char file[96], line[512];   /* the image the writer writes, and its manifest line (write_ms appended) */
+    char file[96], line[640];   /* the image the writer writes, and its manifest line (write_ms appended) */
 } g_f4k;
 
 static const char *f4k_ups_key(int u)
@@ -129,7 +153,7 @@ static void f4k_last(int which, const char *fmt, ...)
     vsnprintf(t, sizeof(t), fmt, ap);
     va_end(ap);
     mpad_lock();
-    memcpy(g_f4k_last[which & 1], t, sizeof(t));
+    memcpy(g_f4k_last[which >= 0 && which <= 2 ? which : 0], t, sizeof(t));
     mpad_unlock();
     __atomic_add_fetch(&g_f4k_last_seq, 1u, __ATOMIC_RELEASE);
 }
@@ -266,6 +290,15 @@ static void f4k_add(int u, int r, int lv)
     g_f4k.sharp_lv[g_f4k.npicks] = lv;
     g_f4k.npicks++;
 }
+/* s8.85 (F4r): a step of the render-switch set - the motion factor it is shot at, a same-size reset before it */
+static void f4k_add_rs(int u, int r, int mvk, bool rs)
+{
+    if (g_f4k.npicks >= F4K_MAX_STEPS)
+        return;
+    g_f4k.mvk[g_f4k.npicks] = mvk;
+    g_f4k.rs_before[g_f4k.npicks] = rs;
+    f4k_add(u, r, 0);
+}
 static void f4k_add_shot(int u, int r, int sweep_u, int sweep_r)
 {
     f4k_add(u, r, 0);
@@ -376,7 +409,8 @@ static bool f4k_open_set(bool fg)
 static void f4k_refuse(int which, const char *why)
 {
     F4L("F4k: refused: %s\n", why);
-    flog("/data/ps5-framegen-logs/ps5-worker.txt", "F4k: %s refused: %s\n", which ? "frame gen set" : "comparison", why);
+    flog("/data/ps5-framegen-logs/ps5-worker.txt", "F4k: %s refused: %s\n",
+         which == 1 ? "frame gen set" : which == 2 ? "render-switch test" : "comparison", why);
     f4k_last(which, "Last: refused - %s.\nWait a moment, then press again.", why);
 }
 
@@ -442,6 +476,7 @@ static void f4k_fg_release(void)
 static void f4k_finish(const char *how)
 {
     __atomic_store_n(&g_f4_sharp_force, -1, __ATOMIC_RELEASE); /* F4l: the player's Sharpness again */
+    __atomic_store_n(&g_f4r_mvk_force, F4R_MVK_NONE, __ATOMIC_RELEASE); /* s8.85: the motion factor as before */
     f4k_fg_release();
     const unsigned long long s = (unsigned long long)(TSC_NS(g_f4k.t0, tsc()) / 1000000000ull);
     f4k_stage_free();
@@ -453,10 +488,10 @@ static void f4k_finish(const char *how)
     flog("/data/ps5-framegen-logs/ps5-worker.txt", "F4k: comparison done - %d images, %d failed, %llu s: %s\n",
          g_f4k.nimg, g_f4k.nfail, s, g_f4k.dir);
     if (g_f4k.restore_fail)
-        f4k_last(0, "Last: %d images in %llu s. Your render did NOT come back:\nset the Render row again. Files in\n%s",
+        f4k_last(g_f4k.which, "Last: %d images in %llu s. Your render did NOT come back:\nset the Render row again. Files in\n%s",
                  g_f4k.nimg, s, g_f4k.dir);
     else
-        f4k_last(0, "Last: %d images in %llu s%s. Files in\n%s", g_f4k.nimg, s, g_f4k.nfail ? " (some failed)" : "",
+        f4k_last(g_f4k.which, "Last: %d images in %llu s%s. Files in\n%s", g_f4k.nimg, s, g_f4k.nfail ? " (some failed)" : "",
                  g_f4k.dir);
     g_f4k.st = F4K_IDLE;
 }
@@ -483,6 +518,23 @@ static void f4k_next_step(void)
                 f4k_ups_key(pick), rh);
             continue;
         }
+        if (g_f4k.rs_before[g_f4k.step] && g_f4k.rs_step_done != g_f4k.step)
+        {
+            /* s8.85 (F4r P2): the game's reset with the mode unchanged first (the step before's pick and render stay
+             * while it runs); F4K_RESET comes back here for this step once it has run */
+            g_f4k.rs_asked = false;
+            g_f4k.rs_said = false;
+            g_f4k.t_step = tsc();
+            g_f4k.st = F4K_RESET;
+            F4L("F4k: step %d/%d %s: a same-size reset of the game's first (F4r; %d done in this set)\n", g_f4k.step + 1,
+                g_f4k.npicks, f4k_ups_key(pick), g_f4k.rs_done);
+            return;
+        }
+        /* s8.85 (F4r P3): the step's motion factor (not forced outside the render-switch set's k shots) */
+        __atomic_store_n(&g_f4r_mvk_force, g_f4k.mvk[g_f4k.step], __ATOMIC_RELEASE);
+        if (g_f4k.mvk[g_f4k.step] != F4R_MVK_NONE)
+            F4L("F4k: step %d/%d %s: the motion's scale in the UBO x %.3f (F4r test)\n", g_f4k.step + 1, g_f4k.npicks,
+                f4k_ups_key(pick), (double)g_f4k.mvk[g_f4k.step] / 1000.0);
         if (lvl > 0)
         {
             /* s8.82: the sweep - the same pick at LOW / MED / HIGH (no chain rebuild: only the UBO's s and the block's
@@ -558,8 +610,9 @@ static void f4k_next_step(void)
         return;
     }
 }
-static void f4k_arm(void)
+static void f4k_arm(bool rswitch)
 {
+    const int which = rswitch ? 2 : 0; /* s8.85: the row whose help shows the result */
     if (g_f4k.st != F4K_IDLE)
     {
         F4L("F4k: a press while a set is being made - ignored\n");
@@ -568,31 +621,48 @@ static void f4k_arm(void)
     uint32_t sz[4];
     const int saved = g_ival[IT_UPSCALER];
     if (g_mv_pssr || saved == UPS_PSSR)
-        return f4k_refuse(0, "PSSR runs");
+        return f4k_refuse(which, "PSSR runs");
     if (!menu_ul_ready())
-        return f4k_refuse(0, "the game's upscaler is not hooked");
+        return f4k_refuse(which, "the game's upscaler is not hooked");
     if (ul_menu_state() != 0)
-        return f4k_refuse(0, "the upscaler is switching");
+        return f4k_refuse(which, "the upscaler is switching");
     if (g_f4.phase == F4P_BUILDING || g_f4.phase == F4P_DRAINING)
-        return f4k_refuse(0, "an FSR4 chain is being built");
+        return f4k_refuse(which, "an FSR4 chain is being built");
     if (__atomic_load_n(&g_capture_left, __ATOMIC_ACQUIRE) > 0 || g_cap_write_req)
-        return f4k_refuse(0, "a frame capture runs");
+        return f4k_refuse(which, "a frame capture runs");
     if (__atomic_load_n(&g_cal_state, __ATOMIC_ACQUIRE) != CAL_OFF)
-        return f4k_refuse(0, "a calibration capture runs");
+        return f4k_refuse(which, "a calibration capture runs");
     if (!menu_ups_sizes(sz))
-        return f4k_refuse(0, "the upscaler's sizes are not known yet");
+        return f4k_refuse(which, "the upscaler's sizes are not known yet");
+    if (rswitch)
+    {
+        /* s8.85 (F4r): the Render row, and FSR4-SOLIZ's chains at the launch render and at 720 for this output */
+        const int lt = menu_render_launch_top();
+        uint32_t bw, bh, w7, h7;
+        f4k_rdim(lt, &bw, &bh);
+        f4k_rdim(2, &w7, &h7);
+        if (lt < 0)
+            return f4k_refuse(which, "no Render row at this launch");
+        if (!f4_has_pair(0, bw, bh, sz[2], sz[3]) || !f4_has_pair(0, w7, h7, sz[2], sz[3]))
+            return f4k_refuse(which, "no FSR4-SOLIZ chain at the launch render or 720p");
+    }
     const uint64_t t0 = tsc();
     f4_mem_report("F4k: before the staging buffer", g_buf_bytes, true);
     if (!f4k_stage_alloc())
-        return f4k_refuse(0, g_f4k.stage_kind < 0 ? "not enough memory beside Frame gen" : "no memory for the staging buffer");
+        return f4k_refuse(which, g_f4k.stage_kind < 0 ? "not enough memory beside Frame gen" : "no memory for the staging buffer");
     if (!f4k_open_set(false))
     {
         f4k_stage_free();
-        return f4k_refuse(0, "cannot make the folder in /data");
+        return f4k_refuse(which, "cannot make the folder in /data");
     }
     g_f4k.t0 = t0;
     g_f4k.saved = saved;
     g_f4k.npicks = 0;
+    g_f4k.which = which;
+    g_f4k.rswitch = rswitch;
+    g_f4k.rs_done = 0;
+    g_f4k.rs_step_done = -1;
+    g_f4k.rs_asked = false;
     /* F4l: the upscaler shots at Sharpness OFF (GAME TAA has no sharpening in this build: the same footing for all).
      * s8.82: right after the first shot of the sweep's pick, three more of it at LOW, MED, HIGH (the shot before them
      * is the OFF one they are set against, the nearest in time); A' stays the last step (the stillness check spans the
@@ -602,7 +672,7 @@ static void f4k_arm(void)
     g_f4k.again_img = -1;
     g_f4k.sweep_base_img = -1;
     for (int i = 0; i < F4K_MAX_STEPS; i++)
-        g_f4k.sharp_lv[i] = 0, g_f4k.rsz[i] = -1;
+        g_f4k.sharp_lv[i] = 0, g_f4k.rsz[i] = -1, g_f4k.mvk[i] = F4R_MVK_NONE, g_f4k.rs_before[i] = false;
     const int sweep = !g_f4.rcas_ok ? -1 : (saved == UPS_FSR4 || saved == UPS_FSR4FULL) ? saved : UPS_FSR4;
     static const int k_order[3] = {UPS_TAA, UPS_FSR4, UPS_FSR4FULL};
     /* s8.83: the multi-render set needs the Render row (a 1440p or 1080p launch) and Output 1440P (720 -> 2160 is
@@ -619,7 +689,48 @@ static void f4k_arm(void)
     f4k_rdim(g_f4k.ltop, &g_f4k.launch_w, &g_f4k.launch_h);
     char renders[24] = "single", native[40] = "", nochain[96] = "";
     size_t nl = 0, cl = 0;
-    if (g_f4k.multi)
+    if (rswitch)
+    {
+        /* s8.85 (F4r, THIET-KE-F4R 3): the eight states - 1 the launch render (clean), 2 a same-size reset, 3 720 (the
+         * motion factor at 2/3, 3/2, 0, -1 too), 4 a same-size reset, 5 the launch render again (the factor again), 6-8
+         * same-size resets; FSR4-SOLIZ then GAME TAA in each (FSR4-SOLIZ alone in 7 and 8); the player's pick and render
+         * last (A'). Each reset is asked before the step it heads */
+        g_f4k.multi = true;
+        const int b = g_f4k.ltop, lo = 2;
+        uint32_t bw, bh;
+        f4k_rdim(b, &bw, &bh);
+        snprintf(renders, sizeof(renders), "%u,720", bh);
+        static const int k_mvk[4] = {667, 1500, 0, -1000};
+        f4k_add_rs(UPS_FSR4, b, F4R_MVK_NONE, false); /* 1 */
+        f4k_add_rs(UPS_TAA, b, F4R_MVK_NONE, false);
+        f4k_add_rs(UPS_FSR4, b, F4R_MVK_NONE, true); /* 2 */
+        f4k_add_rs(UPS_TAA, b, F4R_MVK_NONE, false);
+        for (int pass = 0; pass < 2; pass++) /* 3 (720), then 5 (the launch render again) */
+        {
+            const int r = pass == 0 ? lo : b;
+            f4k_add_rs(UPS_FSR4, r, F4R_MVK_NONE, false);
+            f4k_add_rs(UPS_TAA, r, F4R_MVK_NONE, false);
+            for (int k = 0; k < 4; k++)
+                f4k_add_rs(UPS_FSR4, r, k_mvk[k], false);
+            if (pass == 0) /* 4 */
+            {
+                f4k_add_rs(UPS_FSR4, lo, F4R_MVK_NONE, true);
+                f4k_add_rs(UPS_TAA, lo, F4R_MVK_NONE, false);
+            }
+        }
+        f4k_add_rs(UPS_FSR4, b, F4R_MVK_NONE, true); /* 6 */
+        f4k_add_rs(UPS_TAA, b, F4R_MVK_NONE, false);
+        f4k_add_rs(UPS_FSR4, b, F4R_MVK_NONE, true); /* 7 */
+        f4k_add_rs(UPS_FSR4, b, F4R_MVK_NONE, true); /* 8 */
+        f4k_add(saved, g_f4k.saved_eff, 0);          /* A': the player's pick and render back */
+        if (g_f4k.saved_eff != b || __atomic_load_n(&g_ul_render_switches, __ATOMIC_ACQUIRE) != 0u)
+            F4L("F4k: render-switch test: NOT a clean start - %s; live render switches so far %u (rswitch= in each "
+                "line)\n",
+                g_f4k.saved_eff != b ? "your render is not the launch render (the first state comes after a switch)"
+                                     : "the render was switched live earlier this session",
+                __atomic_load_n(&g_ul_render_switches, __ATOMIC_ACQUIRE));
+    }
+    else if (g_f4k.multi)
     {
         /* A, then by render (1440 -> 1080 -> 720: 3 resets at most), GAME TAA first in each; no GAME TAA at 720; a
          * shot equal to A dropped; the sweep on FSR4-SOLIZ (or the player's FSR4) at 1080 */
@@ -669,7 +780,8 @@ static void f4k_arm(void)
     g_f4k.fg_held = __atomic_load_n(&g_f4fg_on, __ATOMIC_ACQUIRE);
     if (g_f4k.fg_held)
         __atomic_or_fetch(&g_f4q_fg_hold, 2u, __ATOMIC_ACQ_REL);
-    f4k_mf("set kit=%s launch=%ux%u out=%ux%u renders=%s native=%s nochain=%s yours=%s-%u fg=%s stage=%s", F4K_BUILD,
+    f4k_mf("set kit=%s set=%s rswitch=%u launch=%ux%u out=%ux%u renders=%s native=%s nochain=%s yours=%s-%u fg=%s stage=%s",
+           F4K_BUILD, rswitch ? "render-switch" : "upscalers", __atomic_load_n(&g_ul_render_switches, __ATOMIC_ACQUIRE),
            g_f4k.ltop >= 0 ? g_f4k.launch_w : 0u, g_f4k.ltop >= 0 ? g_f4k.launch_h : 0u, sz[2], sz[3], renders,
            !g_f4k.multi ? "-" : nl ? native : "none", cl ? nochain : "-", f4k_ups_key(saved), sz[1],
            g_f4k.fg_held ? "held" : "off", g_f4k.stage_kind == 1 ? "blocks" : "new");
@@ -686,17 +798,23 @@ static void f4k_arm(void)
     g_f4k.st = F4K_ARMING;
     g_menu_open = false; /* the menu goes; the shots start F4K_ARM_FRAMES later */
     __atomic_add_fetch(&g_menu_change, 1u, __ATOMIC_RELEASE);
-    char list[400] = "";
+    char list[640] = "";
     size_t ln = 0;
     for (int i = 0; i < g_f4k.npicks; i++)
     {
         uint32_t rw = 0, rh = 0;
         if (g_f4k.rsz[i] >= 0)
             f4k_rdim(g_f4k.rsz[i], &rw, &rh);
-        char rt[12] = "";
+        char rt[32] = "";
         if (rh)
             snprintf(rt, sizeof(rt), "-%u", rh);
-        f4_cat(list, sizeof(list), &ln, "%s%s%s%s", i ? ", " : "", f4k_ups_key(g_f4k.picks[i]), rt,
+        if (g_f4k.mvk[i] != F4R_MVK_NONE) /* s8.85 */
+        {
+            const size_t l = strlen(rt);
+            snprintf(rt + l, sizeof(rt) - l, "@k%d", g_f4k.mvk[i]);
+        }
+        f4_cat(list, sizeof(list), &ln, "%s%s%s%s%s", i ? ", " : "", g_f4k.rs_before[i] ? "reset+" : "",
+               f4k_ups_key(g_f4k.picks[i]), rt,
                g_f4k.sharp_lv[i] == 1 ? "@low" : g_f4k.sharp_lv[i] == 2 ? "@med" : g_f4k.sharp_lv[i] == 3 ? "@high" : "");
     }
     F4L("F4k: armed - picks to shoot: %s (the first and the last are yours); render %ux%u -> %ux%u; staging %llu "
@@ -705,8 +823,8 @@ static void f4k_arm(void)
         __atomic_load_n(&g_fg_hdr, __ATOMIC_ACQUIRE) ? "HDR 10-bit" : "SDR 8-bit");
     flog("/data/ps5-framegen-logs/ps5-worker.txt", "F4k: comparison armed (%s): %s\n", list, g_f4k.dir);
     /* about 6 s a shot (s8.82) + ~5 s a render switch (s8.83: not measured yet - the first set's live_s says) */
-    const int secs = ((g_f4k.npicks * (g_f4k.out4k ? 13 : 6) + (g_f4k.multi ? 15 : 0)) + 4) / 5 * 5;
-    f4k_last(0, "Running: stand still for about %d s.\nYour %s back at the end.", secs,
+    const int secs = ((g_f4k.npicks * (g_f4k.out4k ? 13 : 6) + (g_f4k.multi ? 15 : 0) + (rswitch ? 40 : 0)) + 4) / 5 * 5;
+    f4k_last(which, "Running: stand still for about %d s.\nYour %s back at the end.", secs,
              g_f4k.multi ? "pick and render come" : "pick comes");
 }
 static void f4k_arm_fg(void)
@@ -774,20 +892,24 @@ static void f4k_fg_finish(const char *why)
 /* twice a second with the other switches (poll_live_switches): the remote switches, seen when they APPEAR */
 static void f4k_poll(void)
 {
-    const bool go = sw_on(F4K_GO), fg = sw_on(F4K_FG_GO);
+    const bool go = sw_on(F4K_GO), fg = sw_on(F4K_FG_GO), rs = sw_on(F4R_KIT_GO);
     if (!g_f4k.go_init)
     {
         g_f4k.go_init = true;
         g_f4k.go_seen = go;
         g_f4k.go_fg_seen = fg;
+        g_f4k.go_rs_seen = rs;
         return;
     }
     if (go && !g_f4k.go_seen)
         __atomic_add_fetch(&g_f4k_req, 1u, __ATOMIC_RELEASE);
     if (fg && !g_f4k.go_fg_seen)
         __atomic_add_fetch(&g_f4k_req_fg, 1u, __ATOMIC_RELEASE);
+    if (rs && !g_f4k.go_rs_seen) /* s8.85 */
+        __atomic_add_fetch(&g_f4r_kit_req, 1u, __ATOMIC_RELEASE);
     g_f4k.go_seen = go;
     g_f4k.go_fg_seen = fg;
+    g_f4k.go_rs_seen = rs;
 }
 /* every loop of the frame worker (beside f4_tick) */
 static void f4k_tick(void)
@@ -796,7 +918,13 @@ static void f4k_tick(void)
     if (req != g_f4k.req_seen)
     {
         g_f4k.req_seen = req;
-        f4k_arm();
+        f4k_arm(false);
+    }
+    const uint32_t rrs = __atomic_load_n(&g_f4r_kit_req, __ATOMIC_ACQUIRE); /* s8.85: the render-switch test */
+    if (rrs != g_f4k.req_rs_seen)
+    {
+        g_f4k.req_rs_seen = rrs;
+        f4k_arm(true);
     }
     const uint32_t rfg = __atomic_load_n(&g_f4k_req_fg, __ATOMIC_ACQUIRE);
     if (rfg != g_f4k.req_fg_seen)
@@ -811,6 +939,53 @@ static void f4k_tick(void)
         if (g_flips - g_f4k.f_mark >= F4K_ARM_FRAMES)
             f4k_next_step();
         break;
+    case F4K_RESET:
+    {
+        /* s8.85 (F4r P2): ask until upscale_live takes it (no reset open, the mode as applied, the game ready for one),
+         * then wait until it has run - a reset closed by ul_poll or a slot-10 call inside one, both bytes clear */
+        const uint64_t waited = TSC_NS(g_f4k.t_step, now);
+        if (!g_f4k.rs_asked)
+        {
+            const uint64_t gen = __atomic_load_n(&g_ul_s10_reset_calls, __ATOMIC_ACQUIRE);
+            const uint32_t done0 = __atomic_load_n(&g_ul_resets_done, __ATOMIC_ACQUIRE);
+            if (ul_same_size_reset("F4r kit: same-size reset before a step", !g_f4k.rs_said))
+            {
+                g_f4k.rs_asked = true;
+                g_f4k.rs_gen0 = gen;
+                g_f4k.rs_done0 = done0;
+                g_f4k.rs_t_ask = now;
+            }
+            g_f4k.rs_said = true;
+        }
+        else if ((__atomic_load_n(&g_ul_resets_done, __ATOMIC_ACQUIRE) != g_f4k.rs_done0 ||
+                  __atomic_load_n(&g_ul_s10_reset_calls, __ATOMIC_ACQUIRE) != g_f4k.rs_gen0) &&
+                 *(volatile uint8_t *)(uintptr_t)UL_RESET_PENDING == 0 && *(volatile uint8_t *)(uintptr_t)UL_IN_RESET == 0)
+        {
+            g_f4k.rs_done++;
+            g_f4k.rs_step_done = g_f4k.step;
+            const double ran_s = (double)TSC_NS(g_f4k.rs_t_ask, now) / 1e9;
+            F4L("F4k: step %d/%d: the same-size reset ran %.1f s after the ask (%d in this set; live render switches %u, "
+                "same-size resets %u)\n",
+                g_f4k.step + 1, g_f4k.npicks, ran_s, g_f4k.rs_done, __atomic_load_n(&g_ul_render_switches, __ATOMIC_ACQUIRE),
+                __atomic_load_n(&g_ul_same_resets, __ATOMIC_ACQUIRE));
+            f4k_mf("reset rs=%d ran_s=%.1f slot10_in_resets=%llu", g_f4k.rs_done, ran_s,
+                   (unsigned long long)__atomic_load_n(&g_ul_s10_reset_calls, __ATOMIC_ACQUIRE));
+            g_f4k.step--; /* f4k_next_step comes back to this step, its reset done */
+            f4k_next_step();
+            break;
+        }
+        if (waited > F4R_RESET_TIMEOUT_S * 1000000000ull)
+        {
+            F4L("F4k: step %d/%d %s: FAILED - the same-size reset %s in %llu s - skipped\n", g_f4k.step + 1, g_f4k.npicks,
+                f4k_ups_key(g_f4k.picks[g_f4k.step]), g_f4k.rs_asked ? "did not run" : "could not be asked",
+                F4R_RESET_TIMEOUT_S);
+            f4k_mf("step ups=%s failed=same-size-reset asked=%d", f4k_ups_key(g_f4k.picks[g_f4k.step]),
+                   g_f4k.rs_asked ? 1 : 0);
+            g_f4k.nfail++;
+            f4k_next_step();
+        }
+        break;
+    }
     case F4K_WAIT:
     {
         const int pick = g_f4k.picks[g_f4k.step];
@@ -912,12 +1087,22 @@ static void f4k_tick(void)
                                            : "";
         const int img = g_f4k.nimg;
         /* s8.83: NN-<ups>-<rh>[-sharp-<lv>|-again].raw in the multi-render set (OFF: the launch render) */
-        char rht[12] = "";
+        char rht[40] = "";
         const uint32_t rh_shot = rstep < 0 ? 0u : pick == UPS_OFF ? g_f4k.launch_h : g_f4k.want_h;
         if (rh_shot)
             snprintf(rht, sizeof(rht), "-%u", rh_shot);
+        {
+            /* s8.85 (F4r): -k<n> the motion factor of the shot, -rs<m> the same-size resets so far in the set */
+            const int smk = g_f4k.mvk[g_f4k.step];
+            size_t rl = strlen(rht);
+            if (smk != F4R_MVK_NONE)
+                snprintf(rht + rl, sizeof(rht) - rl, "-k%d", smk);
+            rl = strlen(rht);
+            if (g_f4k.rswitch && g_f4k.rs_done > 0)
+                snprintf(rht + rl, sizeof(rht) - rl, "-rs%d", g_f4k.rs_done);
+        }
         snprintf(g_f4k.file, sizeof(g_f4k.file), "%s/%02d-%s%s%s.raw", g_f4k.dir, img, f4k_ups_key(pick), rht, sfx);
-        char again_of[96] = "";
+        char again_of[192] = "";
         if (again && g_f4k.first_img >= 0)
             snprintf(again_of, sizeof(again_of), " again_of=%02d", g_f4k.first_img);
         else if (sharp && g_f4k.sweep_base_img >= 0)
@@ -933,6 +1118,13 @@ static void f4k_tick(void)
         {
             const size_t l2 = strlen(again_of);
             snprintf(again_of + l2, sizeof(again_of) - l2, " rh=%u", rh_shot);
+        }
+        {
+            /* s8.85 (F4r P5): how dirty the picture is - the session's live render switches; the motion factor; the
+             * same-size resets so far in this set */
+            const size_t l3 = strlen(again_of);
+            snprintf(again_of + l3, sizeof(again_of) - l3, " rswitch=%u mvk=%d rs=%d",
+                     __atomic_load_n(&g_ul_render_switches, __ATOMIC_ACQUIRE), f4r_mvk_now(), g_f4k.rs_done);
         }
         const int mode = g_ival[IT_MODE];
         snprintf(g_f4k.line, sizeof(g_f4k.line),

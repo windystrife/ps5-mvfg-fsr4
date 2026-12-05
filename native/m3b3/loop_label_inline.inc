@@ -1321,6 +1321,24 @@ static void cap_write_set(void)
          (unsigned long long)g_capture_index, (unsigned long long)(TSC_NS(t0, tsc()) / 1000000ull));
 }
 
+#if G6_FSR4_F4
+/* F4q diet store: real frames shown from the game's own buffer because their block did not run (or made no copy into P) */
+static uint64_t g_f4q_real_game = 0;
+/* F4q 5.2: the game's display buffers, in the worker log when they change (the diet store's blocks read them through a
+ * raw view; the words are set again every block, so a move is followed - this only says it happened) */
+static void f4q_bufs_note(void)
+{
+    static uint64_t s_b[2] = {0, 0};
+    const uint64_t b0 = game_buf(0), b1 = game_buf(1);
+    if (b0 == s_b[0] && b1 == s_b[1])
+        return;
+    flog("/data/ps5-framegen-logs/ps5-worker.txt", "F4q: the game's display buffers %#llx %#llx (%s)\n",
+         (unsigned long long)b0, (unsigned long long)b1, s_b[0] == 0 && s_b[1] == 0 ? "first seen" : "CHANGED");
+    s_b[0] = b0;
+    s_b[1] = b1;
+}
+#endif
+
 /* the jobs the worker queues for the present thread: a frame, its ring image, and its chain slot */
 struct frame_job
 {
@@ -1409,12 +1427,26 @@ static void present_frame_job(const frame_job &j)
     }
     /* this frame's chain is over (it ran, or it was missed): the worker may copy into the ring image it read */
     __atomic_store_n(&g_present_started, j.seq, __ATOMIC_RELEASE);
+    const void *real = j.frame;
+    bool real_gpu = false;
+#if G6_FSR4_F4
+    if (g_f4q_diet)
+    {
+        /* F4q diet store: this frame's real picture is P when its block ran and copied the game's frame there; else the
+         * game's own buffer, as direct_frame shows it (the GPU wrote both) */
+        const bool pok = chain_ran && __atomic_load_n(&g_f4q_pseq[j.seq % 3], __ATOMIC_ACQUIRE) == j.seq;
+        real = pok ? j.frame : (const void *)(uintptr_t)game_buf(j.f.buf);
+        real_gpu = true;
+        if (!pok)
+            g_f4q_real_game++;
+    }
+#endif
 #if G6_MVVIEW
     /* the calibration copies this frame's ring image BEFORE it is presented: once it is, the worker may refill it */
 #if G6_MVFG
-    cal_after_present(j.seq, chain_ran, j.frame, g_fg_hdr); /* 10-bit frames: fetch_calib.py unpacks 2:10:10:10 */
+    cal_after_present(j.seq, chain_ran, real, g_fg_hdr); /* 10-bit frames: fetch_calib.py unpacks 2:10:10:10 */
 #else
-    cal_after_present(j.seq, chain_ran, j.frame, false);
+    cal_after_present(j.seq, chain_ran, real, false);
 #endif
     uimo_after_present(j.seq, chain_ran); /* the UI-motion capture: did its blocks' chains run */
     /* a UI-layer capture that ran in this frame's chain: its real frames are captured by this present and the next */
@@ -1432,9 +1464,9 @@ static void present_frame_job(const frame_job &j)
             g_fg_mv_corrupt_blocks++;
     }
     const bool use_post = chain_ran && j.post_slot >= 0 && j.post_slot < 3 && g_post_mapped[j.post_slot] != nullptr;
-    present_now(present_job{j.f, j.seq, gens, j.target, use_post ? g_post_mapped[j.post_slot] : j.frame, use_post});
+    present_now(present_job{j.f, j.seq, gens, j.target, use_post ? g_post_mapped[j.post_slot] : real, use_post || real_gpu});
 #else
-    present_now(present_job{j.f, j.seq, gens, j.target, j.frame, false});
+    present_now(present_job{j.f, j.seq, gens, j.target, real, real_gpu});
 #endif
 #if G6_MVVIEW
     /* after the frame is on screen; the save itself runs on mvview's writer thread */
@@ -1613,11 +1645,27 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
      * they change - before the ring image is taken, like every other Reset */
     const bool lh_ok = lsfg_hdr_prepare(gens, (uint32_t)(seq & 1));
 #endif
-    void *frame = g_backend->FrameMapped(); /* this frame's ring image, before Record moves on */
+#if G6_FSR4_F4
+    const bool diet = g_f4q_diet;
+    if (diet)
+    {
+        /* F4q diet store: the block reads this frame from the game's display buffer and frame seq - 1 from P, which the
+         * block of seq - 1 filled only if it ran (its slot CALLED: the hook of seq has decided it) after recording that
+         * copy. Otherwise this block only copies (no generated frame) */
+        const chain_slot &ps = g_slots[(seq - 1) % 3];
+        g_f4q_prev_ok = ps.seq == seq - 1 && __atomic_load_n(&ps.state, __ATOMIC_ACQUIRE) == SLOT_CALLED &&
+                        __atomic_load_n(&g_f4q_pseq[(seq - 1) % 3], __ATOMIC_ACQUIRE) == seq - 1;
+        g_f4q_gsrc = (uintptr_t)src;
+        f4q_bufs_note();
+    }
+#else
+    const bool diet = false;
+#endif
+    void *frame = g_backend->FrameMapped(); /* this frame's ring image, before Record moves on (F4q diet: P) */
 #if G6_MVFG
     const int ring_idx = post_rcas_ring_slot(frame);
 #endif
-    const uint32_t target = (uint32_t)(seq & 1);
+    const uint32_t target = diet ? 0u : (uint32_t)(seq & 1); /* F4q diet: one output image */
     bool built = false;
     int post_slot = -1;
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -1707,8 +1755,9 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
      * the ring image or let a chain overwrite the output image being saved: torn captures otherwise (a real frame
      * from two frames, seen at 25478). The game stalls for the capture either way; wait for it (up to 4 s). */
     const bool capturing = __atomic_load_n(&g_capture_left, __ATOMIC_ACQUIRE) > 0;
-    while ((int64_t)(__atomic_load_n(&g_present_started, __ATOMIC_ACQUIRE) - (seq - 2)) < 0 ||
-           (int64_t)(__atomic_load_n(&g_present_done, __ATOMIC_ACQUIRE) - (seq - 3)) < 0)
+    while (!diet && /* F4q diet: no ring image to refill */
+           ((int64_t)(__atomic_load_n(&g_present_started, __ATOMIC_ACQUIRE) - (seq - 2)) < 0 ||
+            (int64_t)(__atomic_load_n(&g_present_done, __ATOMIC_ACQUIRE) - (seq - 3)) < 0))
     {
         waited = true;
         if (TSC_NS(w0, tsc()) > (capturing ? 4000000000ull : 500000000ull))
@@ -1726,19 +1775,27 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
                (unsigned long long)g_present_started, (unsigned long long)g_present_done);
     }
     const uint64_t t0 = tsc();
-    frame_copy(frame, src, (size_t)g_buf_bytes, true);
 #if G6_FSR4_F4
-    f4k_grab(frame, false, seq); /* F4k: the shot from the ring image just filled (CPU memory) */
+    if (diet)
+        f4k_grab(src, true, seq); /* F4q diet: nothing copied in - the shot from the game's buffer (the label above) */
+    else
 #endif
+    {
+        frame_copy(frame, src, (size_t)g_buf_bytes, true);
+#if G6_FSR4_F4
+        f4k_grab(frame, false, seq); /* F4k: the shot from the ring image just filled (CPU memory) */
+#endif
+    }
     const uint64_t t1 = tsc();
     g_copyin_ns += TSC_NS(t0, t1);
 
     /* 3. the flag the GPU waits for. This frame's chain writes LSFG's output set seq & 1, which present seq-2 reads:
      *    normally shown long ago; if the presentation lags, hold the GPU (at most 30 ms) rather than let the chain
-     *    write over a frame being shown */
+     *    write over a frame being shown. F4q diet store: one output and P, which present seq-1 reads - it must be done */
     {
         const uint64_t o0 = tsc();
-        while ((int64_t)(__atomic_load_n(&g_present_done, __ATOMIC_ACQUIRE) - (seq - 2)) < 0 &&
+        const uint64_t need_done = seq - (diet ? 1u : 2u);
+        while ((int64_t)(__atomic_load_n(&g_present_done, __ATOMIC_ACQUIRE) - need_done) < 0 &&
                TSC_NS(o0, tsc()) < (__atomic_load_n(&g_capture_left, __ATOMIC_ACQUIRE) > 0 ? 4000000000ull : 30000000ull))
             usleep(100);
     }
@@ -1761,6 +1818,14 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
              (unsigned long long)(g_inline_calls ? g_inline_words / g_inline_calls : 0),
              (unsigned long long)(g_marker_wait_ns / 1000000ull), (unsigned long long)g_marker_timeouts,
              (unsigned long long)g_queue_max, (unsigned long long)g_present_done, (unsigned long long)g_real_only);
+#if G6_FSR4_F4 && G6_MVFG
+    if (diet && (g_flips == 120 || (g_flips % 6000) == 0))
+        flog("/data/ps5-framegen-logs/ps5-timing.txt",
+             "frame %llu F4q diet store: copies into P %llu, blocks without the previous frame %llu, real frames from the "
+             "game's buffer %llu\n",
+             (unsigned long long)g_flips, (unsigned long long)g_f4q_copies, (unsigned long long)g_f4q_noprev,
+             (unsigned long long)g_f4q_real_game);
+#endif
     request_counters();
     if (!g_stopped && g_burst_left > 0 && --g_burst_left == 0)
         stop_loop("burst complete");

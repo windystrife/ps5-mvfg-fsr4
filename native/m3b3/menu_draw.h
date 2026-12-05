@@ -85,6 +85,7 @@ enum
     IT_F4K_CMP,  /* upscaling, F4 builds only (F4k): an action row - one shot per upscaler, the camera still
                   * (fsr4/fsr4_f4k.inc; /data/ps5-fg-compare/) */
     IT_F4K_FG,   /* upscaling, F4 builds only (F4k): an action row - a real / generated / real set, Frame gen running */
+    IT_F4R_KIT,  /* upscaling, F4 builds only (F4r): an action row - the render-switch test set (fsr4/fsr4_f4k.inc s8.85) */
     IT_COUNT
 };
 /* the rows' values (a row's last name, past the ones a press steps through, is shown only: switches set by hand that
@@ -178,7 +179,7 @@ static const char *const MD_UPS_STUCK_HELP =
 static const char *const MD_RENDER_OFF_HELP =
     "Upscaler OFF: the game renders as it launched. Pick\nGAME TAA above to change the render resolution.";
 #define MD_PAGES 5     /* 0 main, 1 tuning, 2 game patches, 3 your XML patches, 4 upscaling */
-#define MD_MAX_ITEMS 8 /* rows on a page, at most */
+#define MD_MAX_ITEMS 9 /* rows on a page, at most (F4r: the upscaling page's ninth, 72 px a row) */
 #define MD_MAX_VALS 16
 struct md_item
 {
@@ -255,6 +256,8 @@ static const md_item MD_IT[IT_COUNT] = {
      "Stand still. Shoots each upscaler in turn (~30 s),\nthen restores your pick. Files: /data/ps5-fg-compare."},
     {"◉", "Capture frame gen set", 0, {},
      "Keep moving: after 3 s saves real, generated, real.\nNeeds Frame gen ON this session."},
+    {"◉", "Capture render-switch test", 0, {}, /* F4r; help: the last run's result once there is one (md_page_set) */
+     "Stand still ~3 min: switches Render and resets the game,\nthen restores your pick. Files: /data/ps5-fg-compare."},
 };
 /* the Render resolution row's values, the highest first: the row starts at the one the game launched with */
 static const char *const MD_RENDER_VALS[3] = {"1440P", "1080P", "720P"};
@@ -373,6 +376,7 @@ struct md_state
     bool out_step_fail = false; /* F4q: the render step did not come (Output went back to 1440P) */
     bool f4fg_yield = false; /* F4n: Frame gen stopped this session for Output 4K (its row still ON) */
     const char *f4k_help = nullptr, *f4k_fg_help = nullptr; /* F4k: the rows' last result (menu.inc g_f4k_last) */
+    const char *f4r_help = nullptr;                        /* F4r: the render-switch test's last result */
     bool rcas_f4 = false; /* F4l: the upscaler is FSR4 (either): the Sharpness row drives the chain's RCAS */
 };
 /* pages 0-2 and 4: the rows that apply now (md_build_pages), with the item each one is (page 3 is built in menu.inc) */
@@ -412,6 +416,12 @@ static void md_page_set(int page, const int *ids, int n, const md_state &s)
             it.help = s.f4fg_yield ? MD_F4FG_YIELD_HELP : MD_F4FG_HELP[v == 1 ? 1 : 0][s.f4fg_now ? 1 : 0];
         else if (id == IT_F4K_CMP && s.f4k_help)
             it.help = s.f4k_help;
+        else if (id == IT_F4R_KIT) /* F4r */
+        {
+            it.greyed = s.render_top < 0; /* no Render row this launch: nothing to switch */
+            if (s.f4r_help)
+                it.help = s.f4r_help;
+        }
         else if (id == IT_F4K_FG)
         {
             it.greyed = !s.f4fg_now; /* MOTION does not run this session */
@@ -515,8 +525,8 @@ static void md_build_pages(const md_state &s)
         up[m++] = IT_RENDER;
     if (G6_FSR4_F4) /* F4c: the jitter-sign test row; F4e: the exposure's; F4f: the game's TAA under FSR4 */
         up[m++] = IT_F4JIT, up[m++] = IT_F4EXP, up[m++] = IT_F4TAA;
-    if (G6_FSR4_F4 && m + 2 <= MD_MAX_ITEMS) /* F4k: the comparison capture's two action rows */
-        up[m++] = IT_F4K_CMP, up[m++] = IT_F4K_FG;
+    if (G6_FSR4_F4 && m + 3 <= MD_MAX_ITEMS) /* F4k: the comparison capture's action rows; F4r: the render-switch test */
+        up[m++] = IT_F4K_CMP, up[m++] = IT_F4R_KIT, up[m++] = IT_F4K_FG;
     md_page_set(4, up, m, s);
 }
 /* the row an item is on (-1: not on that page now) */
@@ -888,12 +898,12 @@ static void md_render(uint16_t *cv, const md_view &v)
     }
     md_hline(cv, MD_INSET + 252, 1.2f, L - 10, MD_W - L + 10, MD_WHITE, 0.7f, true);
 
-    /* the rows (eight fit at 80 px a row, seven at 90, six at the mock-up's 98) */
+    /* the rows (nine fit at 72 px a row, eight at 80, seven at 90, six at the mock-up's 98) */
     int count = 0;
     const md_item *items = md_page_items(v.page, &count);
     if (count > MD_MAX_ITEMS)
         count = MD_MAX_ITEMS;
-    const float row_h = count > 7 ? 80.f : count > 6 ? 90.f : (float)MD_ROW_H;
+    const float row_h = count > 8 ? 72.f : count > 7 ? 80.f : count > 6 ? 90.f : (float)MD_ROW_H;
     for (int i = 0; i < count; i++)
     {
         const md_item &it = items[i];
@@ -951,7 +961,7 @@ static void md_render(uint16_t *cv, const md_view &v)
     /* help (up to two lines), footer: credit with the X logo, what Circle does */
     {
         const char *h = (v.sel >= 0 && v.sel < count && items[v.sel].help) ? items[v.sel].help : "";
-        float y = MD_Y0 + (float)count * row_h + 26.f;
+        float y = MD_Y0 + (float)count * row_h + (count > 8 ? 14.f : 26.f); /* F4r: nine rows - clear of the footer */
         for (int line = 0; line < 2 && *h; line++, y += 36.f)
         {
             md_text(cv, MF_HELP, L, y, h, md_rgb{154, 163, 192}, 0.f);

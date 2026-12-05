@@ -256,6 +256,16 @@ static inline VkDescriptorSet fg_resolve_set(uint32_t r, uint32_t g, uint32_t t)
 {
     return g_fg_post_pre ? g_fg_set_resolve_post[r][g][t] : g_fg_set_resolve[r][g][t];
 }
+/* F4q diet store (THIET-KE-F4Q 5, F4P 2.1-2.3; lsfg_test.cpp g_f4q_diet): the current frame through this view - an 8x8
+ * stand-in whose raw words (mvfg_record, every block) put the game's 3840x2160 display buffer under it - and the previous
+ * frame in the store's one image P (FrameView(0)). One resolve set {P, game, out [0][0]} fills every g_fg_set_resolve
+ * [r][0][t] slot (count % 3 and target no longer pick anything); g_f4q_set_copy {game, game, out = P} is pass 6 in copy
+ * mode, the last dispatch of every diet block: the game's frame into P for the next block. The raw view is the driver's
+ * 8th (FSR4 4 + mvview 3); LSFG's own views are never installed beside MOTION. */
+static VkImageView g_f4q_gview = VK_NULL_HANDLE;
+static VkDescriptorSet g_f4q_set_copy = VK_NULL_HANDLE;
+static uint64_t g_f4q_copies = 0, g_f4q_noprev = 0;
+static void lh_words(uintptr_t addr, uint32_t fmt, uint32_t w[8]); /* lsfg_hdr.inc (included after this file) */
 static VkImageView g_fg_dil = VK_NULL_HANDLE;
 static VkImageView g_fg_lvl[2][FG_LEVELS + 1] = {};
 static uint32_t g_fg_lvl_w[FG_LEVELS + 1], g_fg_lvl_h[FG_LEVELS + 1];
@@ -578,7 +588,10 @@ static void mvfg_init(VkDevice device, VmaAllocator allocator)
         g_fg_lvl_h[l] = l == 0 ? FG_RH : (g_fg_lvl_h[l - 1] + 1) / 2;
         for (int h = 0; h < 2; h++)
         {
-            g_fg_lvl[h][l] = fg_image(device, allocator, g_fg_lvl_w[l], g_fg_lvl_h[l]);
+            /* F4q C0: the diet store's F4 build generates one frame at the most (gens <= 1), so the second generated
+             * frame's pyramid is never read: it shares the first's views. Pass 1 writes both level-0 bindings with the
+             * same zeros; pass 3 writes the second only when ntimes > 1 (mvfg.comp) - one image under both is safe */
+            g_fg_lvl[h][l] = h == 1 && g_f4q_diet ? g_fg_lvl[0][l] : fg_image(device, allocator, g_fg_lvl_w[l], g_fg_lvl_h[l]);
             res = res && g_fg_lvl[h][l];
         }
     }
@@ -687,7 +700,51 @@ static void mvfg_init(VkDevice device, VmaAllocator allocator)
         w.commit(device);
         sets = sets && g_fg_set_hole[h];
     }
-    for (int r = 0; r < 3; r++)
+    if (g_f4q_diet)
+    {
+        /* F4q diet: A = P (the previous frame), B = the game's display buffer (this block's raw words), out [0][0] */
+        g_f4q_gview = mv_dummy_view(device, allocator, VK_FORMAT_R8G8B8A8_UNORM);
+        const VkImageView p = g_backend->FrameView(0), out = g_backend->OutputView(0, 0);
+        VkDescriptorSet d = VK_NULL_HANDLE, c = VK_NULL_HANDLE;
+        if (p && out && g_f4q_gview)
+        {
+            d = alloc_set(6);
+            c = alloc_set(6);
+        }
+        if (d && c)
+        {
+            w.begin(d);
+            w.image(CS, p, g_fg_sampler);
+            w.image(CS, g_f4q_gview, g_fg_sampler);
+            w.image(ST, g_fg_lvl[0][0]);
+            w.buffer(g_fg_keys, keys_bytes);
+            w.buffer(g_fg_snap, snap_bytes);
+            w.buffer(g_fg_tags, FG_TAGS_BYTES);
+            w.image(ST, out);
+            w.buffer(g_fg_masks, FG_MASK_BYTES);
+            w.commit(device);
+            w.begin(c);
+            w.image(CS, g_f4q_gview, g_fg_sampler);
+            w.image(CS, g_f4q_gview, g_fg_sampler);
+            w.image(ST, g_fg_lvl[0][0]);
+            w.buffer(g_fg_keys, keys_bytes);
+            w.buffer(g_fg_snap, snap_bytes);
+            w.buffer(g_fg_tags, FG_TAGS_BYTES);
+            w.image(ST, p);
+            w.buffer(g_fg_masks, FG_MASK_BYTES);
+            w.commit(device);
+            for (int r = 0; r < 3; r++)
+                for (int target = 0; target < 2; target++)
+                    g_fg_set_resolve[r][0][target] = d;
+            g_f4q_set_copy = c;
+        }
+        else
+            sets = false;
+        flog(L, "mvfg: F4q diet store - previous frame P %p, the game's frame through raw view %p, output %p: resolve + "
+                "copy sets -> %s\n",
+             (void *)p, (void *)g_f4q_gview, (void *)out, d && c ? "ok" : "FAILED");
+    }
+    for (int r = 0; r < 3 && !g_f4q_diet; r++)
         for (int g = 0; g < 2; g++)
             for (int target = 0; target < 2; target++)
             {
@@ -1811,7 +1868,7 @@ static bool es_record(VkCommandBuffer cmd, uint64_t frame)
     return true;
 }
 
-static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32_t target)
+static bool mvfg_record_body(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32_t target)
 {
     const uint64_t count = g_backend->Advance();
     if (g_fg_copy)
@@ -1887,7 +1944,11 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
         g_fg_last_seq = ~0ull;
         return false;
     }
-    const bool can = g_fg_last_seq == seq - 1 && count >= 1;
+    /* F4q diet: P holds frame seq - 1 only when the block of seq - 1 ran and copied it there (the worker's g_f4q_prev_ok) */
+    const bool prev_ok = !g_f4q_diet || g_f4q_prev_ok;
+    const bool can = g_fg_last_seq == seq - 1 && count >= 1 && prev_ok;
+    if (g_fg_last_seq == seq - 1 && count >= 1 && !prev_ok)
+        g_f4q_noprev++;
     g_fg_last_seq = seq;
     g_fg_blocks++;
     if (!can)
@@ -1942,9 +2003,9 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
         /* twice: half_ 0 - one invocation: the votes' reset and, unless the boxes are always on (bit 4), the minimap /
          * compass check; half_ 1 - the HUD elements' votes, one grid point per invocation (FG_HUD_GROUPS groups) */
         pc.half_ = 0;
-        fg_dispatch(cmd, 7, g_fg_set_resolve[count % 3][0][target & 1], pc, 1, 1);
+        fg_dispatch(cmd, 7, fg_resolve_set((uint32_t)(count % 3), 0, target & 1u), pc, 1, 1);
         pc.half_ = 1;
-        fg_dispatch(cmd, 7, g_fg_set_resolve[count % 3][0][target & 1], pc, FG_HUD_GROUPS * 8u, 8u);
+        fg_dispatch(cmd, 7, fg_resolve_set((uint32_t)(count % 3), 0, target & 1u), pc, FG_HUD_GROUPS * 8u, 8u);
     }
     /* phase 2: B's mask against B's UI mark / HDR brightness (pass 7 half_ 2; mvfg_after_chain reads them) */
     if (uim)
@@ -1971,6 +2032,34 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
         mvfg_uimask_pass(cmd, seq); /* last: the game's UI for frame seq+1 is complete by now */
     g_fg_gen_blocks++;
     return true;
+}
+
+/* the worker, in place of LSFG's Record. F4q diet store: the game's display buffer of frame seq under the raw view
+ * first (the driver takes the words when a dispatch is recorded), then MOTION's block as before (target 0: one output),
+ * and LAST - on every path, a generating block or not - the game's frame into P, which the next block reads as its
+ * previous frame and the present thread shows as this frame's real one (loop_label_inline.inc). g_f4q_pseq says the
+ * block of seq made that copy (its slot still decides whether it ran) */
+static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32_t target)
+{
+    if (!g_f4q_diet)
+        return mvfg_record_body(cmd, seq, gens, target);
+    uint32_t gw[8];
+    lh_words(g_f4q_gsrc, 56u /* 8_8_8_8: mvfg.comp px() unpacks 10-bit words itself */, gw);
+    ps5vk_ps5_set_raw_view(g_f4q_gview, gw);
+    const bool r = mvfg_record_body(cmd, seq, gens, 0u);
+    fg_push pc = {};
+    pc.seq = (uint32_t)seq;
+    pc.ntimes = 1u;
+    pc.t = 0.5f;
+    pc.hud_mask = 8u; /* bit 3: copy mode - imageStore(out = P, texelFetch(frameB = the game's frame)) */
+    fg_dispatch(cmd, 6, g_f4q_set_copy, pc, FG_OW, FG_OH);
+    __atomic_store_n(&g_f4q_pseq[seq % 3u], seq, __ATOMIC_RELEASE);
+    if (g_f4q_copies++ == 0)
+        flog("/data/ps5-framegen-logs/ps5-worker.txt",
+             "mvfg: F4q diet store - first block: the game's frame %llu read at %#llx (words %08x %08x %08x %08x), copied "
+             "into P at the block's end\n",
+             (unsigned long long)seq, (unsigned long long)g_f4q_gsrc, gw[0], gw[1], gw[2], gw[3]);
+    return r;
 }
 
 /* the LSFG Guard (mvfg.comp pass 8), recorded by the worker right after LSFG's own passes (loop_label_inline.inc):

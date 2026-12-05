@@ -150,6 +150,9 @@ struct f4_taa_rec
     uint32_t nwait;         /* every WAIT_REG_MEM 0x3c found; the first F4_TAA_MAX_WAIT are listed */
     f4_taa_wait wait[F4_TAA_MAX_WAIT];
     uint16_t hist[256]; /* type-3 packets by opcode (saturating) */
+    /* F4r (THIET-KE-F4R P4): the first DMA_DATA of seven words - the TAA's 208-byte constants come in through it */
+    uint32_t ndma, dma_ctl, dma_bytes;
+    uint64_t dma_src;
 };
 
 /* ---- the fields (see the head of this file) */
@@ -489,6 +492,16 @@ static inline void f4_taa_walk(const uint32_t *w, uint64_t n64, f4_taa_rec *r)
             const uint32_t op = (h >> 8) & 0xffu;
             if (r->hist[op] != 0xffffu)
                 r->hist[op]++;
+            if (op == 0x50u && size == 7u) /* F4r: words 2-3 the source, word 6 the byte count */
+            {
+                if (r->ndma == 0u)
+                {
+                    r->dma_ctl = w[i + 1u];
+                    r->dma_src = (uint64_t)w[i + 2u] | ((uint64_t)w[i + 3u] << 32);
+                    r->dma_bytes = w[i + 6u];
+                }
+                r->ndma++;
+            }
             cls = f4_pm4_class(op, size, &r->flags);
             if (cls == 1u)
             {

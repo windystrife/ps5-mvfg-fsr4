@@ -424,6 +424,13 @@ int main()
         CHECK(!f4q_shape_ok(&f1440, 2560, 1440, 2560, 1440), "Focus at native 1440p, 143 words: odd");
         CHECK(f1440.disp_w[2][0] == 160u && f1440.disp_w[2][1] == 90u, "Focus' third pass at 1440p: 160 x 90");
     }
+    /* 11. F4r (THIET-KE-F4R P4): the first DMA_DATA - the TAA's 208-byte constants' source, from the console's words */
+    {
+        const f4_taa_rec k4 = walk_dump(k_dump_1701, 97), n1440 = walk_dump(k_dump_469, 97);
+        CHECK(k4.ndma == 1u && k4.dma_src == 0x104bbddb90ull, "1080p -> 4K: one DMA_DATA, its source");
+        CHECK(f4pm_dma_src(k4.dma_ctl) == 3u && (k4.dma_bytes & 0x3ffffffu) == 208u, "from an address via L2, 208 bytes");
+        CHECK(n1440.ndma == 1u && n1440.dma_src == 0x104c1bdb10ull, "native 1440p: its own source");
+    }
     printf("pm4_walk_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed != 0;
 }

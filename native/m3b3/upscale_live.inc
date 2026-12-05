@@ -113,6 +113,7 @@ static volatile bool g_ul_stuck = false; /* OFF picked, the launch render did no
 static bool g_ul_removing = false;       /* OFF picked: back to the launch render, then the hook out */
 static uint32_t g_ul_boot_s90 = 0;     /* +0x90 when the hook went in (positive floats compare as their bits) */
 static uint32_t g_ul_boot_rh = 0;      /* the render height then (+0x48): the menu offers it and below */
+static uint32_t g_ul_boot_rw = 0;      /* F4r: and its width (+0x44), for the status line */
 static uint32_t g_ul_boot_s94 = 0;     /* +0x94 then: the live 4K output needs the game's own 2/3 */
 static volatile bool g_ul_out_ok = false; /* the Output row can switch (F4j: any launch at or below 2/3, Frame gen OFF) */
 static volatile bool g_ul_out_can = false; /* F4n: this launch's F4j rule alone, before Frame gen is counted */
@@ -151,6 +152,13 @@ static inline uint32_t ul_ld32(uint64_t p, uint64_t off)
 /* in place of slot 10 (void f(this); the original takes no other argument and returns nothing) */
 /* game resets that have run: the game remakes its images in one, so the UI layer the masks read may have moved */
 static volatile uint32_t g_ul_resets_done = 0;
+/* F4r (THIET-KE-F4R P5): the game's resets seen with the hook in (slot 10 called inside one), sorted by what the
+ * render scale (+0x90) did against the reset before: changed - a live render switch; kept, the post scale (+0x94)
+ * too - a same-size reset (the images remade at the size they had). A picture taken after a switch says so (the
+ * 15 s line, the kit's rswitch=): on the console the wires broke into dots only after a live switch (06/12) */
+static volatile uint32_t g_ul_render_switches = 0, g_ul_same_resets = 0, g_ul_resets_seen = 0;
+static uint32_t g_ul_prev_s90 = 0, g_ul_prev_s94 = 0; /* the scales of the last reset seen (0: the launch's) */
+#define F4R_RESET_FLAG "/data/ps5-fg-f4r-reset" /* F4r P2, by hand: one same-size reset (the file is removed) */
 
 static void ul_slot10_hook(uint64_t self)
 {
@@ -356,6 +364,7 @@ static void ul_install(void)
     g_ul_orig10 = cur;
     g_ul_boot_s90 = s90;
     g_ul_boot_rh = rh;
+    g_ul_boot_rw = ul_ld32(up, 0x44);
     g_ul_boot_s94 = ul_ld32(up, 0x94);
     /* F4j: the Output row at every launch whose render is at most the game's own 2/3 and whose post chain is either
      * the game's 2/3 (QUALITY, PERF 1080P / 720P, a launch upscale: 4K is one reset, as from QUALITY) or the render's
@@ -373,7 +382,8 @@ static void ul_install(void)
      * 4K pairs back (Frame gen asked but not built); while MOTION runs, picking 4K opens the row later (f4n_yield_poll).
      * Each side writes its own variable before it reads the other's (SEQ_CST), and f4n_yield_poll repeats the check */
     const bool fg_asked = sw_on("/data/ps5-fg-f4-fg");
-    const bool fg_holds = fg_asked && __atomic_load_n(&g_f4n_yield, __ATOMIC_SEQ_CST) != F4N_Y_DONE;
+    const int fg_y = __atomic_load_n(&g_f4n_yield, __ATOMIC_SEQ_CST);
+    const bool fg_holds = fg_asked && fg_y != F4N_Y_DONE && fg_y != F4N_Y_BOTH; /* F4q: BOTH keeps the row open */
     out_ok = out_ok && !fg_holds;
 #else
     const bool fg_asked = false;
@@ -435,6 +445,24 @@ static bool ul_request_reset(const char *why, bool say)
     return true;
 }
 
+/* F4r (P2): one reset of the game's with the mode unchanged - the same images remade at the same size, the way a
+ * render switch remakes them. Not while a reset is open, a mode waits (that one goes first), OFF is on its way, or
+ * the hook is out; ul_poll counts it when it has run (g_ul_same_resets) */
+static bool ul_same_size_reset(const char *why, bool say)
+{
+    if (!__atomic_load_n(&g_ul_ready, __ATOMIC_ACQUIRE) || !__atomic_load_n(&g_ul_on, __ATOMIC_ACQUIRE) ||
+        g_ul_req_open || g_ul_mode != g_ul_applied || g_ul_removing || __atomic_load_n(&g_ul_stuck, __ATOMIC_ACQUIRE))
+    {
+        if (say)
+            flog(UL_LOG, "upscale: F4r: same-size reset not asked (%s): hook %s, a reset open %d, wanted %s, images "
+                         "made with %s, OFF on its way %d\n",
+                 why, __atomic_load_n(&g_ul_on, __ATOMIC_ACQUIRE) ? "in" : "out", g_ul_req_open ? 1 : 0,
+                 ul_name(g_ul_mode), ul_name(g_ul_applied), g_ul_removing || g_ul_stuck ? 1 : 0);
+        return false;
+    }
+    return ul_request_reset(why, say);
+}
+
 /* with the live switches (the worker, twice a second) */
 static void ul_poll(void)
 {
@@ -486,11 +514,35 @@ static void ul_poll(void)
     if (s10 != s10_seen)
     {
         s10_seen = s10;
+        {
+            /* F4r (P5): what this reset did to the render scale, against the reset before (the launch's at first) */
+            const uint32_t n90 = g_ul_s10_last[1], n94 = g_ul_s10_last[2];
+            if (g_ul_prev_s90 == 0u)
+                g_ul_prev_s90 = g_ul_boot_s90, g_ul_prev_s94 = g_ul_boot_s94;
+            const bool sw = n90 != g_ul_prev_s90, same = !sw && n94 == g_ul_prev_s94;
+            if (sw)
+                __atomic_add_fetch(&g_ul_render_switches, 1u, __ATOMIC_RELEASE);
+            else if (same)
+                __atomic_add_fetch(&g_ul_same_resets, 1u, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&g_ul_resets_seen, 1u, __ATOMIC_RELEASE);
+            flog(UL_LOG, "upscale: F4r: reset %u was %s (render scale %#x -> %#x, post %#x -> %#x): live render "
+                         "switches %u, same-size resets %u\n",
+                 g_ul_resets_seen, sw ? "a LIVE RENDER SWITCH" : same ? "same-size" : "an output switch", g_ul_prev_s90,
+                 n90, g_ul_prev_s94, n94, g_ul_render_switches, g_ul_same_resets);
+            g_ul_prev_s90 = n90;
+            g_ul_prev_s94 = n94;
+        }
         flog(UL_LOG, "upscale: slot 10 inside a reset (#%llu, %s): scales %#x / %#x; globals render %ux%u, post %ux%u\n",
              (unsigned long long)s10, ul_name(g_ul_s10_last[0]), g_ul_s10_last[1],
              g_ul_s10_last[2], *(volatile uint32_t *)(uintptr_t)UL_G_RENDER,
              *(volatile uint32_t *)(uintptr_t)(UL_G_RENDER + 4), *(volatile uint32_t *)(uintptr_t)UL_G_POST,
              *(volatile uint32_t *)(uintptr_t)(UL_G_POST + 4));
+    }
+    /* F4r (P2): the hand switch - one same-size reset a file (removed once seen) */
+    if (sw_on(F4R_RESET_FLAG))
+    {
+        sw_set(F4R_RESET_FLAG, false);
+        (void)ul_same_size_reset("F4r: same-size reset, " F4R_RESET_FLAG, true);
     }
     /* the wanted mode is not the one the images were made with: ask for the game's reset */
     if (!g_ul_req_open && g_ul_mode != g_ul_applied)
