@@ -162,15 +162,15 @@ enum
 #define G6_FSR4_F4 0 /* PC menu_preview.cpp, and every build but the F4 one */
 #endif
 #define MD_UPS_PICK (G6_FSR4_F4 ? 4 : 2)
-/* the names shown (2026-12-04, the owner's): FSR4-SOLIZ LITE is the student, FSR 4.1.2 the teacher (up to F4h they
- * read FSR4 / FSR4 FULL). Display only: the switches (upscaler-fsr4, upscaler-fsr4full), the status file's ups=
- * values and the logs' chain names (S3_*, P5h_*) and wording are unchanged */
-static const char *const MD_UPS_NAMES[UPS_COUNT] = {"OFF", "GAME TAA", "FSR4-SOLIZ LITE", "FSR 4.1.2", "PSSR"};
+/* the names shown (2026-12-05, the owner's): FSR4-SOLIZ is the student, FSR4 the teacher (2026-12-04: FSR4-SOLIZ
+ * LITE / FSR 4.1.2; up to F4h they read FSR4 / FSR4 FULL). Display only: the switches (upscaler-fsr4,
+ * upscaler-fsr4full), the status file's ups= values and the logs' chain names (S3_*, P5h_*) and wording are unchanged */
+static const char *const MD_UPS_NAMES[UPS_COUNT] = {"OFF", "GAME TAA", "FSR4-SOLIZ", "FSR4", "PSSR"};
 static const char *const MD_UPS_HELP[UPS_COUNT] = {
     "The game’s upscaler as shipped, nothing changed in it.\nEvery launch starts here (native 1440p).",
     "The game’s own TAA upscales from the render resolution\nbelow, until the game closes. OFF: native at once.",
-    "FSR4-SOLIZ LITE (the small network) over GAME TAA, for\nthe size pairs it has. Any other: GAME TAA shows.",
-    "FSR 4.1.2 (the full network, FP16): more GPU time. Same\npairs as FSR4-SOLIZ LITE. Any other: GAME TAA shows.",
+    "FSR4-SOLIZ (the small network) over GAME TAA, for\nthe size pairs it has. Any other: GAME TAA shows.",
+    "FSR4 (the full network, FP16): more GPU time. Same\npairs as FSR4-SOLIZ. Any other: GAME TAA shows.",
     "PSSR, kept on this PS5 Pro (/data/ps5-fg-keep-pssr).\nShown only: it cannot be changed here."};
 /* OFF picked while a lower render runs and the game's reset did not take the launch render back */
 static const char *const MD_UPS_STUCK_HELP =
@@ -282,7 +282,7 @@ static const char *const MD_MODE_HELP[6] = {
 static const char *const MD_RCAS_F4_HELP =
     "FSR4’s own RCAS, as in AMD’s SDK: sharpens the upscaled\npicture before the game’s post and tonemap. At once.";
 static const char *const MD_RCAS_F4_OFF_HELP =
-    "Sharpens FSR4’s output only: pick FSR4-SOLIZ LITE or\nFSR 4.1.2 (Upscaling). GAME TAA is not sharpened here.";
+    "Sharpens the FSR4 chains’ output only: pick FSR4-SOLIZ\nor FSR4 (Upscaling). GAME TAA is not sharpened here.";
 #endif
 /* F4i: the Frame gen row's help - [its value][MOTION runs beside FSR4 this session] - and, while it runs, the Mode
  * row's names and help (one generated frame a real frame; none in 40 -> 120: two do not fit beside FSR4) */

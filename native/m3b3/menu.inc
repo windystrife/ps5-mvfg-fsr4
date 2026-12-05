@@ -591,7 +591,7 @@ static void menu_ups_helps(int ups, bool greyed, const char **ups_help, const ch
     if (known && sz[0] == sz[2] && sz[1] == sz[3])
     {
 #if G6_FSR4_F4
-        /* F4m: FSR4 / FSR 4.1.2 at render = output run as native AA when the table has the pair */
+        /* F4m: FSR4-SOLIZ / FSR4 at render = output run as native AA when the table has the pair */
         const bool naa = (ups == UPS_FSR4 || ups == UPS_FSR4FULL) &&
                          f4_has_pair(ups == UPS_FSR4FULL ? 1 : 0, sz[0], sz[1], sz[2], sz[3]);
 #else

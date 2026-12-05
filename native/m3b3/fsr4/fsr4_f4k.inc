@@ -4,7 +4,7 @@
  * Upscaling > "Capture comparison" (or the switch /data/ps5-fg-compare-go appearing): with the camera still, the
  * display picture the game made (its post chain, tonemap and HUD, before our menu - the game's own buffer, or the ring
  * image on the frame-generation path) is saved once per upscaler: the player's pick first (A), then the others of
- * GAME TAA / FSR4-SOLIZ LITE / FSR 4.1.2, then the pick again (A' - the PC script compares A with A' to tell a scene
+ * GAME TAA / FSR4-SOLIZ / FSR4, then the pick again (A' - the PC script compares A with A' to tell a scene
  * that moved). Each step: the Upscaler set exactly as a menu press does (g_ival + g_menu_values: the worker writes the
  * switches, upscale_live.inc / fsr4_f4.inc follow), then the pick must be live for 4 checks of 30 frames in a row
  * (120 frames: FSR4's history and exposure settle; a chain switch is F4c's free-then-build inside the reservation -
@@ -16,8 +16,8 @@
  * 64KB_R_X tiles as shown + manifest.txt, its last line "done=1"; ps5-fsr4-lite/tools/f4k_compare.py makes the
  * pictures.
  * s8.83 (F4m, owner 12-05: 720p = FSR4 Performance, set against GAME TAA 1440p and 1080p; THIET-KE-F4M-NATIVE-AA-FSR3.md
- * 7.3): at a launch with a Render row and Output 1440P the set also walks the Render row - 1440 (GAME TAA native, FSR4 /
- * FSR 4.1.2 native AA), 1080 (GAME TAA, FSR4 + its Sharpness sweep, FSR 4.1.2), 720 (FSR4, FSR 4.1.2: Performance) -
+ * 7.3): at a launch with a Render row and Output 1440P the set also walks the Render row - 1440 (GAME TAA native, FSR4
+ * native AA), 1080 (GAME TAA, FSR4-SOLIZ + its Sharpness sweep, FSR4), 720 (FSR4-SOLIZ, FSR4: Performance) -
  * the render set with the Upscaler in one menu write (g_render_size: upscale_live.inc asks for the game's reset), a
  * step live only once the sizes running are the wanted ones; a render that does not come drops its group; the
  * player's render and pick come back for A'. Output 4K or no Render row: the single-render set of s8.82. */
@@ -54,8 +54,8 @@ static struct
     int saved;               /* the player's Upscaler pick at the press: the first shot and the last */
     int picks[F4K_MAX_STEPS], npicks, step;
     /* F4l: the step that is A' (the pick again), the image it became, the player's Sharpness level at the press.
-     * s8.82: the Sharpness sweep - right after the first shot of an FSR4 pick (the player's if FSR4 / FSR 4.1.2, else
-     * FSR4-SOLIZ LITE) three more shots of it at LOW, MED, HIGH: sharp_step = the first of them (-1: none),
+     * s8.82: the Sharpness sweep - right after the first shot of an FSR4 pick (the player's if FSR4 / FSR4-SOLIZ, else
+     * FSR4-SOLIZ) three more shots of it at LOW, MED, HIGH: sharp_step = the first of them (-1: none),
      * sharp_lv[step] = 1..3 on them (0: Sharpness OFF), sweep_base_img = the OFF shot they are set against */
     int again_step, sharp_step, again_img, sharp_user;
     int sharp_lv[F4K_MAX_STEPS], sweep_base_img;
@@ -87,7 +87,7 @@ static const char *f4k_ups_key(int u)
 }
 static const char *f4k_ups_label(int u)
 {
-    return u == UPS_TAA ? "GAME TAA" : u == UPS_FSR4 ? "FSR4-SOLIZ LITE" : u == UPS_FSR4FULL ? "FSR 4.1.2" : "OFF";
+    return u == UPS_TAA ? "GAME TAA" : u == UPS_FSR4 ? "FSR4-SOLIZ" : u == UPS_FSR4FULL ? "FSR4" : "OFF";
 }
 /* one raw line appended to the set's manifest (no time prefix: the PC parses key=value words) */
 static void f4k_mf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -570,7 +570,7 @@ static void f4k_arm(void)
     if (g_f4k.multi)
     {
         /* A, then by render (1440 -> 1080 -> 720: 3 resets at most), GAME TAA first in each; no GAME TAA at 720; a
-         * shot equal to A dropped; the sweep on FSR4 (or the player's FSR 4.1.2) at 1080 */
+         * shot equal to A dropped; the sweep on FSR4-SOLIZ (or the player's FSR4) at 1080 */
         const int sweep_r = 1;
         f4k_add_shot(saved, g_f4k.saved_eff, sweep, sweep_r);
         size_t rl = 0;
