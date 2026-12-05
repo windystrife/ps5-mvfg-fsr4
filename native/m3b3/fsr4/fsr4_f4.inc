@@ -879,10 +879,20 @@ static void f4_mem_report(const char *when, uint64_t want, bool worker)
         flog("/data/ps5-framegen-logs/ps5-worker.txt", "fsr4 F4 %s\n", s);
 }
 
+/* F4n (THIET-KE-F4N-4K-FG.md): Output 4K with Frame gen asked at launch. g_f4n_fg_out: the chains left out of the
+ * reservation only because Frame gen holds their memory (not the 400 MiB cap); g_f4n_rest: of the largest such 4K chain,
+ * what is not its history + reprojected (those two go into the Frame gen store once MOTION gives it); g_f4n_split_pool:
+ * set (the Frame gen pool) once the store is given - a 4K chain then makes those two images there and everything else
+ * inside FSR4's block, never outside both (the kernel's free memory stays the game's). Worker thread only. */
+static bool g_f4n_fg_out[F4_NVAR] = {};
+static uint64_t g_f4n_rest = 0;
+static VmaPool g_f4n_split_pool = VK_NULL_HANDLE;
+
 /* ================================================================ the frame worker: Vulkan */
 /* F4b: from the block reserved at module start if there is one; else (or if it has no room, which its size rules out)
- * the lazy path of F4: the allocator's own blocks, then a block of its own */
-static bool f4_buffer(uint32_t bytes, VkBufferUsageFlags usage, VkBuffer *b, VmaAllocation *a, void **map, const char *what)
+ * the lazy path of F4: the allocator's own blocks, then a block of its own. F4n: inside_only - never outside the block */
+static bool f4_buffer(uint32_t bytes, VkBufferUsageFlags usage, VkBuffer *b, VmaAllocation *a, void **map, const char *what,
+                      bool inside_only = false)
 {
     VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bci.size = bytes ? bytes : 16;
@@ -899,14 +909,17 @@ static bool f4_buffer(uint32_t bytes, VkBufferUsageFlags usage, VkBuffer *b, Vma
         r = vmaCreateBuffer(g_f4.va, &bci, &aci, b, a, &info);
         aci.pool = VK_NULL_HANDLE;
         if (r != VK_SUCCESS)
-            F4L("  alloc %-22s %10u bytes: the reserved block gave %d - trying outside it\n", what, bytes, (int)r);
+            F4L("  alloc %-22s %10u bytes: the reserved block gave %d - %s\n", what, bytes, (int)r,
+                inside_only ? "not tried outside it (F4n: the kernel's free memory stays the game's)" : "trying outside it");
     }
-    if (r != VK_SUCCESS)
-        r = vmaCreateBuffer(g_f4.va, &bci, &aci, b, a, &info);
-    if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY && bytes >= (1u << 20))
+    if (r != VK_SUCCESS && !inside_only)
     {
-        aci.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
         r = vmaCreateBuffer(g_f4.va, &bci, &aci, b, a, &info);
+        if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY && bytes >= (1u << 20))
+        {
+            aci.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+            r = vmaCreateBuffer(g_f4.va, &bci, &aci, b, a, &info);
+        }
     }
     if (r != VK_SUCCESS || !info.pMappedData)
     {
@@ -923,8 +936,10 @@ static bool f4_buffer(uint32_t bytes, VkBufferUsageFlags usage, VkBuffer *b, Vma
     g_f4.bytes += bytes;
     return true;
 }
+/* F4n: first - a pool tried before the reserved block (the Frame gen pool, once its store is given); inside_only - never
+ * outside those two */
 static bool f4_image(uint32_t w, uint32_t h, VkFormat fmt, bool storage, bool sampled, VkImage *img, VmaAllocation *a,
-                     VkImageView *view, const char *what)
+                     VkImageView *view, const char *what, VmaPool first = VK_NULL_HANDLE, bool inside_only = false)
 {
     VkImageCreateInfo ici = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ici.imageType = VK_IMAGE_TYPE_2D;
@@ -942,21 +957,35 @@ static bool f4_image(uint32_t w, uint32_t h, VkFormat fmt, bool storage, bool sa
     bool dedicated = false;
     g_f4.last_want = (uint64_t)w * h * (fmt == VK_FORMAT_R16G16B16A16_SFLOAT ? 8u : 4u);
     VkResult r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-    if (g_f4.pool)
+    const char *where = "";
+    if (first)
+    {
+        aci.pool = first;
+        r = vmaCreateImage(g_f4.va, &ici, &aci, img, a, nullptr);
+        aci.pool = VK_NULL_HANDLE;
+        if (r == VK_SUCCESS)
+            where = " in the Frame gen pool (F4n)";
+        else
+            F4L("  alloc %-22s %ux%u: the Frame gen pool gave %d - trying the reserved block\n", what, w, h, (int)r);
+    }
+    if (r != VK_SUCCESS && g_f4.pool)
     {
         aci.pool = g_f4.pool;
         r = vmaCreateImage(g_f4.va, &ici, &aci, img, a, nullptr);
         aci.pool = VK_NULL_HANDLE;
         if (r != VK_SUCCESS)
-            F4L("  alloc %-22s %ux%u: the reserved block gave %d - trying outside it\n", what, w, h, (int)r);
+            F4L("  alloc %-22s %ux%u: the reserved block gave %d - %s\n", what, w, h, (int)r,
+                inside_only ? "not tried outside it (F4n: the kernel's free memory stays the game's)" : "trying outside it");
     }
-    if (r != VK_SUCCESS)
-        r = vmaCreateImage(g_f4.va, &ici, &aci, img, a, nullptr);
-    if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY)
+    if (r != VK_SUCCESS && !inside_only)
     {
-        aci.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
         r = vmaCreateImage(g_f4.va, &ici, &aci, img, a, nullptr);
-        dedicated = true;
+        if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY)
+        {
+            aci.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+            r = vmaCreateImage(g_f4.va, &ici, &aci, img, a, nullptr);
+            dedicated = true;
+        }
     }
     if (r != VK_SUCCESS)
     {
@@ -984,8 +1013,13 @@ static bool f4_image(uint32_t w, uint32_t h, VkFormat fmt, bool storage, bool sa
     VkMemoryRequirements req = {};
     vkGetImageMemoryRequirements(g_f4.dev, *img, &req);
     if (req.size >= (1u << 20))
-        F4L("  alloc %-22s %ux%u: %llu bytes (%.1f MiB)%s\n", what, w, h, (unsigned long long)req.size,
-            (double)req.size / 1048576.0, dedicated ? " (its own memory block, after an out-of-memory in the pool)" : "");
+    {
+        VmaAllocationInfo ai = {};
+        vmaGetAllocationInfo(g_f4.va, *a, &ai);
+        F4L("  alloc %-22s %ux%u: %llu bytes (%.1f MiB) at offset %#llx%s%s\n", what, w, h, (unsigned long long)req.size,
+            (double)req.size / 1048576.0, (unsigned long long)ai.offset, where,
+            dedicated ? " (its own memory block, after an out-of-memory in the pool)" : "");
+    }
     g_f4.bytes += req.size;
     return true;
 }
@@ -1303,14 +1337,19 @@ static void f4_build_step(void)
     }
     if (g_f4.step == V.nk)
     {
+        /* F4n: a 4K chain after Frame gen gave its store: history + reprojected there, the rest in the reserved block,
+         * nothing outside the two */
+        const VmaPool fgp = V.oh == 2160u ? g_f4n_split_pool : VK_NULL_HANDLE;
+        const bool split = fgp != VK_NULL_HANDLE;
         bool ok = f4_image(V.ow, V.oh, VK_FORMAT_R16G16B16A16_SFLOAT, true, true, &g_f4.vimg[0], &g_f4.vimg_a[0],
-                           &g_f4.vview[0], "history");
+                           &g_f4.vview[0], "history", fgp, split);
         ok = ok && f4_image(V.ow, V.oh, VK_FORMAT_R16G16B16A16_SFLOAT, true, true, &g_f4.vimg[1], &g_f4.vimg_a[1],
-                            &g_f4.vview[1], "reprojected");
+                            &g_f4.vview[1], "reprojected", fgp, split);
         ok = ok && f4_image(V.ow, V.oh, VK_FORMAT_R8G8B8A8_UNORM, true, true, &g_f4.vimg[2], &g_f4.vimg_a[2],
-                            &g_f4.vview[2], "recurrent");
+                            &g_f4.vview[2], "recurrent", VK_NULL_HANDLE, split);
         void *m = nullptr;
-        ok = ok && f4_buffer(V.scratch, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &g_f4.scratch, &g_f4.scratch_a, &m, "scratch");
+        ok = ok && f4_buffer(V.scratch, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &g_f4.scratch, &g_f4.scratch_a, &m, "scratch",
+                             split);
         if (ok)
         {
             memset(m, 0, V.scratch);
@@ -1321,7 +1360,7 @@ static void f4_build_step(void)
             if (!f4_w_used(V, i))
                 continue; /* the other family's */
             ok = f4_buffer(f4_w_tab[i].bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &g_f4.wbuf[i], &g_f4.wbuf_a[i], &m,
-                           f4_w_tab[i].name);
+                           f4_w_tab[i].name, split);
             if (ok)
             {
                 memcpy(m, f4_w_tab[i].data, f4_w_tab[i].bytes);
@@ -1331,7 +1370,7 @@ static void f4_build_step(void)
         for (uint32_t i = 0; i < F4_RING && ok; i++)
         {
             ok = f4_buffer(112, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &g_f4.ubo[i],
-                           &g_f4.ubo_a[i], &g_f4.ubo_map[i], "ubo");
+                           &g_f4.ubo_a[i], &g_f4.ubo_map[i], "ubo", split);
             if (ok)
             {
                 memset(g_f4.ubo_map[i], 0, 112);
@@ -1790,6 +1829,10 @@ static bool g_f4fg_asked = false; /* Frame gen ON at launch */
 static VmaPool g_f4fg_pool = VK_NULL_HANDLE;
 static uint64_t g_f4fg_pool_bytes = 0;
 static uint64_t g_f4fg_need = 0; /* F4m: the pool f4fg_build sized (kept even when it then refused) */
+static uint64_t g_f4fg_store_bytes = 0; /* F4n: the store's share of it (the frame ring + the output images, placed first) */
+static bool g_f4fg_pool_kept = false;   /* F4n: MOTION failed and left resources in its pool (not given back) */
+static uint64_t g_f4n_img2 = 0;         /* F4n: two RGBA16F 3840x2160 images as the driver sizes and places them */
+#define F4N_NO_YIELD_FLAG "/data/ps5-fg-f4n-no-yield" /* F4n off: Frame gen keeps the 4K pairs out, as F4m */
 
 /* the kernel's free direct memory: the largest block (2 MiB aligned) and the free blocks summed walking up from 0 (a
  * lower bound, as f4_mem_report says) */
@@ -1945,6 +1988,7 @@ static void f4fg_build(VkDevice device, VmaAllocator allocator)
     for (int i = 0; i < 2 && ok; i++)
         ok = f4fg_place_image(device, LSFG_W, LSFG_H, VK_FORMAT_R8G8B8A8_UNORM, out_use, gran, &at);
     const uint64_t store_bytes = at;
+    g_f4fg_store_bytes = store_bytes; /* F4n */
     const uint64_t rn = (uint64_t)FG_RW * FG_RH;
     ok = ok && f4fg_place_buffer(device, rn * 8u * 3u, gran, &at) && f4fg_place_buffer(device, rn * 4u * 2u, gran, &at) &&
          f4fg_place_buffer(device, FG_TAGS_BYTES, gran, &at) && f4fg_place_buffer(device, FG_MASK_BYTES, gran, &at) &&
@@ -2062,6 +2106,7 @@ static void f4fg_build(VkDevice device, VmaAllocator allocator)
         const uint32_t left = st.statistics.allocationCount;
         if (left == 0)
             vmaDestroyPool(allocator, pool);
+        g_f4fg_pool_kept = left != 0; /* F4n: that memory is not back in the kernel */
         f4fg_refuse("%s; the pool %s", store_ok ? "MOTION could not be built (ps5-worker.txt: the mvfg: lines)" : err.c_str(),
                     left == 0 ? "given back" : "KEPT: MOTION's resources are left in it");
         return;
@@ -2077,6 +2122,196 @@ static void f4fg_build(VkDevice device, VmaAllocator allocator)
     flog("/data/ps5-framegen-logs/ps5-worker.txt", "fsr4 F4i: Frame gen READY (MOTION beside FSR4, pool %.1f MiB)\n",
          (double)need / 1048576.0);
     f4_mem_report("after F4i's Frame gen pool", 0, true);
+}
+
+/* ================================================================ F4n: Output 4K with Frame gen asked at launch */
+/* THIET-KE-F4N-4K-FG.md (option B2). MOTION runs at 1440p output only, so 4K and MOTION never run together: picking
+ * Output 4K stops MOTION for the session and its store - the frame ring and the output images, made first in the Frame
+ * gen pool - holds the 4K chain's history + reprojected; the rest of that chain fits FSR4's own block. No pool is made
+ * or destroyed for it and the kernel's free memory does not move. Frame gen stays off until the next launch (its row
+ * stays ON). Also: Frame gen asked but not built - FSR4 takes its 4K-sized block back at once. */
+static VkResult f4n_make_pool(VmaAllocator allocator, uint64_t bytes, VmaPool *pool)
+{
+    VmaAllocationCreateInfo aci = {};
+    aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
+    uint32_t type = 0;
+    VkResult r = vmaFindMemoryTypeIndex(allocator, ~0u, &aci, &type);
+    VmaPoolCreateInfo pci = {};
+    pci.memoryTypeIndex = type;
+    pci.blockSize = bytes;
+    pci.minBlockCount = 1;
+    pci.maxBlockCount = 1;
+    *pool = VK_NULL_HANDLE;
+    if (r == VK_SUCCESS)
+        r = vmaCreatePool(allocator, &pci, pool);
+    if (r != VK_SUCCESS)
+        *pool = VK_NULL_HANDLE;
+    return r;
+}
+/* the 4K pairs Frame gen held are back (both ways in: the store given, or Frame gen not built) */
+static void f4n_pairs_back(void)
+{
+    for (int v = 0; v < F4_NVAR; v++)
+        if (g_f4n_fg_out[v])
+            g_f4.left_out[v] = false;
+}
+/* module start, after f4fg_build and the FSR 3.1 dry run (f4_defer) */
+static void f4n_after_fg(VkDevice device, VmaAllocator allocator)
+{
+    if (g_f4n_rest == 0)
+        return; /* no 4K pair in this build's table */
+    if (__atomic_load_n(&g_f4fg_on, __ATOMIC_ACQUIRE))
+    {
+        /* (a) MOTION runs: would its store take the 4K chain's two largest images, and the rest FSR4's block? */
+        VmaAllocatorInfo vai = {};
+        vmaGetAllocatorInfo(allocator, &vai);
+        VkPhysicalDeviceProperties pp = {};
+        vkGetPhysicalDeviceProperties(vai.physicalDevice, &pp);
+        const uint64_t gran = pp.limits.bufferImageGranularity ? pp.limits.bufferImageGranularity : 1u;
+        VkMemoryRequirements r = {};
+        const bool ok = f4fg_req_image(device, 3840u, 2160u, VK_FORMAT_R16G16B16A16_SFLOAT,
+                                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                           VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, /* f4_image's */
+                                       1u, &r);
+        uint64_t at = 0;
+        if (ok)
+        {
+            f4fg_place_req(r, gran, &at, nullptr);
+            f4fg_place_req(r, gran, &at, nullptr);
+        }
+        g_f4n_img2 = at;
+        const bool off = sw_on(F4N_NO_YIELD_FLAG);
+        const bool fits = ok && g_f4n_img2 <= g_f4fg_store_bytes && g_f4n_rest + (16ull << 20) <= g_f4.pool_bytes;
+        F4L("F4n: 4K by yielding Frame gen: FSR4's two 4K images need %.1f MiB of the store's %.1f; the rest of the largest "
+            "4K chain %.1f MiB (+16 margin) of FSR4's %.1f - %s\n",
+            (double)g_f4n_img2 / 1048576.0, (double)g_f4fg_store_bytes / 1048576.0, (double)g_f4n_rest / 1048576.0,
+            (double)g_f4.pool_bytes / 1048576.0,
+            off    ? "OFF by " F4N_NO_YIELD_FLAG
+            : fits ? "FITS: the Output row is open, picking 4K stops MOTION for this session"
+                   : "SHORT: Output stays 1440P while Frame gen is on");
+        __atomic_store_n(&g_f4n_yield, fits && !off ? F4N_Y_CAN : F4N_Y_NO, __ATOMIC_SEQ_CST);
+        return;
+    }
+    if (g_f4fg_pool_kept || !g_f4.pool)
+        return; /* (c) MOTION's resources are left in its pool, or FSR4 has no block: as F4m */
+    /* (b) Frame gen asked but not built, its pool given back: FSR4's block regrown to the size with its 4K pairs */
+    VmaDetailedStatistics st = {};
+    vmaCalculatePoolStatistics(allocator, g_f4.pool, &st);
+    uint64_t big = 0, sum = 0;
+    f4fg_free(&big, &sum);
+    const uint64_t was = g_f4.pool_bytes, want = g_f4j_need_all;
+    if (st.statistics.allocationCount != 0 || want <= was || sum + was < want + F4FG_HEADROOM)
+    {
+        F4L("F4n: Frame gen was asked but not built; FSR4's block stays %.1f MiB (%u allocations in it, %.1f MiB wanted, the "
+            "kernel has %.1f MiB free) - Output stays 1440P\n",
+            (double)was / 1048576.0, st.statistics.allocationCount, (double)want / 1048576.0, (double)sum / 1048576.0);
+        return;
+    }
+    vmaDestroyPool(allocator, g_f4.pool);
+    g_f4.pool = VK_NULL_HANDLE;
+    VkResult rc = f4n_make_pool(allocator, want, &g_f4.pool);
+    if (rc != VK_SUCCESS)
+    {
+        const VkResult rc2 = f4n_make_pool(allocator, was, &g_f4.pool);
+        F4L("F4n: FSR4's block of %.1f MiB FAILED %d; back to %.1f MiB: %s - Output stays 1440P\n", (double)want / 1048576.0,
+            (int)rc, (double)was / 1048576.0, rc2 == VK_SUCCESS ? "made" : "FAILED too (FSR4 allocates lazily, as F4)");
+        if (rc2 != VK_SUCCESS)
+            g_f4.pool_bytes = 0;
+        return;
+    }
+    g_f4.pool_bytes = want;
+    f4n_pairs_back();
+    __atomic_store_n(&g_f4n_yield, F4N_Y_DONE, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_ul_out_ok, __atomic_load_n(&g_ul_out_can, __ATOMIC_SEQ_CST), __ATOMIC_SEQ_CST);
+    F4L("F4n: Frame gen was asked but not built: FSR4's reservation %.1f -> %.1f MiB (its 4K pairs are back), the Output "
+        "row opens\n",
+        (double)was / 1048576.0, (double)want / 1048576.0);
+    flog("/data/ps5-framegen-logs/ps5-worker.txt",
+         "fsr4 F4n: Frame gen was asked but not built: FSR4's reservation %.1f -> %.1f MiB, the Output row opens\n",
+         (double)was / 1048576.0, (double)want / 1048576.0);
+    f4_mem_report("F4n: after FSR4's block took its 4K size", 0, true);
+}
+/* twice a second (f4_poll, the frame worker: the same thread that records MOTION's frames) */
+static void f4n_yield_poll(void)
+{
+    static int s_want = 0;
+    static uint64_t s_t0 = 0, s_seq0 = 0;
+    const int y = __atomic_load_n(&g_f4n_yield, __ATOMIC_SEQ_CST);
+    if (y == F4N_Y_DONE)
+    {
+        /* ul_install may have come after (it reads g_f4n_yield too); a cheap repeat either way */
+        if (__atomic_load_n(&g_ul_out_can, __ATOMIC_SEQ_CST) && !__atomic_load_n(&g_ul_out_ok, __ATOMIC_SEQ_CST))
+            __atomic_store_n(&g_ul_out_ok, true, __ATOMIC_SEQ_CST);
+        return;
+    }
+    if (y == F4N_Y_CAN)
+    {
+        /* Output 4K (with GAME TAA under it: the row is live) on two polls in a row - a second to press back */
+        const bool want = sw_on(UL_FLAG_OUT4K) && sw_on(UL_FLAG_TAA);
+        s_want = want ? s_want + 1 : 0;
+        if (s_want < 2)
+            return;
+        __atomic_store_n(&g_f4fg_on, false, __ATOMIC_SEQ_CST); /* no generated frame recorded from here (gens 0) */
+        __atomic_store_n(&g_f4n_gave, true, __ATOMIC_SEQ_CST);
+        s_t0 = tsc();
+        s_seq0 = __atomic_load_n(&g_flip_seq, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&g_f4n_yield, F4N_Y_STOPPING, __ATOMIC_SEQ_CST);
+        F4L("F4n: Output 4K picked with Frame gen running: MOTION stops now (no generated frames from here), its store "
+            "goes to FSR4 once the frames in flight are done\n");
+        flog("/data/ps5-framegen-logs/ps5-worker.txt", "fsr4 F4n: Output 4K picked: MOTION stops for this session\n");
+        return;
+    }
+    if (y != F4N_Y_STOPPING)
+        return;
+    /* the blocks MOTION recorded run in the game's stream up to ~3 frames later: 30 real frames and 1.5 s, or 10 s
+     * when the game shows nothing new (the system menu) - its GPU work is long over then */
+    const uint64_t frames = __atomic_load_n(&g_flip_seq, __ATOMIC_ACQUIRE) - s_seq0;
+    const uint64_t ns = TSC_NS(s_t0, tsc());
+    if (!((frames >= 30u && ns >= 1500000000ull) || ns >= 10000000000ull))
+        return;
+    g_fg_ready = false;            /* mvfg.inc: nothing of MOTION's records or resolves any more */
+    lsfg::Backend *const b = g_backend;
+    g_backend = nullptr;
+    delete b;                      /* the store's five images back into the Frame gen pool */
+    VmaDetailedStatistics st = {};
+    vmaCalculatePoolStatistics(g_f4.va, g_f4fg_pool, &st);
+    uint64_t big = 0, sum = 0;
+    f4fg_free(&big, &sum);
+    /* the game's reset to 4K: ~64 MiB the first time it has an upscale step at all (render below post), else none */
+    const bool upscaled = g_ul_boot_s90 != g_ul_boot_s94 || g_ul_applied != UL_KEEP;
+    const uint64_t need_k = upscaled ? F4FG_HEADROOM : (144ull << 20);
+    F4L("F4n: MOTION is quiet (%llu real frames, %.0f ms): the store's %.1f MiB are back in the Frame gen pool - %.1f MiB "
+        "used by %u allocations, largest free range %.1f MiB (%.1f needed); the kernel has %.1f MiB free (%.0f wanted)\n",
+        (unsigned long long)frames, (double)ns / 1e6, (double)g_f4fg_store_bytes / 1048576.0,
+        (double)st.statistics.allocationBytes / 1048576.0, st.statistics.allocationCount,
+        (double)st.unusedRangeSizeMax / 1048576.0, (double)g_f4n_img2 / 1048576.0, (double)sum / 1048576.0,
+        (double)need_k / 1048576.0);
+    if (st.unusedRangeSizeMax >= g_f4n_img2 && sum >= need_k)
+    {
+        f4n_pairs_back();
+        g_f4n_split_pool = g_f4fg_pool;
+        __atomic_store_n(&g_f4n_yield, F4N_Y_DONE, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&g_ul_out_ok, __atomic_load_n(&g_ul_out_can, __ATOMIC_SEQ_CST), __ATOMIC_SEQ_CST);
+        F4L("F4n: Output opens - FSR4's 4K pairs build history + reprojected in the Frame gen pool, the rest in its own "
+            "%.1f MiB; Frame gen stays off until the next launch\n",
+            (double)g_f4.pool_bytes / 1048576.0);
+        flog("/data/ps5-framegen-logs/ps5-worker.txt", "fsr4 F4n: Output opens (4K pairs in the Frame gen store)\n");
+    }
+    else
+    {
+        char why[160];
+        if (st.unusedRangeSizeMax < g_f4n_img2)
+            snprintf(why, sizeof(why), "the Frame gen pool's largest free range is %.1f MiB, %.1f needed",
+                     (double)st.unusedRangeSizeMax / 1048576.0, (double)g_f4n_img2 / 1048576.0);
+        else
+            snprintf(why, sizeof(why), "the kernel has %.1f MiB free, %.0f wanted for the game's reset", (double)sum / 1048576.0,
+                     (double)need_k / 1048576.0);
+        sw_set(UL_FLAG_OUT4K, false);
+        __atomic_store_n(&g_f4n_yield, F4N_Y_FAILED, __ATOMIC_SEQ_CST);
+        F4L("F4n: Output 4K NOT opened: %s - Output back to 1440P; Frame gen stays off until the next launch\n", why);
+        flog("/data/ps5-framegen-logs/ps5-worker.txt", "fsr4 F4n: Output 4K NOT opened: %s\n", why);
+    }
+    f4_mem_report("F4n: after Frame gen gave its store", 0, true);
 }
 
 /* ================================================================ F4m part B: FSR 3.1 frame gen beside FSR4, dry run */
@@ -2563,7 +2798,8 @@ static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
     {
         __atomic_store_n(&g_ul_out_ok, false, __ATOMIC_RELEASE);
         F4L("F4i: Frame gen ON at launch (" F4FG_FLAG "): FSR4's 4K-output pairs are left out of its reservation and "
-            "the Output row stays at 1440P - their memory is MOTION's\n");
+            "the Output row starts at 1440P; picking 4K stops MOTION for this session and gives its store to those pairs "
+            "(F4n)\n");
     }
     else
         F4L("F4i: Frame gen OFF at launch (the menu's Frame gen row, then restart the game): real frames only\n");
@@ -2595,10 +2831,17 @@ static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
             const bool fg_out = false;
 #endif
             g_f4.left_out[v] = over || fg_out;
+            g_f4n_fg_out[v] = fg_out && !over; /* F4n: Output 4K brings these back */
+            if (!over && V.oh == 2160u)
+            {
+                /* F4n: what a 4K chain keeps in FSR4's block once history + reprojected sit in the Frame gen store */
+                const uint64_t two = (uint64_t)V.ow * V.oh * 16u, rest = one[v] > two ? one[v] - two : 0;
+                g_f4n_rest = rest > g_f4n_rest ? rest : g_f4n_rest;
+            }
             F4L("  chain %-8s (%s, %s): %d kernels, needs %.1f MiB%s%s%s\n", V.name, V.family ? "FSR4 FULL" : "FSR4", V.what,
                 V.nk, (double)one[v] / 1048576.0,
                 over     ? " - LEFT OUT: over the 400 MiB the reservation may take"
-                : fg_out ? " - LEFT OUT: Frame gen is on (F4i), its memory is MOTION's"
+                : fg_out ? " - LEFT OUT while Frame gen runs (F4i); Output 4K brings it back (F4n)"
                          : "",
                 f4_untrained(V) ? " - outside the student's trained range (1.333x-2.0x)" : "",
                 !(f4_native(V) && V.family == 1) ? ""
@@ -2662,6 +2905,8 @@ static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
         f4fg_build(device, allocator); /* F4i: MOTION beside FSR4, or nothing (the F4 log says why) */
     if (g_f4fg_asked || sw_on(F4M_DRY_FLAG))
         f4m_fsr3_dry(device, allocator); /* F4m part B: FSR 3.1 FG's memory as UE sizes it, nothing kept */
+    if (g_f4fg_asked)
+        f4n_after_fg(device, allocator); /* F4n: can Output 4K take MOTION's store - or FSR4's 4K pairs back now */
 #endif
     g_f4.deferred = true;
     pthread_attr_t attr;
@@ -2759,6 +3004,7 @@ static void f4_poll(void)
         }
         calls_prev = c;
     }
+    f4n_yield_poll(); /* F4n: Output 4K picked while MOTION runs - MOTION gives its store */
 #endif
 }
 /* every loop of the frame worker: one slow step at the most, then this frame's blocks */

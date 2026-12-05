@@ -254,6 +254,19 @@ static lsfg::Backend *g_backend = nullptr;
  * launch, memory permitting); and the pool every allocation of that build step goes into (patch_lsfg_store.py gives
  * LSFG's image makers lsfg_alloc_pool(); mvfg.inc's fg_image / fg_buffer read g_alloc_pool). Null outside that step. */
 static volatile bool g_f4fg_on = false;
+/* F4n (THIET-KE-F4N-4K-FG.md, the owner 12-05: "lam luon ca phan de len 1080p - 4k duoc"): Output 4K picked while
+ * MOTION runs - MOTION stops for the session and its store (the frame ring and the output images, the first 160 MiB of
+ * the FG pool) holds the 4K chain's history and reprojected images. Written by the frame worker (fsr4_f4.inc
+ * f4n_after_fg / f4n_yield_poll), read by upscale_live.inc and menu.inc. DONE and FAILED last the session. */
+#ifndef F4N_Y_NO
+#define F4N_Y_NO 0       /* no yield this session (no Frame gen, it does not fit, or /data/ps5-fg-f4n-no-yield) */
+#define F4N_Y_CAN 1      /* MOTION runs and gives its store when Output 4K is picked */
+#define F4N_Y_STOPPING 2 /* 4K picked: MOTION stopped, the frames in flight are being waited out */
+#define F4N_Y_DONE 3     /* the 4K pairs are back (the store given, or Frame gen asked but not built) */
+#define F4N_Y_FAILED 4   /* the store was given but 4K could not use it: Output 1440P, Frame gen off */
+#endif
+static volatile int g_f4n_yield = F4N_Y_NO;
+static volatile bool g_f4n_gave = false; /* F4n: MOTION stopped for Output 4K this session (the menu's Frame gen help) */
 /* F4j: UNLOCK FG 120HZ (Mode 60 -> 120 with MOTION beside FSR4, the base below 60): the generated frame's phase follows
  * the real frame rate - t = 1 - vblank / (EMA of the game's flip intervals), 0.5 .. 0.75 - because it is shown one
  * vblank before the next real frame, not halfway. Set by poll_live_switches (adapt), measured by flip_hook

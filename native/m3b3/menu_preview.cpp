@@ -101,6 +101,14 @@ static void page_samples(const int *v, bool hdr, int out_now, int render_top)
         s.ups_greyed = getenv("MD_UPS_GREYED") != nullptr;
     }
     s.f4fg_now = getenv("MD_F4FG_NOW") != nullptr; /* F4i/F4j: MOTION runs beside FSR4 (the Mode row's FG names) */
+    /* F4n: MD_OUT_YIELD=1..4 - Frame gen giving way to Output 4K (1 can, 2 stopping, 3 done, 4 failed: row greyed) */
+    if (const char *e = getenv("MD_OUT_YIELD"))
+    {
+        s.out_yield = atoi(e);
+        s.f4fg_yield = s.out_yield >= 2 && v[IT_F4FG] == 1;
+        if (s.out_yield == 4)
+            s.out_off = true, s.out_off_help = MD_OUT_YIELD_HELP[2];
+    }
     s.rcas_f4 = v[IT_UPSCALER] == UPS_FSR4 || v[IT_UPSCALER] == UPS_FSR4FULL; /* F4l: as menu.inc */
     md_build_pages(s);
 }
@@ -170,6 +178,9 @@ int main(int argc, char **argv)
     check("render off", 0, MD_RENDER_OFF_HELP);
     check("output off", 0, MD_OUT_OFF_HELP);
     check("output no live", 0, MD_OUT_NOLIVE_HELP);
+    for (int i = 0; i < 3; i++)
+        check("output yield", i, MD_OUT_YIELD_HELP[i]); /* F4n */
+    check("frame gen yield", 0, MD_F4FG_YIELD_HELP);
     for (int i = 0; i < 6; i++)
         check("mode with frame gen", i, MD_MODE_FG_HELP[i]);
     for (int i = 0; i < 4; i++)

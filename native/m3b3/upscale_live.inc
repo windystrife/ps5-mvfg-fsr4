@@ -115,6 +115,7 @@ static uint32_t g_ul_boot_s90 = 0;     /* +0x90 when the hook went in (positive 
 static uint32_t g_ul_boot_rh = 0;      /* the render height then (+0x48): the menu offers it and below */
 static uint32_t g_ul_boot_s94 = 0;     /* +0x94 then: the live 4K output needs the game's own 2/3 */
 static volatile bool g_ul_out_ok = false; /* the Output row can switch (F4j: any launch at or below 2/3, Frame gen OFF) */
+static volatile bool g_ul_out_can = false; /* F4n: this launch's F4j rule alone, before Frame gen is counted */
 static uint64_t g_ul_orig10 = 0;
 static volatile uint32_t g_ul_mode = UL_KEEP;    /* wanted: the worker writes, the hook reads */
 static volatile uint32_t g_ul_applied = UL_KEEP; /* the mode the current images were made with (latched in a reset) */
@@ -354,13 +355,18 @@ static void ul_install(void)
      * through the game's reset). The render never goes above the launch value (ul_slot10_hook). Up to F4i: QUALITY only */
     const uint32_t s94 = g_ul_boot_s94;
     const bool post1440 = s94 == UL_POST_1440, post_eq = s94 == s90;
-    bool out_ok = G6_FSR4_F4 ? s90 <= UL_POST_1440 && (post1440 || post_eq)
-                             : s90 == UL_POST_1440 && post1440; /* the other builds: QUALITY only, as before */
+    const bool can = G6_FSR4_F4 ? s90 <= UL_POST_1440 && (post1440 || post_eq)
+                                : s90 == UL_POST_1440 && post1440; /* the other builds: QUALITY only, as before */
+    bool out_ok = can;
+    __atomic_store_n(&g_ul_out_can, can, __ATOMIC_SEQ_CST);
 #if G6_FSR4_F4 && G6_FSR4_FG
     /* F4i: Frame gen asked at launch keeps the output at 1440p (its memory is MOTION's) - read here too, so the order
-     * of this bring-up and FSR4's module start (fsr4_f4.inc f4_defer) does not matter */
+     * of this bring-up and FSR4's module start (fsr4_f4.inc f4_defer) does not matter. F4n: unless FSR4 already has its
+     * 4K pairs back (Frame gen asked but not built); while MOTION runs, picking 4K opens the row later (f4n_yield_poll).
+     * Each side writes its own variable before it reads the other's (SEQ_CST), and f4n_yield_poll repeats the check */
     const bool fg_asked = sw_on("/data/ps5-fg-f4-fg");
-    out_ok = out_ok && !fg_asked;
+    const bool fg_holds = fg_asked && __atomic_load_n(&g_f4n_yield, __ATOMIC_SEQ_CST) != F4N_Y_DONE;
+    out_ok = out_ok && !fg_holds;
 #else
     const bool fg_asked = false;
 #endif
@@ -369,7 +375,8 @@ static void ul_install(void)
          s94,
          out_ok      ? (post1440 ? "post already 1440p: 4K is one reset"
                                  : "post = render: GAME TAA raises the post chain to 1440p / 4K through the game's reset")
-         : fg_asked  ? "Frame gen is ON this launch: the output stays 1440p (its memory is MOTION's)"
+         : can && fg_asked ? "Frame gen is ON this launch: the output stays 1440p until 4K is picked (F4n: MOTION then gives "
+                       "its store to FSR4)"
          : s90 > UL_POST_1440 ? "the render is above the game's own 2/3"
                               : "the post chain is neither 2/3 nor the render's scale");
     __atomic_store_n(&g_ul_ready, true, __ATOMIC_RELEASE);

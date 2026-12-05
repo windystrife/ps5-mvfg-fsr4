@@ -701,6 +701,13 @@ static void menu_refresh(void)
                      : menu_ul_ready() && !menu_out_live() ? MD_OUT_NOLIVE_HELP
                                                               : MD_OUT_OFF_HELP;
     s.f4fg_now = __atomic_load_n(&g_f4fg_on, __ATOMIC_ACQUIRE); /* F4i */
+    {
+        const int y = __atomic_load_n(&g_f4n_yield, __ATOMIC_ACQUIRE); /* F4n */
+        s.out_yield = y;
+        s.f4fg_yield = __atomic_load_n(&g_f4n_gave, __ATOMIC_ACQUIRE) && g_ival[IT_F4FG] == 1;
+        if (out_off && taa && y == F4N_Y_FAILED)
+            s.out_off_help = MD_OUT_YIELD_HELP[2];
+    }
 #if G6_FSR4_F4
     s.f4k_help = g_f4k_last[0][0] ? g_f4k_last[0] : nullptr; /* F4k */
     s.f4k_fg_help = g_f4k_last[1][0] ? g_f4k_last[1] : nullptr;
@@ -921,7 +928,12 @@ static int menu_out_now(void)
 static bool menu_out_live(void)
 {
 #if G6_MVVIEW
-    return __atomic_load_n(&g_ul_out_ok, __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&g_ul_out_ok, __ATOMIC_ACQUIRE))
+        return true;
+    /* F4n: Frame gen asked at launch and runs - picking 4K is allowed: MOTION gives its store first (fsr4_f4.inc
+     * f4n_yield_poll), and only then does upscale_live.inc ask the game for the reset (it looks at g_ul_out_ok) */
+    const int y = __atomic_load_n(&g_f4n_yield, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&g_ul_out_can, __ATOMIC_ACQUIRE) && (y == F4N_Y_CAN || y == F4N_Y_STOPPING);
 #else
     return false;
 #endif
@@ -1952,7 +1964,8 @@ static void menu_poll(void)
     static int render_top_seen = -1, upscaler_seen = -1, state_seen = 0, out_seen = -2;
     static uint32_t sizes_seen = 0;
     const int render_top = menu_render_top(), upscaler = menu_upscaler_now(), state = menu_ups_state();
-    const int out = menu_out_now() + (menu_out_live() ? 8 : 0); /* the live output, as it switches */
+    const int out = menu_out_now() + (menu_out_live() ? 8 : 0) + 16 * g_f4n_yield; /* the live output, as it switches;
+                                                                                      * F4n: Frame gen giving way */
     const uint32_t sizes = menu_ups_sizes_key(); /* the render / output running now (the rows' "Now:" help) */
 #if G6_FSR4_F4
     static uint32_t f4k_seen = 0; /* F4k: a row's "Last: ..." changed */

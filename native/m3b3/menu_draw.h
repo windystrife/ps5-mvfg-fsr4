@@ -337,6 +337,15 @@ static const char *const MD_OUT_NOLIVE_HELP =
 #endif
 /* ... PSSR runs */
 static const char *const MD_OUT_PSSR_HELP = "PSSR upscales to the game’s own output.\nShown only.";
+/* F4n (THIET-KE-F4N-4K-FG.md): the Output row while Frame gen asked at launch can give way to 4K - [0] at 1440P (MOTION
+ * runs, 4K not picked), [1] 4K picked (MOTION stopping), [2] the store was given but 4K could not use it */
+static const char *const MD_OUT_YIELD_HELP[3] = {
+    "4K here stops Frame gen until the next launch: its\nmemory goes to FSR4’s 4K. 1440P keeps Frame gen.",
+    "Stopping Frame gen for 4K (a few seconds), then the\ngame resets to 3840x2160. Frame gen: next launch.",
+    "4K could not get Frame gen’s memory (see the FSR4\nlog). Output stays 1440P; Frame gen: next launch."};
+/* ... and the Frame gen row once Output 4K took its memory */
+static const char *const MD_F4FG_YIELD_HELP =
+    "Stopped this session: Output 4K took its memory.\nStill ON: it runs again at the next launch.";
 
 /* what the pages are built from */
 struct md_state
@@ -355,6 +364,8 @@ struct md_state
     /* when set (menu.inc, with what runs now): the Upscaler and Render rows' help, the greyed Output row's help */
     const char *ups_help = nullptr, *render_help = nullptr, *out_off_help = nullptr;
     bool f4fg_now = false; /* F4i: MOTION runs beside FSR4 this session (menu.inc: g_f4fg_on) */
+    int out_yield = 0;       /* F4n: g_f4n_yield (0 none, 1 can give way to 4K, 2 stopping, 3 done, 4 failed) */
+    bool f4fg_yield = false; /* F4n: Frame gen stopped this session for Output 4K (its row still ON) */
     const char *f4k_help = nullptr, *f4k_fg_help = nullptr; /* F4k: the rows' last result (menu.inc g_f4k_last) */
     bool rcas_f4 = false; /* F4l: the upscaler is FSR4 (either): the Sharpness row drives the chain's RCAS */
 };
@@ -392,7 +403,7 @@ static void md_page_set(int page, const int *ids, int n, const md_state &s)
             }
         }
         else if (id == IT_F4FG)
-            it.help = MD_F4FG_HELP[v == 1 ? 1 : 0][s.f4fg_now ? 1 : 0];
+            it.help = s.f4fg_yield ? MD_F4FG_YIELD_HELP : MD_F4FG_HELP[v == 1 ? 1 : 0][s.f4fg_now ? 1 : 0];
         else if (id == IT_F4K_CMP && s.f4k_help)
             it.help = s.f4k_help;
         else if (id == IT_F4K_FG)
@@ -420,6 +431,10 @@ static void md_page_set(int page, const int *ids, int n, const md_state &s)
             it.help = MD_OUT_HELP[o][s.out_now >= 0 && s.out_now != o];
             if (s.out_off)
                 it.greyed = true, it.help = s.out_off_help ? s.out_off_help : MD_OUT_OFF_HELP;
+            else if (s.out_yield == 1 && o == OUT_1440) /* F4n: MOTION runs and would give way */
+                it.help = MD_OUT_YIELD_HELP[0];
+            else if ((s.out_yield == 1 || s.out_yield == 2) && o == OUT_4K)
+                it.help = MD_OUT_YIELD_HELP[1];
         }
         else if (id == IT_RENDER)
         {
