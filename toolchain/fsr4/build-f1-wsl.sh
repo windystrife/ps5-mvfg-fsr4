@@ -36,6 +36,10 @@
 #   model from ps5-fsr4-lite/p2/model_native; every other pair's files byte for byte as f4mt/); F4_TEA=f4mt builds the
 #   quality model at 1.0x as F4m. The student's native AA chain counts as trained when its checkpoint says
 #   "trained scales 1/..." (gen_f4_h.py F4_STU_NATIVE).
+#   F4n final (2026-12-05, the last ghost fix + native AA student): the student from $RUN14/f4n_b1500n1500 = the f4m_t9
+#   command with runs/s3_t10b/step_1500.pt (ghost fix round 2, every pair but native AA) and --native-ckpt
+#   runs/s3_t10n/step_1500.pt (the native AA chain S3_stun only: trained at 1.0x against FSR4's Native AA model, own
+#   weights in/w_S3n_*.bin, 24 student weight buffers); F4_STU=f4m_t10a1500 builds F4m t10a's student.
 set -euo pipefail
 export PATH=/usr/lib/llvm-18/bin:$PATH
 R="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"; TC=$R/toolchain; M3=$R/native/m3b3; F=$M3/fsr4
@@ -50,7 +54,7 @@ if [ "${G6_FSR4_F4:-0}" = 1 ]; then
   F4_OUT=${F4_OUT:-ps5-fg-f4.elf}
   # F4e: the chains whose last kernel keeps the output's alpha -> $RUN14/f4e (student) and $RUN14/f4et (teacher);
   # f4d/ and f4dt/ stay F4d's (the launch-profile pairs, alpha 0), f4/ and f4t/ F4c's
-  F4_STU=${F4_STU:-f4m_t10a1500}
+  F4_STU=${F4_STU:-f4n_b1500n1500}
   [ -f "$RUN14/$F4_STU/jobs.txt" ] || { echo "no F4j chains at $RUN14/$F4_STU (see this script's header)"; exit 1; }
   # F4c: the teacher (FSR4-Lite FP16 fp16P5h, menu "FSR4 FULL"): its kernels and weights from ps5-fsr4-lite/p2, copied to
   # $RUN14/f4t by fsr4/make_teacher_chain.py (made here when it is not there yet; delete the folder to remake it)
