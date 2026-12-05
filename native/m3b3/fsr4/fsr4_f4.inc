@@ -1766,6 +1766,8 @@ static void f4_log_profile(const char *when, uint32_t lw, uint32_t lh, uint32_t 
 
 /* F4j: FSR4's reservation as it would be with its 4K pairs kept (f4_defer) - for the "4K beside Frame gen" line */
 static uint64_t g_f4j_need_all = 0;
+/* F4m: FSR4's reservation with its 1440p-output pairs only (f4_defer) - what it keeps beside a frame generator */
+static uint64_t g_f4m_need_1440 = 0;
 #if G6_FSR4_FG
 /* ================================================================ F4i: MOTION frame generation x2 beside FSR4 */
 /* The menu's Frame gen row (menu.inc, flag "f4-fg") asks for it at the next launch. Then, at module start:
@@ -1785,6 +1787,7 @@ static bool worker_run(void (*fn)(void *), void *arg, uint32_t timeout_ms); /* l
 static bool g_f4fg_asked = false; /* Frame gen ON at launch */
 static VmaPool g_f4fg_pool = VK_NULL_HANDLE;
 static uint64_t g_f4fg_pool_bytes = 0;
+static uint64_t g_f4fg_need = 0; /* F4m: the pool f4fg_build sized (kept even when it then refused) */
 
 /* the kernel's free direct memory: the largest block (2 MiB aligned) and the free blocks summed walking up from 0 (a
  * lower bound, as f4_mem_report says) */
@@ -1815,16 +1818,15 @@ static uint64_t f4fg_align(uint64_t v, uint64_t a)
 {
     return a > 1u ? (v + a - 1u) / a * a : v;
 }
-/* one image as the driver sizes it (a throw-away image of the same create info), placed at the next free byte past
- * *at that its alignment and the buffer-image granularity allow */
-static bool f4fg_place_image(VkDevice device, uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage, uint64_t gran,
-                             uint64_t *at)
+/* one image as the driver sizes it (a throw-away image of the same create info, no memory bound), and one buffer */
+static bool f4fg_req_image(VkDevice device, uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage, uint32_t mips,
+                           VkMemoryRequirements *r)
 {
     VkImageCreateInfo ici = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ici.imageType = VK_IMAGE_TYPE_2D;
     ici.format = fmt;
     ici.extent = {w, h, 1};
-    ici.mipLevels = 1;
+    ici.mipLevels = mips ? mips : 1u;
     ici.arrayLayers = 1;
     ici.samples = VK_SAMPLE_COUNT_1_BIT;
     ici.tiling = VK_IMAGE_TILING_OPTIMAL;
@@ -1834,13 +1836,12 @@ static bool f4fg_place_image(VkDevice device, uint32_t w, uint32_t h, VkFormat f
     VkImage img = VK_NULL_HANDLE;
     if (vkCreateImage(device, &ici, nullptr, &img) != VK_SUCCESS || img == VK_NULL_HANDLE)
         return false;
-    VkMemoryRequirements r = {};
-    vkGetImageMemoryRequirements(device, img, &r);
+    *r = {};
+    vkGetImageMemoryRequirements(device, img, r);
     vkDestroyImage(device, img, nullptr);
-    *at = f4fg_align(*at, r.alignment > gran ? r.alignment : gran) + r.size;
     return true;
 }
-static bool f4fg_place_buffer(VkDevice device, uint64_t bytes, uint64_t gran, uint64_t *at)
+static bool f4fg_req_buffer(VkDevice device, uint64_t bytes, VkMemoryRequirements *r)
 {
     VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bci.size = bytes;
@@ -1848,10 +1849,34 @@ static bool f4fg_place_buffer(VkDevice device, uint64_t bytes, uint64_t gran, ui
     VkBuffer b = VK_NULL_HANDLE;
     if (vkCreateBuffer(device, &bci, nullptr, &b) != VK_SUCCESS || b == VK_NULL_HANDLE)
         return false;
-    VkMemoryRequirements r = {};
-    vkGetBufferMemoryRequirements(device, b, &r);
+    *r = {};
+    vkGetBufferMemoryRequirements(device, b, r);
     vkDestroyBuffer(device, b, nullptr);
+    return true;
+}
+/* placed at the next free byte past *at that its alignment and the buffer-image granularity allow; F4m: align_max,
+ * when given, keeps the largest alignment the driver asked for */
+static void f4fg_place_req(const VkMemoryRequirements &r, uint64_t gran, uint64_t *at, uint64_t *align_max)
+{
     *at = f4fg_align(*at, r.alignment > gran ? r.alignment : gran) + r.size;
+    if (align_max && r.alignment > *align_max)
+        *align_max = r.alignment;
+}
+static bool f4fg_place_image(VkDevice device, uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage, uint64_t gran,
+                             uint64_t *at, uint64_t *align_max = nullptr)
+{
+    VkMemoryRequirements r;
+    if (!f4fg_req_image(device, w, h, fmt, usage, 1u, &r))
+        return false;
+    f4fg_place_req(r, gran, at, align_max);
+    return true;
+}
+static bool f4fg_place_buffer(VkDevice device, uint64_t bytes, uint64_t gran, uint64_t *at, uint64_t *align_max = nullptr)
+{
+    VkMemoryRequirements r;
+    if (!f4fg_req_buffer(device, bytes, &r))
+        return false;
+    f4fg_place_req(r, gran, at, align_max);
     return true;
 }
 static void f4fg_refuse(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -1935,6 +1960,7 @@ static void f4fg_build(VkDevice device, VmaAllocator allocator)
         return;
     }
     const uint64_t need = f4fg_align(at + F4FG_MARGIN, 2ull << 20);
+    g_f4fg_need = need;
     /* 3. the kernel must have it in one block, and the game keep F4FG_HEADROOM after it */
     uint64_t big = 0, sum = 0;
     f4fg_free(&big, &sum);
@@ -2047,6 +2073,423 @@ static void f4fg_build(VkDevice device, VmaAllocator allocator)
          (double)need / 1048576.0);
     f4_mem_report("after F4i's Frame gen pool", 0, true);
 }
+
+/* ================================================================ F4m part B: FSR 3.1 frame gen beside FSR4, dry run */
+/* THIET-KE-F4M-NATIVE-AA-FSR3.md 10.2-10.5. A frame generator built as UE 4.27 / 5.8 build FSR 3.1's: one context that
+ * owns everything (no MOTION resources borrowed), its vector field at the launch render (maxRenderSize), interpolating
+ * the store's 4K frames. fsr3fg_list names every resource in the order it would be made - the one list F4n builds from,
+ * so what is measured here and what is built later cannot drift apart. This build only asks the driver for the sizes
+ * (throw-away images and buffers, nothing bound, nothing kept), prints the pools and whether the game would keep
+ * F4FG_HEADROOM beside FSR4 with its 1440p pairs: at module start, after each game reset, and once after 120 s in game.
+ * It runs when Frame gen is ON at launch, or with the switch F4M_DRY_FLAG; it makes no pipeline and changes nothing. */
+#define F4M_DRY_FLAG "/data/ps5-fg-f4m-fsr3-dry"
+/* fsr3.inc's sizes (FSR3_LW / LH / LEVELS / MW / MH; that file is not in every F4 build, and is not changed here) */
+#define F3_LITE_LW 480u
+#define F3_LITE_LH 270u
+#define F3_LITE_LEVELS 3
+#define F3_PS5_MW 1280u
+#define F3_PS5_MH 720u
+enum
+{
+    F3G_SHARED,  /* dilated depth, dilated MVs, reconstructed previous depth - two sets (UE's shared resources) */
+    F3G_RENDER,  /* interpolation at the render size */
+    F3G_DISPLAY, /* interpolation at the display size: the inpainting pyramid, the inpainting mask */
+    F3G_OF,      /* optical flow */
+    F3G_UI,      /* PS5's own: the UI masks and the tags */
+    F3G_STORE,   /* the frame ring and the outputs (present, as F4i) */
+    F3G_N
+};
+enum
+{
+    F3OF_UE = 0,   /* optical flow as UE sizes it: luma at the display size, 7 levels */
+    F3OF_LITE = 1, /* optical flow as fsr3.inc runs it today: luma 480x270, 3 levels */
+    F3OF_PS5 = 2   /* the whole list at today's fsr3.inc sizes, self-owned (its vector field 1280x720) */
+};
+struct f3_res
+{
+    bool image;
+    uint32_t w, h, mips;
+    VkFormat fmt;
+    VkImageUsageFlags usage;
+    uint64_t bytes; /* buffers */
+    uint32_t count;
+    int group;
+    const char *name;
+};
+typedef bool (*f3_emit_fn)(void *ctx, const f3_res &r);
+static const VkImageUsageFlags F3_USE = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT; /* fsr3.inc fsr3_image */
+static uint32_t f3_mips_full(uint32_t w, uint32_t h)
+{
+    uint32_t m = 1u, z = w > h ? w : h;
+    while (z > 1u)
+        z >>= 1, m++;
+    return m;
+}
+static bool f3_img(f3_emit_fn emit, void *ctx, int g, const char *name, uint32_t w, uint32_t h, VkFormat fmt, uint32_t count,
+                   uint32_t mips = 1u)
+{
+    const f3_res r = {true, w, h, mips, fmt, F3_USE, 0u, count, g, name};
+    return emit(ctx, r);
+}
+static bool f3_buf(f3_emit_fn emit, void *ctx, int g, const char *name, uint64_t bytes)
+{
+    const f3_res r = {false, 0u, 0u, 0u, VK_FORMAT_UNDEFINED, 0u, bytes, 1u, g, name};
+    return emit(ctx, r);
+}
+/* fsr3.inc's optical flow at 480x270, 3 levels, one direction (its own images and buffers, fsr3_init) */
+static bool f3_list_of_lite(f3_emit_fn emit, void *ctx)
+{
+    uint32_t lw = F3_LITE_LW, lh = F3_LITE_LH, fw0 = 0, fh0 = 0;
+    for (int l = 0; l < F3_LITE_LEVELS; l++)
+    {
+        if (l > 0)
+            lw = (lw + 1u) / 2u, lh = (lh + 1u) / 2u;
+        const uint32_t fw = (lw + 7u) / 8u, fh = (lh + 7u) / 8u;
+        if (l == 0)
+            fw0 = fw, fh0 = fh;
+        if (!f3_img(emit, ctx, F3G_OF, "OF luma", lw, lh, VK_FORMAT_R8_UINT, 2u) ||
+            !f3_img(emit, ctx, F3G_OF, "OF vectors raw / filtered / predicted", fw, fh, VK_FORMAT_R16G16_SFLOAT, 3u))
+            return false;
+    }
+    return f3_img(emit, ctx, F3G_OF, "OF fields B->A, A->B x2", fw0, fh0, VK_FORMAT_R16G16_SFLOAT, 3u) &&
+           f3_buf(emit, ctx, F3G_OF, "OF histogram", 9u * 64u * 4u) && f3_buf(emit, ctx, F3G_OF, "OF scene change", 64u) &&
+           f3_buf(emit, ctx, F3G_OF, "OF keys", (uint64_t)fw0 * fh0 * 4u * 2u);
+}
+/* every resource of the frame generator, in the order it would be made (design 10.3). mrw x mrh: the largest render
+ * it takes (the launch render); dw x dh: the display buffers it interpolates (the store's) */
+static bool fsr3fg_list(uint32_t mrw, uint32_t mrh, uint32_t dw, uint32_t dh, int of_mode, f3_emit_fn emit, void *ctx)
+{
+    if (of_mode == F3OF_PS5)
+    {
+        /* today's fsr3.inc sizes, but owning what it borrows from MOTION today: levels 1..9 of a 2560x1440 ring (from
+         * 1280x720, two sets), the scatter keys at 1280x720, the UI masks and tags */
+        if (!f3_list_of_lite(emit, ctx) ||
+            !f3_img(emit, ctx, F3G_SHARED, "dual depth + MV history", F3_PS5_MW, F3_PS5_MH, VK_FORMAT_R16G16B16A16_SFLOAT, 3u))
+            return false;
+        uint32_t lw = F3_PS5_MW, lh = F3_PS5_MH;
+        for (int l = 1; l <= FG_LEVELS; l++)
+        {
+            if (l > 1)
+                lw = (lw + 1u) / 2u, lh = (lh + 1u) / 2u;
+            if (!f3_img(emit, ctx, F3G_DISPLAY, "pyramid level", lw, lh, VK_FORMAT_R16G16B16A16_SFLOAT, 2u))
+                return false;
+        }
+        return f3_buf(emit, ctx, F3G_RENDER, "scatter keys", (uint64_t)F3_PS5_MW * F3_PS5_MH * 8u) &&
+               f3_buf(emit, ctx, F3G_UI, "tags", FG_TAGS_BYTES) && f3_buf(emit, ctx, F3G_UI, "UI masks", FG_MASK_BYTES);
+    }
+    /* shared, two sets (U3): the previous frame's are needed for disocclusion */
+    if (!f3_img(emit, ctx, F3G_SHARED, "dilated depth", mrw, mrh, VK_FORMAT_R32_SFLOAT, 2u) ||
+        !f3_img(emit, ctx, F3G_SHARED, "dilated MVs", mrw, mrh, VK_FORMAT_R16G16_SFLOAT, 2u) ||
+        !f3_img(emit, ctx, F3G_SHARED, "reconstructed previous depth", mrw, mrh, VK_FORMAT_R32_UINT, 2u))
+        return false;
+    /* interpolation at the render size (U6) */
+    if (!f3_img(emit, ctx, F3G_RENDER, "reconstructed depth (interpolated)", mrw, mrh, VK_FORMAT_R32_UINT, 1u) ||
+        !f3_img(emit, ctx, F3G_RENDER, "game MV field X / Y", mrw, mrh, VK_FORMAT_R32_UINT, 2u) ||
+        !f3_img(emit, ctx, F3G_RENDER, "optical flow MV field X / Y", mrw, mrh, VK_FORMAT_R32_UINT, 2u) ||
+        !f3_img(emit, ctx, F3G_RENDER, "disocclusion mask", mrw, mrh, VK_FORMAT_R8G8_UNORM, 1u))
+        return false;
+    /* interpolation at the display size (U6); no previous-interpolation-source image: the ring's previous frame is it */
+    const uint32_t pw = (dw + 1u) / 2u, ph = (dh + 1u) / 2u;
+    if (!f3_img(emit, ctx, F3G_DISPLAY, "inpainting pyramid", pw, ph, VK_FORMAT_R16G16B16A16_SFLOAT, 1u, f3_mips_full(pw, ph)) ||
+        !f3_img(emit, ctx, F3G_DISPLAY, "inpainting mask", dw, dh, VK_FORMAT_R8_UNORM, 1u))
+        return false;
+    /* optical flow (U5) */
+    if (of_mode == F3OF_UE)
+    {
+        const uint32_t vw = (dw + 7u) / 8u, vh = (dh + 7u) / 8u;
+        if (!f3_img(emit, ctx, F3G_OF, "OF luma, 7 levels", dw, dh, VK_FORMAT_R8_UINT, 2u, 7u) ||
+            !f3_img(emit, ctx, F3G_OF, "OF vectors, 7 levels", vw, vh, VK_FORMAT_R16G16_SINT, 2u, 7u) ||
+            !f3_img(emit, ctx, F3G_OF, "OF vectors out", vw, vh, VK_FORMAT_R16G16_SINT, 1u) ||
+            !f3_buf(emit, ctx, F3G_OF, "OF histogram", 9u * 64u * 4u) || !f3_buf(emit, ctx, F3G_OF, "OF scene change", 64u))
+            return false;
+    }
+    else if (!f3_list_of_lite(emit, ctx))
+        return false;
+    /* PS5's own: the UI masks and the tags (as MOTION's) */
+    return f3_buf(emit, ctx, F3G_UI, "tags", FG_TAGS_BYTES) && f3_buf(emit, ctx, F3G_UI, "UI masks", FG_MASK_BYTES);
+}
+/* the store, as f4fg_build places it: the frame ring 3 x LSFG and `outputs` x RGBA8 output images */
+static bool f3_list_store(uint32_t outputs, f3_emit_fn emit, void *ctx)
+{
+    const VkImageUsageFlags ring_use = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    const VkImageUsageFlags out_use = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    const f3_res ring = {true, LSFG_W, LSFG_H, 1u, LSFG_FORMAT, ring_use, 0u, 3u, F3G_STORE, "frame ring"};
+    const f3_res out = {true, LSFG_W, LSFG_H, 1u, VK_FORMAT_R8G8B8A8_UNORM, out_use, 0u, outputs, F3G_STORE, "output"};
+    return emit(ctx, ring) && emit(ctx, out);
+}
+/* the dry run's emitter: the driver asked once for each distinct resource, every copy placed as f4fg_build places */
+struct f3_dry
+{
+    VkDevice device;
+    uint64_t gran;
+    struct
+    {
+        bool image;
+        uint32_t w, h, mips;
+        VkFormat fmt;
+        VkImageUsageFlags usage;
+        uint64_t bytes;
+        VkMemoryRequirements req;
+    } cache[64];
+    int ncache;
+    uint32_t queries;
+    /* this run */
+    uint64_t at, raw, align_max, grp[F3G_N];
+    uint32_t images, buffers;
+    char refused[200];
+};
+static f3_dry g_f3d; /* module start only (f4_defer), then read by nothing: no lock */
+static uint32_t f3_bpp(VkFormat f)
+{
+    switch (f)
+    {
+    case VK_FORMAT_R8_UINT:
+    case VK_FORMAT_R8_UNORM:
+        return 1u;
+    case VK_FORMAT_R8G8_UNORM:
+        return 2u;
+    case VK_FORMAT_R16G16B16A16_SFLOAT:
+        return 8u;
+    default:
+        return 4u; /* R32 / RG16 / RGBA8 / A2B10G10R10 */
+    }
+}
+static bool f3_dry_emit(void *p, const f3_res &r)
+{
+    f3_dry &d = *(f3_dry *)p;
+    int k = 0;
+    for (; k < d.ncache; k++)
+    {
+        const auto &e = d.cache[k];
+        if (e.image == r.image && (r.image ? e.w == r.w && e.h == r.h && e.mips == r.mips && e.fmt == r.fmt && e.usage == r.usage
+                                           : e.bytes == r.bytes))
+            break;
+    }
+    VkMemoryRequirements req;
+    if (k < d.ncache)
+        req = d.cache[k].req;
+    else
+    {
+        d.queries++;
+        const bool ok = r.image ? f4fg_req_image(d.device, r.w, r.h, r.fmt, r.usage, r.mips, &req)
+                                : f4fg_req_buffer(d.device, r.bytes, &req);
+        if (!ok)
+        {
+            if (r.image)
+                snprintf(d.refused, sizeof(d.refused), "%s, %ux%u, format %d, %u mip(s)", r.name, r.w, r.h, (int)r.fmt, r.mips);
+            else
+                snprintf(d.refused, sizeof(d.refused), "%s, %llu bytes", r.name, (unsigned long long)r.bytes);
+            return false;
+        }
+        if (d.ncache < (int)(sizeof(d.cache) / sizeof(d.cache[0])))
+        {
+            auto &e = d.cache[d.ncache++];
+            e.image = r.image, e.w = r.w, e.h = r.h, e.mips = r.mips, e.fmt = r.fmt, e.usage = r.usage, e.bytes = r.bytes;
+            e.req = req;
+        }
+    }
+    uint64_t raw = r.bytes;
+    if (r.image)
+    {
+        raw = 0;
+        for (uint32_t m = 0; m < (r.mips ? r.mips : 1u); m++)
+        {
+            const uint32_t mw = r.w >> m ? r.w >> m : 1u, mh = r.h >> m ? r.h >> m : 1u;
+            raw += (uint64_t)mw * mh * f3_bpp(r.fmt);
+        }
+    }
+    for (uint32_t i = 0; i < r.count; i++)
+    {
+        const uint64_t before = d.at;
+        f4fg_place_req(req, d.gran, &d.at, &d.align_max);
+        d.grp[r.group] += d.at - before;
+        d.raw += raw;
+        if (r.image)
+            d.images++;
+        else
+            d.buffers++;
+    }
+    return true;
+}
+static void f3_dry_begin(uint64_t start)
+{
+    g_f3d.at = start;
+    g_f3d.raw = g_f3d.align_max = 0;
+    for (int g = 0; g < F3G_N; g++)
+        g_f3d.grp[g] = 0;
+    g_f3d.images = g_f3d.buffers = 0;
+}
+/* the pools the dry run measured (+ F4FG_MARGIN, 2 MiB rounded, as f4fg_build): UE, UE with a 4-image store, UE at
+ * 1280x720, LITE-OF, PS5-LITE; 0 = not measured */
+enum
+{
+    F3P_UE,
+    F3P_UE4,
+    F3P_UE720,
+    F3P_LITE,
+    F3P_PS5,
+    F3P_N
+};
+static uint64_t g_f4m_pool[F3P_N] = {};
+static bool g_f4m_dry_ok = false;
+static double f3_mib(uint64_t v)
+{
+    return (double)v / 1048576.0;
+}
+static void f4m_fsr3_verdict(const char *when)
+{
+    if (!g_f4m_dry_ok)
+        return;
+    uint64_t big = 0, sum = 0;
+    f4fg_free(&big, &sum);
+    /* the allocator's own blocks, unused: what VMA holds beyond its allocations, less the free part of the two pools
+     * (printed only, not decided on) */
+    uint64_t slack = 0;
+    {
+        VmaBudget bud[VK_MAX_MEMORY_HEAPS] = {};
+        vmaGetHeapBudgets(g_f4.va, bud);
+        uint64_t blk = 0, used = 0;
+        for (uint32_t i = 0; i < VK_MAX_MEMORY_HEAPS; i++)
+            blk += bud[i].statistics.blockBytes, used += bud[i].statistics.allocationBytes;
+        uint64_t pool_free = 0;
+        const VmaPool pools[2] = {g_f4.pool, g_f4fg_pool};
+        for (int i = 0; i < 2; i++)
+            if (pools[i] != VK_NULL_HANDLE)
+            {
+                VmaDetailedStatistics st = {};
+                vmaCalculatePoolStatistics(g_f4.va, pools[i], &st);
+                pool_free += st.statistics.blockBytes - st.statistics.allocationBytes;
+            }
+        const uint64_t unused = blk > used ? blk - used : 0;
+        slack = unused > pool_free ? unused - pool_free : 0;
+    }
+    const int64_t avail = (int64_t)sum + (int64_t)g_f4.pool_bytes + (int64_t)g_f4fg_pool_bytes;
+    double keep[F3P_N];
+    const char *v[F3P_N];
+    for (int i = 0; i < F3P_N; i++)
+    {
+        const int64_t k = avail - (int64_t)g_f4m_need_1440 - (int64_t)g_f4m_pool[i];
+        keep[i] = (double)k / 1048576.0;
+        v[i] = k >= (int64_t)F4FG_HEADROOM ? "FITS" : "SHORT";
+    }
+    char s[900];
+    snprintf(s, sizeof(s),
+             "F4m: FSR3 FG beside FSR4 (%s): kernel free %.1f MiB in all, largest block %.1f | held now: FSR4 %.1f, MOTION's "
+             "pool %.1f | FSR4 with its 1440p pairs only: %.1f | the allocator's own blocks: %.1f MiB unused | the game would "
+             "keep: UE %.1f, UE 4-image %.1f, UE@720 %.1f, LITE-OF %.1f, PS5-LITE %.1f MiB (%.0f wanted) -> UE %s, UE 4-image "
+             "%s, UE@720 %s, LITE-OF %s, PS5-LITE %s",
+             when, f3_mib(sum), f3_mib(big), f3_mib(g_f4.pool_bytes), f3_mib(g_f4fg_pool_bytes), f3_mib(g_f4m_need_1440),
+             f3_mib(slack), keep[F3P_UE], keep[F3P_UE4], keep[F3P_UE720], keep[F3P_LITE], keep[F3P_PS5],
+             f3_mib(F4FG_HEADROOM), v[F3P_UE], v[F3P_UE4], v[F3P_UE720], v[F3P_LITE], v[F3P_PS5]);
+    F4L("%s\n", s);
+    flog("/data/ps5-framegen-logs/ps5-worker.txt", "fsr4 %s\n", s);
+}
+/* module start, after f4fg_build (f4_defer): the sizes, the pools, the first verdict */
+static void f4m_fsr3_dry(VkDevice device, VmaAllocator allocator)
+{
+    uint32_t z[4] = {0u, 0u, 0u, 0u};
+    if (mv_plausible(MV_OBJ_FALLBACK))
+        for (int i = 0; i < 4; i++)
+            z[i] = ul_ld32(MV_OBJ_FALLBACK, 0x44 + 4 * i);
+    if (z[0] < 180u || z[0] > 7680u || z[1] < 180u || z[1] > 7680u)
+    {
+        F4L("F4m: FSR3 FG dry run stopped: the game's upscaler holds no plausible render size at module start (%u x %u)\n",
+            z[0], z[1]);
+        return;
+    }
+    const uint32_t mrw = z[0], mrh = z[1], dw = LSFG_W, dh = LSFG_H;
+    VmaAllocatorInfo vai = {};
+    vmaGetAllocatorInfo(allocator, &vai);
+    VkPhysicalDeviceProperties pp = {};
+    vkGetPhysicalDeviceProperties(vai.physicalDevice, &pp);
+    g_f3d.device = device;
+    g_f3d.gran = pp.limits.bufferImageGranularity ? pp.limits.bufferImageGranularity : 1u;
+    g_f3d.ncache = 0;
+    g_f3d.queries = 0;
+    g_f3d.refused[0] = 0;
+    const uint64_t t0 = tsc();
+    auto pool = [](uint64_t at) { return f4fg_align(at + F4FG_MARGIN, 2ull << 20); };
+    bool ok = true;
+    /* the store: 5 images (as F4i) and 4 (one output) */
+    f3_dry_begin(0);
+    ok = f3_list_store(2u, f3_dry_emit, &g_f3d);
+    const uint64_t store5 = g_f3d.at;
+    f3_dry_begin(0);
+    ok = ok && f3_list_store(1u, f3_dry_emit, &g_f3d);
+    const uint64_t store4 = g_f3d.at;
+    /* UE at the launch render, placed after the 5-image store: the first line's numbers */
+    uint64_t grp[F3G_N] = {}, raw = 0, amax = 0;
+    uint32_t nimg = 0, nbuf = 0;
+    if (ok)
+    {
+        f3_dry_begin(store5);
+        ok = fsr3fg_list(mrw, mrh, dw, dh, F3OF_UE, f3_dry_emit, &g_f3d);
+        for (int g = 0; g < F3G_N; g++)
+            grp[g] = g_f3d.grp[g];
+        raw = g_f3d.raw, amax = g_f3d.align_max, nimg = g_f3d.images, nbuf = g_f3d.buffers;
+        g_f4m_pool[F3P_UE] = pool(g_f3d.at);
+    }
+    const uint64_t placed_ue = g_f3d.at - store5;
+    if (ok)
+    {
+        f3_dry_begin(store4);
+        ok = fsr3fg_list(mrw, mrh, dw, dh, F3OF_UE, f3_dry_emit, &g_f3d);
+        g_f4m_pool[F3P_UE4] = pool(g_f3d.at);
+    }
+    if (ok)
+    {
+        f3_dry_begin(store5);
+        ok = fsr3fg_list(1280u, 720u, dw, dh, F3OF_UE, f3_dry_emit, &g_f3d);
+        g_f4m_pool[F3P_UE720] = pool(g_f3d.at);
+    }
+    uint64_t of_lite = 0;
+    if (ok)
+    {
+        f3_dry_begin(store5);
+        ok = fsr3fg_list(mrw, mrh, dw, dh, F3OF_LITE, f3_dry_emit, &g_f3d);
+        of_lite = g_f3d.grp[F3G_OF];
+        g_f4m_pool[F3P_LITE] = pool(g_f3d.at);
+    }
+    if (ok)
+    {
+        f3_dry_begin(store5);
+        ok = fsr3fg_list(mrw, mrh, dw, dh, F3OF_PS5, f3_dry_emit, &g_f3d);
+        g_f4m_pool[F3P_PS5] = pool(g_f3d.at);
+    }
+    if (!ok)
+    {
+        F4L("F4m: FSR3 FG dry run stopped: the driver refused a throw-away image or buffer (%s)\n", g_f3d.refused);
+        flog("/data/ps5-framegen-logs/ps5-worker.txt",
+             "fsr4 F4m: FSR3 FG dry run stopped: the driver refused a throw-away image or buffer (%s)\n", g_f3d.refused);
+        return;
+    }
+    F4L("F4m: FSR3 FG as UE sizes it (dry run, nothing kept): display %ux%u, max render %ux%u | shared (dilated depth, "
+        "dilated MVs, reconstructed depth, x2) %.1f MiB | interpolation at render size %.1f | at display size (inpainting "
+        "pyramid %ux%u, mask) %.1f | optical flow UE (luma %ux%u, 7 levels x2) %.1f, LITE (luma %ux%u, 3 levels) %.1f | UI "
+        "masks %.1f | no previous-source image (the ring's previous frame) | %u images, %u buffers, largest alignment %llu "
+        "KiB, granularity %llu, padding over the raw sizes %.1f MiB\n",
+        dw, dh, mrw, mrh, f3_mib(grp[F3G_SHARED]), f3_mib(grp[F3G_RENDER]), (dw + 1u) / 2u, (dh + 1u) / 2u,
+        f3_mib(grp[F3G_DISPLAY]), dw, dh, f3_mib(grp[F3G_OF]), F3_LITE_LW, F3_LITE_LH, f3_mib(of_lite), f3_mib(grp[F3G_UI]), nimg,
+        nbuf, (unsigned long long)(amax >> 10), (unsigned long long)g_f3d.gran,
+        placed_ue > raw ? f3_mib(placed_ue - raw) : 0.0);
+    F4L("F4m: FSR3 FG store: ring 3 + outputs 2 x %ux%u = %.1f MiB (with one output %.1f)\n", dw, dh, f3_mib(store5),
+        f3_mib(store4));
+    char motion[64];
+    if (g_f4fg_need)
+        snprintf(motion, sizeof(motion), "%.1f", f3_mib(g_f4fg_need));
+    else
+        snprintf(motion, sizeof(motion), "not sized (Frame gen OFF at launch)");
+    F4L("F4m: FSR3 FG pools (+ %.0f MiB margin each): UE @ %ux%u %.1f MiB (4-image store %.1f) | UE @ 1280x720 %.1f | "
+        "LITE-OF @ %ux%u %.1f | PS5-LITE (today's fsr3.inc sizes, self-owned) %.1f | MOTION as F4i sizes it %s\n",
+        f3_mib(F4FG_MARGIN), mrw, mrh, f3_mib(g_f4m_pool[F3P_UE]), f3_mib(g_f4m_pool[F3P_UE4]),
+        f3_mib(g_f4m_pool[F3P_UE720]), mrw, mrh, f3_mib(g_f4m_pool[F3P_LITE]), f3_mib(g_f4m_pool[F3P_PS5]), motion);
+    F4L("F4m: FSR3 FG dry run: %u driver queries for %d distinct resources, %llu ms\n", g_f3d.queries, g_f3d.ncache,
+        (unsigned long long)(TSC_NS(t0, tsc()) / 1000000ull));
+    g_f4m_dry_ok = true;
+    f4m_fsr3_verdict("module start");
+}
 #endif /* G6_FSR4_FG */
 
 /* module_start: the device and the allocator are left here, and (F4b) FSR4's memory is reserved; the rest is made when
@@ -2090,6 +2533,7 @@ static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
          * shows GAME TAA under FSR4 FULL) and the block is the largest of the rest */
         const uint64_t margin = 16ull << 20, cap = 400ull << 20;
         uint64_t one[F4_NVAR], need = 0, need_all = 0; /* F4j: need_all = the block with the 4K pairs kept too */
+        uint64_t need_1440 = 0;                        /* F4m: the block with the 1440p-output pairs only */
         for (int v = 0; v < F4_NVAR; v++)
         {
             const f4_variant &V = f4_var_tab[v];
@@ -2116,10 +2560,13 @@ static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
                 need = one[v] > need ? one[v] : need;
             if (!over)
                 need_all = one[v] > need_all ? one[v] : need_all;
+            if (!over && V.oh != 2160u)
+                need_1440 = one[v] > need_1440 ? one[v] : need_1440;
         }
         need += margin;
         need = (need + 0x1fffffull) & ~0x1fffffull;
         g_f4j_need_all = (need_all + margin + 0x1fffffull) & ~0x1fffffull;
+        g_f4m_need_1440 = (need_1440 + margin + 0x1fffffull) & ~0x1fffffull;
         VmaAllocationCreateInfo aci = {};
         aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
         uint32_t type = 0;
@@ -2165,6 +2612,8 @@ static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
 #if G6_FSR4_FG
     if (g_f4fg_asked)
         f4fg_build(device, allocator); /* F4i: MOTION beside FSR4, or nothing (the F4 log says why) */
+    if (g_f4fg_asked || sw_on(F4M_DRY_FLAG))
+        f4m_fsr3_dry(device, allocator); /* F4m part B: FSR 3.1 FG's memory as UE sizes it, nothing kept */
 #endif
     g_f4.deferred = true;
     pthread_attr_t attr;
@@ -2237,7 +2686,32 @@ static void f4_poll(void)
         if (mv_plausible(MV_OBJ_FALLBACK))
             f4_log_profile("F4j: after a game reset", ul_ld32(MV_OBJ_FALLBACK, 0x44), ul_ld32(MV_OBJ_FALLBACK, 0x48),
                            ul_ld32(MV_OBJ_FALLBACK, 0x4c), ul_ld32(MV_OBJ_FALLBACK, 0x50));
+#if G6_FSR4_FG
+        f4m_fsr3_verdict("after a game reset"); /* F4m part B (nothing when the dry run did not run) */
+#endif
     }
+#if G6_FSR4_FG
+    {
+        /* F4m part B: the verdict once more after 120 s of the game's upscaler running without a stop (in game, not in
+         * a loading screen or the pause menu) - does the game take more memory after start-up? */
+        static bool said_120 = false;
+        static uint64_t calls_prev = 0, run_t0 = 0;
+        const uint64_t c = __atomic_load_n(&g_f4c.calls, __ATOMIC_ACQUIRE);
+        if (g_f4m_dry_ok && !said_120)
+        {
+            if (c == calls_prev)
+                run_t0 = 0;
+            else if (calls_prev != 0 && run_t0 == 0)
+                run_t0 = tsc();
+            else if (run_t0 != 0 && TSC_NS(run_t0, tsc()) >= 120000000000ull)
+            {
+                said_120 = true;
+                f4m_fsr3_verdict("120 s in game");
+            }
+        }
+        calls_prev = c;
+    }
+#endif
 }
 /* every loop of the frame worker: one slow step at the most, then this frame's blocks */
 static void f4_tick(void)
