@@ -314,6 +314,10 @@ static volatile bool g_counters_req = false;
  * held presentation for one to four seconds per capture - a visible hitch in every set of a test run) */
 static volatile bool g_cap_write_req = false;
 static void cap_write_set(void); /* loop_label_inline.inc */
+#if G6_FSR4_F4
+static volatile bool g_f4k_write_req = false; /* F4k: the comparison's staged frame to /data (fsr4/fsr4_f4k.inc) */
+static void f4k_write_now(void);
+#endif
 static void refresh_track(void); /* loop_label_inline.inc: keeps the limiter in step with the display */
 static void *mv_writer(void *arg)
 {
@@ -336,6 +340,14 @@ static void *mv_writer(void *arg)
             g_cap_write_req = false;
             continue;
         }
+#if G6_FSR4_F4
+        if (__atomic_load_n(&g_f4k_write_req, __ATOMIC_ACQUIRE))
+        {
+            f4k_write_now();
+            __atomic_store_n(&g_f4k_write_req, false, __ATOMIC_RELEASE);
+            continue;
+        }
+#endif
         if (__atomic_load_n(&g_uimo_state, __ATOMIC_ACQUIRE) == UIMO_SAVING)
         {
             uimo_save();

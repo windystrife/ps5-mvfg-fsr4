@@ -82,6 +82,9 @@ enum
                   * (/data/ps5-fg-launch-upscale, next launch; native/one/patches.inc) */
     IT_F4FG,     /* the main page, F4 builds only (F4i), in the Generator row's place: MOTION frame generation x2 beside
                   * FSR4 (/data/ps5-fg-f4-fg, next launch; fsr4/fsr4_f4.inc f4fg_build) */
+    IT_F4K_CMP,  /* upscaling, F4 builds only (F4k): an action row - one shot per upscaler, the camera still
+                  * (fsr4/fsr4_f4k.inc; /data/ps5-fg-compare/) */
+    IT_F4K_FG,   /* upscaling, F4 builds only (F4k): an action row - a real / generated / real set, Frame gen running */
     IT_COUNT
 };
 /* the rows' values (a row's last name, past the ones a press steps through, is shown only: switches set by hand that
@@ -248,6 +251,10 @@ static const md_item MD_IT[IT_COUNT] = {
     {"▦", "Launch upscale", 2, {"OFF", "TO 1440P"},
      "TO 1440P: 1260P / 1188P / 1116P render into a 1440p\noutput, so FSR4 can run (untested). At the next launch."},
     {"✦", "Frame gen", 2, {"OFF", "ON"}, ""}, /* F4i; help: MD_F4FG_HELP (md_page_set) */
+    {"◉", "Capture comparison", 0, {}, /* F4k; help: the last run's result once there is one (md_page_set) */
+     "Stand still. Shoots each upscaler in turn (~30 s),\nthen restores your pick. Files: /data/ps5-fg-compare."},
+    {"◉", "Capture frame gen set", 0, {},
+     "Keep moving: after 3 s saves real, generated, real.\nNeeds Frame gen ON this session."},
 };
 /* the Render resolution row's values, the highest first: the row starts at the one the game launched with */
 static const char *const MD_RENDER_VALS[3] = {"1440P", "1080P", "720P"};
@@ -340,6 +347,7 @@ struct md_state
     /* when set (menu.inc, with what runs now): the Upscaler and Render rows' help, the greyed Output row's help */
     const char *ups_help = nullptr, *render_help = nullptr, *out_off_help = nullptr;
     bool f4fg_now = false; /* F4i: MOTION runs beside FSR4 this session (menu.inc: g_f4fg_on) */
+    const char *f4k_help = nullptr, *f4k_fg_help = nullptr; /* F4k: the rows' last result (menu.inc g_f4k_last) */
 };
 /* pages 0-2 and 4: the rows that apply now (md_build_pages), with the item each one is (page 3 is built in menu.inc) */
 static md_item g_md_rows[MD_PAGES][MD_MAX_ITEMS];
@@ -376,6 +384,14 @@ static void md_page_set(int page, const int *ids, int n, const md_state &s)
         }
         else if (id == IT_F4FG)
             it.help = MD_F4FG_HELP[v == 1 ? 1 : 0][s.f4fg_now ? 1 : 0];
+        else if (id == IT_F4K_CMP && s.f4k_help)
+            it.help = s.f4k_help;
+        else if (id == IT_F4K_FG)
+        {
+            it.greyed = !s.f4fg_now; /* MOTION does not run this session */
+            if (s.f4k_fg_help)
+                it.help = s.f4k_fg_help;
+        }
         else if (id == IT_GEN)
             it.help = MD_GEN_HELP[v >= 0 && v <= GEN_FSR3 ? v : 0];
         else if (id == IT_HUD)
@@ -449,13 +465,15 @@ static void md_build_pages(const md_state &s)
     md_page_set(2, pat, np, s);
     /* no Render resolution row without the live render resolution in this session (another upscaler, or the hook
      * could not go in) */
-    int up[6], m = 0;
+    int up[MD_MAX_ITEMS], m = 0;
     up[m++] = IT_UPSCALER;
     up[m++] = IT_OUTPUT;
     if (s.render_top >= 0)
         up[m++] = IT_RENDER;
     if (G6_FSR4_F4) /* F4c: the jitter-sign test row; F4e: the exposure's; F4f: the game's TAA under FSR4 */
         up[m++] = IT_F4JIT, up[m++] = IT_F4EXP, up[m++] = IT_F4TAA;
+    if (G6_FSR4_F4 && m + 2 <= MD_MAX_ITEMS) /* F4k: the comparison capture's two action rows */
+        up[m++] = IT_F4K_CMP, up[m++] = IT_F4K_FG;
     md_page_set(4, up, m, s);
 }
 /* the row an item is on (-1: not on that page now) */
@@ -904,9 +922,9 @@ static void md_render(uint16_t *cv, const md_view &v)
     const md_rgb FOOT = {125, 132, 163};
     const float xl = L + md_text_w(MF_FOOT, "MENU BY", 4.f) + 18.f;
     md_text(cv, MF_FOOT, L, yf, "MENU BY", FOOT, 4.f);
-#if G6_FSR4_F4 /* the owner's, 2026-12-05: only windystrife in the F4 builds' footer; ps5-mvfg's author (Swordpdf),
-                * who made this menu, is credited in README.md */
-    md_text(cv, MF_FOOT, xl, yf, "WINDYSTRIFE", md_rgb{190, 196, 220}, 3.f);
+#if G6_FSR4_F4 /* the owner's, 2026-12-05: only windystrife in the F4 builds' footer, as the GitHub address (every
+                * page); ps5-mvfg's author (Swordpdf), who made this menu, is credited in README.md */
+    md_text(cv, MF_FOOT, xl, yf, "GITHUB.COM/WINDYSTRIFE", md_rgb{190, 196, 220}, 3.f);
 #else
     md_image(cv, g_mf_xlogo, (int)(xl + 0.5f), (int)yf + 3, md_rgb{200, 206, 225}, 1.f);
     md_text(cv, MF_FOOT, xl + MF_XLOGO_BOX + 14, yf, "@SWORD_PDF", md_rgb{190, 196, 220}, 3.f);

@@ -33,7 +33,7 @@ FACES = [
     ('MF_CHEV', BOLD, 56, '›'),
     ('MF_SPARK', REG, 92, '✦'),
     ('MF_HELP', REG, 27, ASCII + '’×·→'),
-    ('MF_FOOT', BOLD, 24, CAPS + '+@_-.○'),
+    ('MF_FOOT', BOLD, 24, CAPS + '+@_-.○/'),  # '/': the F4 builds' footer, GITHUB.COM/WINDYSTRIFE
 ]
 
 glyphs, bits = [], bytearray()

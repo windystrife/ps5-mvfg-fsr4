@@ -49,6 +49,11 @@ static volatile int g_menu_sel = 0;
 static volatile uint32_t g_menu_change = 1; /* bumped on every visible change (the menu is drawn again) */
 static volatile uint32_t g_menu_values = 0; /* bumped on every value change (the worker writes the switches) */
 static uint32_t g_menu_values_applied = 0;
+#if G6_FSR4_F4
+/* F4k (fsr4/fsr4_f4k.inc): the action rows' presses, and each row's last result as its help ("Last: ...") */
+static volatile uint32_t g_f4k_req = 0, g_f4k_req_fg = 0, g_f4k_last_seq = 0;
+static char g_f4k_last[2][160] = {"", ""};
+#endif
 static bool g_menu_was_open = false;
 static uint64_t g_menu_orig_pad = 0;
 static int g_menu_hook_rc = -1; /* 0 = hooked */
@@ -686,6 +691,10 @@ static void menu_refresh(void)
                      : menu_ul_ready() && !menu_out_live() ? MD_OUT_NOLIVE_HELP
                                                               : MD_OUT_OFF_HELP;
     s.f4fg_now = __atomic_load_n(&g_f4fg_on, __ATOMIC_ACQUIRE); /* F4i */
+#if G6_FSR4_F4
+    s.f4k_help = g_f4k_last[0][0] ? g_f4k_last[0] : nullptr; /* F4k */
+    s.f4k_fg_help = g_f4k_last[1][0] ? g_f4k_last[1] : nullptr;
+#endif
     md_build_pages(s);
     g_menu_change++;
 }
@@ -1290,6 +1299,12 @@ static void menu_input(uint32_t b, uint64_t now)
         }
         else if (id == IT_SAVE && (pressed & MB_CROSS))
             g_mp_save_req++; /* the worker writes the file (menu_poll) */
+#if G6_FSR4_F4
+        else if (id == IT_F4K_CMP && (pressed & MB_CROSS))
+            __atomic_add_fetch(&g_f4k_req, 1u, __ATOMIC_RELEASE); /* the worker shoots (fsr4/fsr4_f4k.inc) */
+        else if (id == IT_F4K_FG && (pressed & MB_CROSS) && !items[s].greyed)
+            __atomic_add_fetch(&g_f4k_req_fg, 1u, __ATOMIC_RELEASE);
+#endif
         return;
     }
     const int d = (pressed & (MB_RIGHT | MB_CROSS)) ? 1 : (pressed & MB_LEFT) ? -1 : 0;
@@ -1928,11 +1943,22 @@ static void menu_poll(void)
     const int render_top = menu_render_top(), upscaler = menu_upscaler_now(), state = menu_ups_state();
     const int out = menu_out_now() + (menu_out_live() ? 8 : 0); /* the live output, as it switches */
     const uint32_t sizes = menu_ups_sizes_key(); /* the render / output running now (the rows' "Now:" help) */
+#if G6_FSR4_F4
+    static uint32_t f4k_seen = 0; /* F4k: a row's "Last: ..." changed */
+    const uint32_t f4k = __atomic_load_n(&g_f4k_last_seq, __ATOMIC_ACQUIRE);
+#else
+    const uint32_t f4k = 0, f4k_seen = 0;
+#endif
     const bool render_row = render_top != render_top_seen || upscaler != upscaler_seen || state != state_seen ||
-                            out != out_seen || sizes != sizes_seen;
+                            out != out_seen || sizes != sizes_seen || f4k != f4k_seen;
     if (render_row) /* only drawn again: the values come from the picks (never from the switches, which a press made
                      * just now may not have reached yet) */
+    {
         render_top_seen = render_top, upscaler_seen = upscaler, state_seen = state, out_seen = out, sizes_seen = sizes;
+#if G6_FSR4_F4
+        f4k_seen = f4k;
+#endif
+    }
     if (render_row || hdr != g_menu_facts_hdr || s120 != g_menu_facts_120 || save != g_mp_save_done)
     {
         if (save != g_mp_save_done)

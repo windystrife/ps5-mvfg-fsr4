@@ -144,6 +144,7 @@ if [ "${G6_FSR4_F4:-0}" = 1 ]; then
     exit 1
   fi
   cp "$M3/fsr4/fsr4_f4.inc" /tmp/fsr4_f4.inc
+  cp "$M3/fsr4/fsr4_f4k.inc" /tmp/fsr4_f4k.inc  # F4k: the comparison capture, included after fsr4_f4.inc
   cp "$M3/fsr4/fsr4_f4_pm4.h" /tmp/fsr4_f4_pm4.h  # F4h: the PM4 walk of the game's upscaler words (host-tested)
   cp "$M3/fsr4/fsr4_f4_data.h" /tmp/fsr4_f4_data.h
 fi

@@ -104,6 +104,9 @@ static volatile int g_capture_left = 0;
 static volatile int g_ui_real_left = 0; /* uicap: real frames captured alongside /data/ps5-ui-capture */
 static bool g_capture_flag_seen = false;
 static uint64_t g_capture_index = 0;
+#if G6_FSR4_F4
+static char g_cap_f4k_dir[80] = ""; /* F4k: set while a frame gen set writes into its folder (fsr4/fsr4_f4k.inc) */
+#endif
 static uint64_t g_gate_waits = 0, g_gate_wait_ns = 0, g_gate_timeouts = 0, g_gate_run = 0;
 /* 8 timeouts in a row turn the gate off for 2 s, then it tries again (run fg120-run1: it timed out on the
  * first 8 frames, while the GPU was saturated, and stayed off for the rest of the session) */
@@ -664,6 +667,8 @@ static const char *fg_off_reason(void)
 #if G6_FSR4_F4
 static void f4_poll(void); /* fsr4/fsr4_f4.inc (included below, after the inline block's declarations) */
 static void f4_tick(void);
+static void f4k_poll(void); /* fsr4/fsr4_f4k.inc: the comparison capture (F4k) */
+static void f4k_tick(void);
 #endif
 static void poll_live_switches(void)
 {
@@ -831,6 +836,7 @@ static void poll_live_switches(void)
     antilag_poll();
 #if G6_FSR4_F4
     f4_poll();
+    f4k_poll();
 #endif
 }
 
@@ -1105,6 +1111,7 @@ static void inline_chain_into(void *cb, const uint32_t *label, uint64_t prev)
 
 #if G6_FSR4_F4
 #include "fsr4_f4.inc" /* FSR4 fork, F4: the student chain over the game's TAA output, in the game's own stream */
+#include "fsr4_f4k.inc" /* F4k: the comparison capture (one shot per upscaler, the camera still) */
 #endif
 
 static void inline_counters_append(void)
@@ -1161,9 +1168,13 @@ static volatile uint64_t g_present_started = 0; /* the last seq whose chain is o
 /* one shown image to /data (the frame capture): its bytes as shown, tiled; and a line in the index */
 static void capture_image(const void *image, uint64_t seq, const char *kind, uint32_t gens, uint32_t target)
 {
-    char path[96];
+    char path[160];
     snprintf(path, sizeof(path), "/data/ps5-framegen-logs/ps5-cap-%02llu-%llu-%s.raw", (unsigned long long)g_capture_index,
              (unsigned long long)seq, kind);
+#if G6_FSR4_F4
+    if (g_cap_f4k_dir[0]) /* F4k: a frame gen set, into its own folder with a manifest line each */
+        snprintf(path, sizeof(path), "%s/%02llu-fg-%s.raw", g_cap_f4k_dir, (unsigned long long)g_capture_index, kind);
+#endif
     const uint64_t t0 = tsc();
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0777);
     int64_t written = -1;
@@ -1187,6 +1198,10 @@ static void capture_image(const void *image, uint64_t seq, const char *kind, uin
     flog("/data/ps5-framegen-logs/ps5-cap-index.txt", "%02llu seq %llu %s gens %u target %u bytes %lld write_ms %llu\n",
          (unsigned long long)g_capture_index, (unsigned long long)seq, kind, gens, target, (long long)written,
          (unsigned long long)(TSC_NS(t0, tsc()) / 1000000ull));
+#if G6_FSR4_F4
+    if (g_cap_f4k_dir[0])
+        f4k_fg_image_written(path, seq, kind, gens, written, (unsigned long long)(TSC_NS(t0, tsc()) / 1000000ull));
+#endif
     g_capture_index++;
 }
 
@@ -1511,6 +1526,9 @@ static void direct_frame(const label_slot &f, uint64_t seq)
     const void *src = (const void *)(uintptr_t)game_buf(f.buf);
     g_direct_frames++;
     __atomic_store_n(&g_present_started, seq, __ATOMIC_RELEASE);
+#if G6_FSR4_F4
+    f4k_grab(src, true, seq); /* F4k: the shot, when one is asked for (the GPU wrote it: the label above) */
+#endif
     present_now(present_job{f, seq, 0, 0, src, true});
 }
 
@@ -1698,6 +1716,9 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
     }
     const uint64_t t0 = tsc();
     frame_copy(frame, src, (size_t)g_buf_bytes, true);
+#if G6_FSR4_F4
+    f4k_grab(frame, false, seq); /* F4k: the shot from the ring image just filled (CPU memory) */
+#endif
     const uint64_t t1 = tsc();
     g_copyin_ns += TSC_NS(t0, t1);
 
@@ -2029,6 +2050,7 @@ static void *frame_worker(void *arg)
         worker_take_job(); /* module_start's (worker_run above): before any frame flows */
 #if G6_FSR4_F4
         f4_tick(); /* fsr4/fsr4_f4.inc: one build step at the most, then the next frames' blocks */
+        f4k_tick(); /* fsr4/fsr4_f4k.inc: the comparison capture's steps */
 #endif
         const uint64_t now = tsc();
         /* build 29: the switches are polled right after a frame's work is done (below), when the worker has the most
