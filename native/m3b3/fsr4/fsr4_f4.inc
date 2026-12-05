@@ -152,10 +152,11 @@ static inline bool f4_native(const f4_variant &V)
 {
     return V.lw == V.ow && V.lh == V.oh;
 }
-/* F4m: also 1.0x (native AA) is outside the student's trained range */
+/* F4m: also 1.0x (native AA) is outside the student's trained range - unless its checkpoint was trained at 1.0 too
+ * (t10n, 12-05: gen_f4_h.py F4_STU_NATIVE from the checkpoint's "trained scales") */
 static inline bool f4_untrained(const f4_variant &V)
 {
-    return V.family == 0 && (V.oh > 2u * V.lh || f4_native(V));
+    return V.family == 0 && (V.oh > 2u * V.lh || (f4_native(V) && !F4_STU_NATIVE));
 }
 
 /* the four game images a block is built for, and the sizes the upscaler runs at */
@@ -1413,9 +1414,10 @@ static void f4_build_step(void)
     F4L("chain %s (%s): READY, build %u - %.1f MiB of its own (history, reprojected, recurrent, scratch, weights, %u "
         "UBOs); the output goes straight into the game's TAA image%s\n",
         V.name, V.what, g_f4.build_id, (double)g_f4.bytes / 1048576.0, F4_RING,
-        f4_untrained(V) ? "; NOTE: 3.0x is OUTSIDE the student's trained range (1.333x-2.0x) - expect a weaker picture "
-                          "than at 2.0x; FSR4 FULL has this ratio as its own Ultra Performance"
-                        : "");
+        !f4_untrained(V) ? ""
+        : f4_native(V)   ? "; NOTE: 1.0x (native AA) is OUTSIDE the student's trained range (1.333x-2.0x)"
+                         : "; NOTE: 3.0x is OUTSIDE the student's trained range (1.333x-2.0x) - expect a weaker picture "
+                           "than at 2.0x; FSR4 FULL has this ratio as its own Ultra Performance");
     if (f4_untrained(V))
         flog("/data/ps5-framegen-logs/ps5-worker.txt",
              "fsr4 F4g: chain %s (%s) runs OUTSIDE the student's trained range (1.333x-2.0x)\n", V.name, V.what);
@@ -1820,7 +1822,7 @@ static uint64_t f4fg_align(uint64_t v, uint64_t a)
 }
 /* one image as the driver sizes it (a throw-away image of the same create info, no memory bound), and one buffer */
 static bool f4fg_req_image(VkDevice device, uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage, uint32_t mips,
-                           VkMemoryRequirements *r)
+                           VkMemoryRequirements *r, VkResult *rc_out = nullptr)
 {
     VkImageCreateInfo ici = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ici.imageType = VK_IMAGE_TYPE_2D;
@@ -1834,7 +1836,10 @@ static bool f4fg_req_image(VkDevice device, uint32_t w, uint32_t h, VkFormat fmt
     ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     VkImage img = VK_NULL_HANDLE;
-    if (vkCreateImage(device, &ici, nullptr, &img) != VK_SUCCESS || img == VK_NULL_HANDLE)
+    const VkResult rc = vkCreateImage(device, &ici, nullptr, &img);
+    if (rc_out)
+        *rc_out = rc;
+    if (rc != VK_SUCCESS || img == VK_NULL_HANDLE)
         return false;
     *r = {};
     vkGetImageMemoryRequirements(device, img, r);
@@ -2228,11 +2233,13 @@ struct f3_dry
     {
         bool image;
         uint32_t w, h, mips;
-        VkFormat fmt;
+        VkFormat fmt, used; /* used: fmt, or the stand-in the driver took in its place (F4m-2) */
         VkImageUsageFlags usage;
         uint64_t bytes;
         VkMemoryRequirements req;
     } cache[64];
+    VkPhysicalDevice phys;
+    char subs[320]; /* F4m-2: "name fmt->stand-in (rc, features)", one per refused format */
     int ncache;
     uint32_t queries;
     /* this run */
@@ -2249,12 +2256,24 @@ static uint32_t f3_bpp(VkFormat f)
     case VK_FORMAT_R8_UNORM:
         return 1u;
     case VK_FORMAT_R8G8_UNORM:
+    case VK_FORMAT_R16_UINT:
+    case VK_FORMAT_R16_SFLOAT:
         return 2u;
     case VK_FORMAT_R16G16B16A16_SFLOAT:
         return 8u;
     default:
         return 4u; /* R32 / RG16 / RGBA8 / A2B10G10R10 */
     }
+}
+/* F4m-2: formats to size an image with when the driver refuses the FSR3 one as a storage image - the same size first,
+ * then larger (a real port would need the same stand-in, so the pool is honest); 0 ends the list */
+static VkFormat f3_standin(VkFormat f, int i)
+{
+    static const VkFormat rg8[] = {VK_FORMAT_R16_UINT, VK_FORMAT_R32_UINT, VK_FORMAT_UNDEFINED};
+    static const VkFormat r8u[] = {VK_FORMAT_R8_UINT, VK_FORMAT_R16_UINT, VK_FORMAT_R32_UINT, VK_FORMAT_UNDEFINED};
+    static const VkFormat r8i[] = {VK_FORMAT_R8_UNORM, VK_FORMAT_R16_UINT, VK_FORMAT_R32_UINT, VK_FORMAT_UNDEFINED};
+    const VkFormat *l = f == VK_FORMAT_R8G8_UNORM ? rg8 : f == VK_FORMAT_R8_UNORM ? r8u : f == VK_FORMAT_R8_UINT ? r8i : nullptr;
+    return l ? l[i] : VK_FORMAT_UNDEFINED;
 }
 static bool f3_dry_emit(void *p, const f3_res &r)
 {
@@ -2268,17 +2287,37 @@ static bool f3_dry_emit(void *p, const f3_res &r)
             break;
     }
     VkMemoryRequirements req;
+    VkFormat used = r.fmt;
     if (k < d.ncache)
-        req = d.cache[k].req;
+        req = d.cache[k].req, used = d.cache[k].used;
     else
     {
         d.queries++;
-        const bool ok = r.image ? f4fg_req_image(d.device, r.w, r.h, r.fmt, r.usage, r.mips, &req)
-                                : f4fg_req_buffer(d.device, r.bytes, &req);
+        VkResult rc = VK_SUCCESS;
+        bool ok = r.image ? f4fg_req_image(d.device, r.w, r.h, r.fmt, r.usage, r.mips, &req, &rc)
+                          : f4fg_req_buffer(d.device, r.bytes, &req);
+        if (!ok && r.image)
+        {
+            /* F4m-2: say what the driver offers for the format, then size it with a stand-in it takes */
+            VkFormatProperties fp = {};
+            if (d.phys)
+                vkGetPhysicalDeviceFormatProperties(d.phys, r.fmt, &fp);
+            VkFormat sub = VK_FORMAT_UNDEFINED;
+            for (int i = 0; (sub = f3_standin(r.fmt, i)) != VK_FORMAT_UNDEFINED; i++)
+                if (f4fg_req_image(d.device, r.w, r.h, sub, r.usage, r.mips, &req))
+                    break;
+            const size_t n = strlen(d.subs);
+            if (n + 2 < sizeof(d.subs))
+                snprintf(d.subs + n, sizeof(d.subs) - n, "%s%s format %d -> %d (rc %d, optimal features %#x)", n ? "; " : "",
+                         r.name, (int)r.fmt, (int)sub, (int)rc, (unsigned)fp.optimalTilingFeatures);
+            if (sub != VK_FORMAT_UNDEFINED)
+                ok = true, used = sub;
+        }
         if (!ok)
         {
             if (r.image)
-                snprintf(d.refused, sizeof(d.refused), "%s, %ux%u, format %d, %u mip(s)", r.name, r.w, r.h, (int)r.fmt, r.mips);
+                snprintf(d.refused, sizeof(d.refused), "%s, %ux%u, format %d, %u mip(s), no stand-in taken either", r.name,
+                         r.w, r.h, (int)r.fmt, r.mips);
             else
                 snprintf(d.refused, sizeof(d.refused), "%s, %llu bytes", r.name, (unsigned long long)r.bytes);
             return false;
@@ -2287,7 +2326,7 @@ static bool f3_dry_emit(void *p, const f3_res &r)
         {
             auto &e = d.cache[d.ncache++];
             e.image = r.image, e.w = r.w, e.h = r.h, e.mips = r.mips, e.fmt = r.fmt, e.usage = r.usage, e.bytes = r.bytes;
-            e.req = req;
+            e.req = req, e.used = used;
         }
     }
     uint64_t raw = r.bytes;
@@ -2297,7 +2336,7 @@ static bool f3_dry_emit(void *p, const f3_res &r)
         for (uint32_t m = 0; m < (r.mips ? r.mips : 1u); m++)
         {
             const uint32_t mw = r.w >> m ? r.w >> m : 1u, mh = r.h >> m ? r.h >> m : 1u;
-            raw += (uint64_t)mw * mh * f3_bpp(r.fmt);
+            raw += (uint64_t)mw * mh * f3_bpp(used);
         }
     }
     for (uint32_t i = 0; i < r.count; i++)
@@ -2405,10 +2444,12 @@ static void f4m_fsr3_dry(VkDevice device, VmaAllocator allocator)
     VkPhysicalDeviceProperties pp = {};
     vkGetPhysicalDeviceProperties(vai.physicalDevice, &pp);
     g_f3d.device = device;
+    g_f3d.phys = vai.physicalDevice;
     g_f3d.gran = pp.limits.bufferImageGranularity ? pp.limits.bufferImageGranularity : 1u;
     g_f3d.ncache = 0;
     g_f3d.queries = 0;
     g_f3d.refused[0] = 0;
+    g_f3d.subs[0] = 0;
     const uint64_t t0 = tsc();
     auto pool = [](uint64_t at) { return f4fg_align(at + F4FG_MARGIN, 2ull << 20); };
     bool ok = true;
@@ -2457,6 +2498,12 @@ static void f4m_fsr3_dry(VkDevice device, VmaAllocator allocator)
         f3_dry_begin(store5);
         ok = fsr3fg_list(mrw, mrh, dw, dh, F3OF_PS5, f3_dry_emit, &g_f3d);
         g_f4m_pool[F3P_PS5] = pool(g_f3d.at);
+    }
+    if (g_f3d.subs[0])
+    {
+        F4L("F4m: the driver refuses some FSR3 formats as storage images; sized with a stand-in it takes (the same size "
+            "or larger - a real FSR3 port needs the same): %s\n", g_f3d.subs);
+        flog("/data/ps5-framegen-logs/ps5-worker.txt", "fsr4 F4m: FSR3 formats refused, stand-ins used: %s\n", g_f3d.subs);
     }
     if (!ok)
     {
@@ -2554,8 +2601,9 @@ static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
                 : fg_out ? " - LEFT OUT: Frame gen is on (F4i), its memory is MOTION's"
                          : "",
                 f4_untrained(V) ? " - outside the student's trained range (1.333x-2.0x)" : "",
-                f4_native(V) && V.family == 1 ? " - native AA with FSR4's QUALITY model (its Native AA model is not embedded)"
-                                              : "");
+                !(f4_native(V) && V.family == 1) ? ""
+                : F4_TEACHER_NATIVE_N            ? " - native AA with FSR4's own Native AA model (v07 i8 native)"
+                                                 : " - native AA with FSR4's QUALITY model (its Native AA model is not embedded)");
             if (!g_f4.left_out[v])
                 need = one[v] > need ? one[v] : need;
             if (!over)

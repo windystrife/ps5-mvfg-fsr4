@@ -193,6 +193,12 @@ def main():
         notes.append("; ".join(src).replace(chr(92), "/").replace(chr(34), "'"))
     o.append("#define F4_WEIGHTS %s%s%s" % (chr(34), notes[0], chr(34)))
     o.append("#define F4_TEACHER %s%s%s" % (chr(34), notes[1], chr(34)))
+    # F4m native AA (make_teacher_chain.py --native-n): P5h_n runs FSR4's own Native AA model (its kernels are n_*.spv)
+    nat = [x for x in jobs[1] if x.startswith("run pre_P5h_n_f0 ")]
+    o.append("#define F4_TEACHER_NATIVE_N %d" % (1 if nat and nat[0].split()[3].startswith("spv/n_") else 0))
+    # ... and the student's checkpoint was trained at render scale 1.0 too (make_student_chain.py: "trained scales 1/...")
+    sc = notes[0].split("trained scales ")[1].split(",")[0].split(";")[0].split("/") if "trained scales " in notes[0] else []
+    o.append("#define F4_STU_NATIVE %d" % (1 if any(abs(float(x) - 1.0) < 1e-6 for x in sc) else 0))
     o.append("#define F4_NW %d" % len(wt))
     o.append("#define F4_MAXK %d" % maxk)
     o.append("#define F4_NVAR %d" % len(variants))

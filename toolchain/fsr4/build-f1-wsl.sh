@@ -31,6 +31,11 @@
 #   F4m t10a (2026-12-05, the ghost fix, THIET-KE-GHOST-HOC-SINH.md): the student from $RUN14/f4m_t10a1500 = the f4m_t9
 #   command with runs/s3_t10a/step_1500.pt; only the weights and the pre kernels (they hold the student's pre layer)
 #   differ from f4m_t9. F4_STU=f4m_t9 builds the t9 student as F4m part A.
+#   F4n (2026-12-05, the owner: "Gop native AA"; THIET-KE-F4M-NATIVE-AA-FSR3.md 4.2-4.3): the teacher from $RUN14/$F4_TEA,
+#   default f4nt = make_teacher_chain.py --keep-alpha --native-n (the native AA pair P5h_n runs FSR4's own Native AA
+#   model from ps5-fsr4-lite/p2/model_native; every other pair's files byte for byte as f4mt/); F4_TEA=f4mt builds the
+#   quality model at 1.0x as F4m. The student's native AA chain counts as trained when its checkpoint says
+#   "trained scales 1/..." (gen_f4_h.py F4_STU_NATIVE).
 set -euo pipefail
 export PATH=/usr/lib/llvm-18/bin:$PATH
 R="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"; TC=$R/toolchain; M3=$R/native/m3b3; F=$M3/fsr4
@@ -49,12 +54,15 @@ if [ "${G6_FSR4_F4:-0}" = 1 ]; then
   [ -f "$RUN14/$F4_STU/jobs.txt" ] || { echo "no F4j chains at $RUN14/$F4_STU (see this script's header)"; exit 1; }
   # F4c: the teacher (FSR4-Lite FP16 fp16P5h, menu "FSR4 FULL"): its kernels and weights from ps5-fsr4-lite/p2, copied to
   # $RUN14/f4t by fsr4/make_teacher_chain.py (made here when it is not there yet; delete the folder to remake it)
+  F4_TEA=${F4_TEA:-f4nt}
   [ -f "$RUN14/f4mt/jobs.txt" ] || python3 "$F/make_teacher_chain.py" "$RUN14/f4mt" --keep-alpha
+  [ -f "$RUN14/f4nt/jobs.txt" ] || python3 "$F/make_teacher_chain.py" "$RUN14/f4nt" --keep-alpha --native-n
+  [ -f "$RUN14/$F4_TEA/jobs.txt" ] || { echo "no teacher chains at $RUN14/$F4_TEA"; exit 1; }
   for n in f4_exp f4_rcas; do   # F4f: the exposure is one kernel (f4_exp_a + f4_exp_b up to F4e); F4l: RCAS
     glslangValidator -V --target-env vulkan1.1 -o "$T/$n.spv" "$F/$n.comp" > /dev/null
     spirv-val --target-env vulkan1.1 "$T/$n.spv"
   done
-  python3 -I "$F/gen_f4_h.py" "$RUN14/$F4_STU" "$RUN14/f4mt" "$T" "$F/fsr4_f4_data.h"
+  python3 -I "$F/gen_f4_h.py" "$RUN14/$F4_STU" "$RUN14/$F4_TEA" "$T" "$F/fsr4_f4_data.h"
   [ -f native/one/ps5-fg.elf ] && [ ! -f native/one/ps5-fg-f0.elf ] && cp native/one/ps5-fg.elf native/one/ps5-fg-f0.elf
   (
     . "$TC/env.sh"
