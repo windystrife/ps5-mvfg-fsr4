@@ -51,6 +51,8 @@ static struct
     bool off;             /* F4S_FLAG_OFF */
     bool crashed;         /* F4S_BUILDING was there at launch */
     int build;            /* 0 still to come, 1 built and placed, -1 unavailable (failed / placed NO), -2 not this session */
+    bool started;         /* f4s_start has read the switches (atomic): f4s_poll does nothing before - run A 12-06 built
+                           * FSR3 from a poll that came first (build 0 by default) and f4s_start took its marker for a crash */
     uint32_t resets_seen; /* g_ul_resets_done, as f4s_poll last saw it */
     bool reset_any;       /* a game reset since the launch */
     uint64_t reset_seq;   /* g_flip_seq when the last one was seen */
@@ -261,6 +263,7 @@ static void f4s_start(void)
                       : !g_f4q_diet   ? "not on the diet store (F4n's layout)"
                                       : nullptr;
     g_f4s.build = why ? -2 : 0;
+    __atomic_store_n(&g_f4s.started, true, __ATOMIC_RELEASE); /* the worker's f4s_poll may build from now on */
     if (!why)
         f4s_log("F4s: " F4S_FLAG_MS ": FSR3 is built on the worker now that Frame gen is READY (Output 4K waits for it), "
                 "then measured dry against MOTION after 20 s of Frame gen, and again after each game reset; GPU "
@@ -282,7 +285,7 @@ static void f4s_poll(void)
         f4s_sched_reset();
     }
 #if G6_FSR3
-    if (g_f4s.build != 0)
+    if (!__atomic_load_n(&g_f4s.started, __ATOMIC_ACQUIRE) || !g_f4s.ms || g_f4s.build != 0)
         return;
     const uint64_t now = tsc();
     if (g_f4s.t_first == 0)
@@ -325,7 +328,13 @@ static void f4s_poll(void)
 }
 static bool f4s_holds_4k(void)
 {
-    return G6_FSR3 && g_f4s.ms && g_f4s.build == 0 && !g_f4s.gate_gave_up;
+    if (!G6_FSR3)
+        return false;
+    /* f4_defer reaches f4s_start a moment after Frame gen READY, and the worker polls in between: hold the gate there too
+     * when the switch is on (run A 12-06 opened it before f4s_start) */
+    if (!__atomic_load_n(&g_f4s.started, __ATOMIC_ACQUIRE))
+        return sw_on(F4S_FLAG_MS);
+    return g_f4s.ms && g_f4s.build == 0 && !g_f4s.gate_gave_up;
 }
 
 /* ================================================================ the timestamps */

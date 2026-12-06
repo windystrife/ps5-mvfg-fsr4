@@ -3888,9 +3888,10 @@ static void *f4_status_thread(void *)
                      (unsigned)((double)(dmr + dmg) * 100.0 / s + 0.5));
         char line[256];
         const int n = snprintf(line, sizeof(line),
-                               "v=1 seq=%llu fg=%u eng=%s gens=%u base=%u out=%u%s hz=%s ups=%s rin=%ux%u rout=%ux%u\n",
+                               "v=1 seq=%llu fg=%u eng=%s gens=%u base=%u out=%u%s hz=%s hdr=%u ul=%d ups=%s rin=%ux%u "
+                               "rout=%ux%u\n",
                                (unsigned long long)++seq, gn != 0u ? 1u : 0u, fgon ? "mvfg" : "-", gn, c100,
-                               c100 * (1u + gn), meas, hz,
+                               c100 * (1u + gn), meas, hz, menu_hdr_now() ? 1u : 0u, menu_ups_state(),
                                fsr4 ? (full ? "fsr4full" : "fsr4") : __atomic_load_n(&g_ul_on, __ATOMIC_ACQUIRE) ? "taa" : "off",
                                have ? K.lw : 0u, have ? K.lh : 0u, have ? K.ow : 0u, have ? K.oh : 0u);
         const int fd = open(F4_STATUS ".tmp", O_WRONLY | O_CREAT | O_TRUNC, 0777);
