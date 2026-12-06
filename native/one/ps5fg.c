@@ -522,10 +522,50 @@ static int take_armed_lock(pid_t *other) {
 static pid_t g_sensors_pid;
 static pthread_t g_sensors_th;
 static int g_sensors_on;
+/* the game still runs. Its pid's start time answers (locks.inc: no shared buffer, unlike proc_stopped) - but on 12-06
+ * that sysctl stopped answering right as the main thread finished its watch, the game still running, and the readings
+ * stopped 40 s in. So a miss asks again with the rights raised, then looks for the game by name and by signal 0; only
+ * 5 misses in a row (5 s) end the readings. *why gets the first miss in words (logged once). */
+static int sensors_game_alive(pid_t pid, long long start, int *misses, char *why, size_t wcap) {
+    errno = 0;
+    long long s = lock_proc_start(pid);
+    if (s < 0) {
+        const int e = errno;
+        raise_rights();
+        errno = 0;
+        s = lock_proc_start(pid);
+        const int e2 = errno;
+        const pid_t byname = find_game();
+        const int k = kill(pid, 0) == 0 ? 0 : errno;
+        if (why && !why[0])
+            snprintf(why, wcap, "pid %d start time: errno %d, again with rights raised: %s (errno %d); by name: %d; "
+                     "signal 0: %s (errno %d)", (int)pid, e, s >= 0 ? "answers" : "no", e2, (int)byname,
+                     k == 0 ? "delivered" : "refused", k);
+        /* found by name with this pid, or (the process list itself not answering) signal 0 still reaches it */
+        const int alive = s >= 0 || byname == pid || (byname < 0 && (k == 0 || k == EPERM));
+        if (!alive)
+            return ++*misses < 5; /* gone, or another game process: a new launch, its own payload / launcher reads */
+        if (s < 0) {
+            *misses = 0;
+            return 1;
+        }
+    }
+    if (s >= 0 && start >= 0 && s != start)
+        return ++*misses < 5; /* the pid is in use again by another process */
+    *misses = 0;
+    return 1;
+}
 static void *sensors_loop(void *arg) {
     (void)arg;
-    int logged = 0;
-    while (lock_proc_start(g_sensors_pid) >= 0) { /* the game runs (locks.inc: no shared buffer, unlike proc_stopped) */
+    int logged = 0, misses = 0, told = 0;
+    char why[256] = {0};
+    const long long start = lock_proc_start(g_sensors_pid);
+    while (sensors_game_alive(g_sensors_pid, start, &misses, why, sizeof(why))) {
+        if (why[0] && !told) {
+            told = 1;
+            out("sensors: the game did not answer once (%s) - %s\n", why,
+                misses ? "counting misses (5 in a row end the readings)" : "it is still there, the readings go on");
+        }
         sleep_ms(1000);
         if (!sensors_wanted() || sensors_launcher_running()) {
             sensors_reset();
@@ -536,7 +576,8 @@ static void *sensors_loop(void *arg) {
         if (logged++ == 2) /* once, with the CPU use known */
             out("sensors: %s", diag);
     }
-    out("stats overlay: the game closed - the sensor readings stop\n");
+    out("stats overlay: the game closed - the sensor readings stop%s%s%s\n", why[0] ? " (first miss: " : "", why,
+        why[0] ? ")" : "");
     return NULL;
 }
 /* right after a good module load, so the overlay has its readings from the start (a thread: the registration watch

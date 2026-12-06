@@ -1217,6 +1217,9 @@ extern "C" uint32_t *sceAgcCbReleaseMem(void *buffer, uint8_t event, int16_t con
                                         void *c, uint32_t d, uint64_t e, uint16_t f, uint16_t g, int8_t h,
                                         int32_t i);
 
+#if G6_FSR4_F4
+static void rstat_on_label(uint64_t seq, uint64_t t, bool looked); /* fsr4_rstat.inc: GPU TIME's CPU side */
+#endif
 /* wait until the GPU has written a label >= seq (frames complete in order) */
 static bool wait_label(uint32_t seq)
 {
@@ -1234,6 +1237,9 @@ static bool wait_label(uint32_t seq)
             const uint64_t done_t = tsc();
             antilag_on_gpu_done(seq, done_t);
             g_label_wait_ns += TSC_NS(t0, done_t);
+#if G6_FSR4_F4
+            rstat_on_label(seq, done_t, looked);
+#endif
 #if G6_MVVIEW
             if (looked)
                 ul_fxo_frame_landed(); /* the GPU just finished this frame: the L3+R3 effect's own memory goes in */
@@ -1444,6 +1450,7 @@ static void inline_chain_into(void *cb, const uint32_t *label, uint64_t prev)
 #include "fsr4_f4.inc" /* FSR4 fork, F4: the student chain over the game's TAA output, in the game's own stream */
 #include "fsr4_f4k.inc" /* F4k: the comparison capture (one shot per upscaler, the camera still) */
 #include "fsr4_f4s.inc" /* F4s: FSR 3.1 frame generation beside FSR4 (dry) and the FG block's GPU timestamps */
+#include "fsr4_rstat.inc" /* the OnionHEN overlay's DRAWS and GPU TIME, measured in the game (stat-unit design) */
 #endif
 
 static void inline_counters_append(void)
@@ -2261,7 +2268,11 @@ static uint64_t flip_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64
         dcbp_at_flip(a, b, c); /* dcbprobe (armed only): the game's frame, before our label and chain go in */
         /* our base-rate lock (the handle's flip rate is every vblank while the loop runs) */
         const uint64_t now = tsc();
-        const uint32_t al_lbl_entry = __atomic_load_n(&g_al_on, __ATOMIC_ACQUIRE) ? al_read_label() : 0u;
+        const bool al_on_entry = __atomic_load_n(&g_al_on, __ATOMIC_ACQUIRE);
+        const uint32_t al_lbl_entry = al_on_entry ? al_read_label() : 0u;
+#if G6_FSR4_F4
+        rstat_flip_entry(al_on_entry, al_lbl_entry); /* GPU TIME's rule 1: the label at the hook's entry */
+#endif
         const uint64_t al_due_prev = g_last_flip_tsc != 0 ? g_last_flip_tsc + g_period_ticks : 0ull;
         antilag_on_flip_entry(now, g_flip_seq, al_lbl_entry, al_due_prev);
         if (g_loop_start_tsc == 0)
@@ -2419,6 +2430,10 @@ static uint64_t flip_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64
                 gpu_flip = (int64_t)(__atomic_load_n(&g_present_done, __ATOMIC_ACQUIRE) - prev) >= 0;
             }
             uint32_t *const flush = sceAgcCbReleaseMem((void *)a, 45, 12, 1, 0, nullptr, 0, 0, 0, 1, 0, 0);
+#if G6_FSR4_F4
+            /* GPU TIME: E_n, the GPU done with frame n, BEFORE the label (inline_chain_into wants the label last) */
+            const bool rs_e = flush != nullptr && rstat_ts(a, n, 0u, rstat_e_reserve());
+#endif
             uint32_t *const done = flush ? sceAgcCbReleaseMem((void *)a, 40, 0x30c, 0, 0, (void *)g_label, 1,
                                                               (uint64_t)(uint32_t)n, 0, 0, 0, 0)
                                          : nullptr;
@@ -2427,10 +2442,23 @@ static uint64_t flip_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64
                 /* frame n-1's chain, inline in the game's DCB after frame n's label (item 42); none before a
                  * frame the GPU flips (frame n-1 had none: it is already shown) */
                 uint64_t ret = (uint64_t)(uintptr_t)done;
+#if G6_FSR4_F4
+                bool rs_x = false;
+#endif
                 if (gpu_flip)
                     ret = ((fn6)g_orig_setflip)(a, b, c, d, e, f); /* the game's flip, as it asked, after the label */
                 else
+                {
+#if G6_FSR4_F4
+                    const uint64_t inl0 = g_inline_calls;
+#endif
                     inline_chain_into((void *)a, done, g_flip_seq);
+#if G6_FSR4_F4
+                    /* X_n: the GPU done with the FG block that just went in too */
+                    if (g_inline_calls != inl0)
+                        rs_x = rstat_ts(a, n, 1u, 256u); /* the game's own tail after its flip */
+#endif
+                }
                 if (gpu_flip != g_off_prev_gpu)
                     g_off_switches++;
                 g_off_prev_gpu = gpu_flip;
@@ -2443,6 +2471,9 @@ static uint64_t flip_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64
                 slot->gpu_flip = gpu_flip;
 #if G6_MVVIEW
                 mvview_on_flip(n); /* frame n's inputs (its apply ran earlier in this frame), for the calibration */
+#endif
+#if G6_FSR4_F4
+                rstat_flip_done(n, rs_e, rs_x); /* before the worker can see frame n */
 #endif
                 __atomic_store_n(&g_flip_seq, n, __ATOMIC_RELEASE);
 #if G6_MVFG

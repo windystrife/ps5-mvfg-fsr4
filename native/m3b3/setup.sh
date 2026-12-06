@@ -147,6 +147,9 @@ if [ "${G6_FSR4_F4:-0}" = 1 ]; then
   cp "$M3/fsr4/fsr4_f4k.inc" /tmp/fsr4_f4k.inc  # F4k: the comparison capture, included after fsr4_f4.inc
   cp "$M3/fsr4/fsr4_f4s.inc" /tmp/fsr4_f4s.inc  # F4s: FSR3 beside FSR4 (dry) + the FG block's timestamps, after fsr4_f4k.inc
   cp "$M3/fsr4/fsr4_f4_pm4.h" /tmp/fsr4_f4_pm4.h  # F4h: the PM4 walk of the game's upscaler words (host-tested)
+  cp "$M3/fsr4/fsr4_rstat.inc" /tmp/fsr4_rstat.inc  # the OnionHEN overlay's DRAWS / GPU TIME, after fsr4_f4s.inc
+  cp "$M3/fsr4/rstat_pm4.h" /tmp/rstat_pm4.h  # ... the frame's chain walk (host-tested)
+  cp "$M3/fsr4/rstat_gpu.h" /tmp/rstat_gpu.h  # ... GPU TIME from the timestamps, the status keys (host-tested)
   cp "$M3/fsr4/fsr4_f4_data.h" /tmp/fsr4_f4_data.h
 fi
 cp "$M3/fsr4/fsr4_wavefix.inc" /tmp/fsr4_wavefix.inc  # the PS5 compute wave-ID fix (every build)

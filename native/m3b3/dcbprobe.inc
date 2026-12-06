@@ -945,9 +945,15 @@ static bool uiauto_scan_kick(uint64_t a, uint64_t nwords, uint32_t *out_links)
 
 /* the game's sceAgcDriverSubmitDcb (its GOT slot points here for the session): forwarded; while capturing, the
  * submitted buffer and what it points at are copied first (the words are final once submitted) */
+#if G6_FSR4_F4
+static void rstat_on_kick(uint64_t a); /* fsr4_rstat.inc: the overlay's DRAWS keep each kick */
+#endif
 static uint64_t dcbp_submit_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f)
 {
     g_dcbp_submit_calls++;
+#if G6_FSR4_F4
+    rstat_on_kick(a);
+#endif
     if (__atomic_load_n(&g_uiauto_state, __ATOMIC_ACQUIRE) == 0 && __atomic_load_n(&g_dcbp_state, __ATOMIC_ACQUIRE) == 0)
     {
         if (__atomic_exchange_n(&g_uiauto_lock, 1, __ATOMIC_ACQUIRE) == 0)

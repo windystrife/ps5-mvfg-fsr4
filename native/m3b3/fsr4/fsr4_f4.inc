@@ -3351,6 +3351,8 @@ static void f4m_fsr3_dry(VkDevice device, VmaAllocator allocator)
 /* module_start: the device and the allocator are left here, and (F4b) FSR4's memory is reserved; the rest is made when
  * FSR4 is first picked */
 static void *f4_status_thread(void *);
+static void rstat_start(void);                 /* fsr4_rstat.inc: the overlay's DRAWS / GPU TIME */
+static void rstat_tick(char *out, size_t cap); /* ... their keys, once a second */
 alignas(0x4000) static uint8_t g_f4_status_stack[256u * 1024u];
 static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
 {
@@ -3510,6 +3512,7 @@ static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
         f4n_after_fg(device, allocator); /* F4n: can Output 4K take MOTION's store - or FSR4's 4K pairs back now */
     f4s_start(); /* F4s: /data/ps5-fg-f4s-ms, -off, the unfinished-build marker (FSR3 is built later, on the worker) */
 #endif
+    rstat_start(); /* the overlay's DRAWS / GPU TIME: /data/ps5-fg-norstat */
     g_f4.deferred = true;
     pthread_attr_t attr;
     pthread_t th = {};
@@ -3892,14 +3895,17 @@ static void *f4_status_thread(void *)
                      (unsigned)((double)(dmr + dmg) * 100.0 / s + 0.5));
         /* F4s step 4: the generator of the frames shown (fsr4_f4s.inc f4s_block_gen) */
         const char *const eng = !fgon ? "-" : __atomic_load_n(&g_f4s_eng, __ATOMIC_ACQUIRE) ? "fsr3" : "mvfg";
-        char line[256];
+        /* the OnionHEN overlay's DRAWS / GPU TIME (fsr4_rstat.inc): draws= dapx= prims= papx= gpu= gb= gfg= */
+        char rkeys[160];
+        rstat_tick(rkeys, sizeof(rkeys));
+        char line[400];
         const int n = snprintf(line, sizeof(line),
                                "v=1 seq=%llu fg=%u eng=%s gens=%u base=%u out=%u%s hz=%s hdr=%u ul=%d ups=%s rin=%ux%u "
-                               "rout=%ux%u\n",
+                               "rout=%ux%u%s\n",
                                (unsigned long long)++seq, gn != 0u ? 1u : 0u, eng, gn, c100,
                                c100 * (1u + gn), meas, hz, menu_hdr_now() ? 1u : 0u, menu_ups_state(),
                                fsr4 ? (full ? "fsr4full" : "fsr4") : __atomic_load_n(&g_ul_on, __ATOMIC_ACQUIRE) ? "taa" : "off",
-                               have ? K.lw : 0u, have ? K.lh : 0u, have ? K.ow : 0u, have ? K.oh : 0u);
+                               have ? K.lw : 0u, have ? K.lh : 0u, have ? K.ow : 0u, have ? K.oh : 0u, rkeys);
         const int fd = open(F4_STATUS ".tmp", O_WRONLY | O_CREAT | O_TRUNC, 0777);
         if (fd >= 0)
         {
