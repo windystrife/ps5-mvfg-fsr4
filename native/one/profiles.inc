@@ -35,11 +35,12 @@ static const char *const FG_SETTINGS[] = {
     "mvfg", "lsfg", "fsr3", "hybrid", "gens0", "gens1", "huddetect", "hudalways", "nohudmask", "nostale", "nocut",
     "noguard", "nouimask", "uimaskdebug", "lsfg-hdr", "flow50", "flow75", "flow100", "antilag", "nosuspend", "stats",
     "rcas-low", "rcas-med", "rcas-high", "color-subtle", "color-vivid", "color-cinema",
-    "upscaler-taa", "render-1080", "render-720", "output-4k", "noauto",
+    "upscaler-taa", "render-1080", "render-720", "output-4k", "upscale-keep", "lodbias-auto", "noauto",
     "profile-balanced", "profile-fast", "profile-perf",
     "profile-1080", "profile-720", "launch-upscale", /* F4g (FSR4 fork): patches.inc, launch upscale */
     "patch-fps-unlock", "patch-fps-40", "patch-fps-full", "patch-120hz", "patch-noblur", "patch-fpscounter",
-    "patch-gpumem", "patch-skipintro", "patch-closefix", "patch-weather"};
+    "patch-gpumem", "patch-skipintro", "patch-closefix", "patch-weather", "patch-fov-110", "patch-fov-120",
+    "patch-fov-130", "patch-fov-140", "patch-weather-story"};
 static const struct fg_profile FG_PROFILES[] = {
     /* the settings every 11.60 Pro session of the picture work ran with (2026-11-29 .. 12-01): 40 -> 120 with motion
      * vectors (the default generator: no switch), the display at 120 Hz, the game locked to 40, motion blur off (it
@@ -96,6 +97,19 @@ static void fg_profile_apply(const struct fg_profile *p, const char *why) {
     out("profile: \"%s\" (%s) applied - %s. On:%s.%s%s%s Change any of it in the in-game menu.\n", p->title, p->id, why, set,
         nc ? " Switched off:" : "", nc ? cleared : "", nc ? "." : "");
 }
+/* 2026-12-04: a person's settings.txt edit (settings.inc) is a choice: it cancels a pending AUTO request (the module
+ * would otherwise apply AUTO over it at its start), and right after one this start applies no automatic profile (an
+ * edit that switched every setting off would otherwise look like a clean console and be undone) */
+static int fg_edit_applied = 0;
+static void fg_auto_request_drop(const char *why) {
+    const char *const p = FG_PROFILE_ROOT "/ps5-fg-preset-auto";
+    struct stat st;
+    if (stat(p, &st) != 0)
+        return;
+    if (rmdir(p) != 0)
+        (void)unlink(p); /* made by hand as a file */
+    out("profile: the AUTO preset request is dropped - %s\n", why);
+}
 /* at the payload's start: a requested profile, else the console's built-in one on a console that has no settings */
 static void fg_profiles(int model, uint32_t fw) {
     char path[128];
@@ -123,11 +137,22 @@ static void fg_profiles(int model, uint32_t fw) {
             return;
         }
     /* no settings at all: the menu never wrote here - whatever the mark says (the logs folder outlives the switches) */
+    if (fg_edit_applied) {
+        out("profile: no settings on this console after the settings.txt edit just applied - left as the edit asks, no "
+            "profile and no AUTO request\n");
+        return;
+    }
     for (size_t i = 0; i < FG_PROFILE_N; i++) {
         const struct fg_profile *p = &FG_PROFILES[i];
         if ((p->model == GP_MODEL_UNKNOWN || p->model == model) && (!p->fw || (p->fw & 0xffff0000u) == (fw & 0xffff0000u))) {
             fg_profile_apply(p, "no settings on this console (a clean install, or its switches were deleted), and it is "
                                 "the profile for this model and firmware");
+            /* 2026-12-03: and the menu's AUTO preset on top, once. The console's model is not readable here before
+             * the game runs (a Pro 11.60 got "default": 30 -> 60 on a 120 Hz screen), and the screen never is; the
+             * module knows both, so it is asked to apply AUTO - what the menu recommends for this console and screen -
+             * at its start (m3b3/menu.inc), and removes the request. A console with settings is never asked. */
+            (void)mkdir(FG_PROFILE_ROOT "/ps5-fg-preset-auto", 0777);
+            out("profile: the menu's AUTO preset is asked for too (applied when frame generation starts)\n");
             return;
         }
     }

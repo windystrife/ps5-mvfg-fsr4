@@ -121,6 +121,9 @@ static inline void mv_desc_size(uint32_t d1, uint32_t d2, uint32_t *w, uint32_t 
 }
 
 #include "upscale_live.inc" /* the output and render, live: slot 10 hook, the game's own reset, the size-change cut */
+#include "lod_bias.inc"     /* the game's own texture LOD bias below the output (/data/ps5-fg-lodbias-auto) */
+
+static void es_fallback_insert(void); /* mvfg.inc: the early snapshot with the game's own upscaler */
 
 /* in place of the fallback upscaler's apply(result, upscaler, inputs): it takes no float arguments (its first
  * use of xmm0 is a load), so forwarding the six integer registers is the whole call */
@@ -133,6 +136,7 @@ static void f4_apply_after(uint64_t a, uint64_t b, bool inputs_ok, bool cut);
 static uint64_t mv_apply_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f)
 {
     bool f4_inputs = false, f4_cut = false;
+    lb_apply_before(b); /* lod_bias.inc: +0xa8 before the game reads it (no switch: nothing written) */
     if (mv_plausible(c))
     {
         const volatile uint64_t *q = (const volatile uint64_t *)(uintptr_t)c;
@@ -194,14 +198,23 @@ static uint64_t mv_apply_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d, ui
     f4_apply_before(b); /* where the render thread's command buffer stands before the upscaler records */
 #endif
     const uint64_t r = ((mv_fn6_t)g_mv_orig)(a, b, c, d, e, f);
+#if !G6_FSR4_F4
+    if (b == MV_OBJ_FALLBACK)
+        es_fallback_insert();
+#endif
     dcbp_apply_after();
     ul_apply_after(a, b);
 #if G6_FSR4_F4
     f4_apply_after(a, b, f4_inputs, f4_cut);
+    /* merge of v0.9: the early snapshot (mvfg.inc, opt-in: TAA mode / earlysnap-taa) goes in after FSR4's block -
+     * f4_apply_after walks the words the upscaler recorded, and the snapshot's would sit among them */
+    if (b == MV_OBJ_FALLBACK)
+        es_fallback_insert();
 #else
     (void)f4_inputs;
     (void)f4_cut;
 #endif
+    ul_haze_after_reset(); /* upscale_live.inc: the heat-haze input zeroed once after every reset */
     return r;
 }
 
@@ -644,6 +657,7 @@ static void mvview_poll(void)
     g_mv_ui_flag_seen = ui_want;
     cal_poll();
     ul_poll(); /* upscale_live.inc */
+    lod_bias_poll(); /* lod_bias.inc */
     uimo_poll();
 }
 
