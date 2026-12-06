@@ -4,8 +4,18 @@
 #extension GL_EXT_samplerless_texture_functions : require
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-const uint MW = 1280u, MH = 720u, MN = MW * MH;
-const float INV_S720 = 1.0 / 3.0; // mv4K -> 720p texels (3840 / 1280 = 3.0)
+/* the vector field (F4s): the same block as fi_mv_prep.comp's - keep the four equal */
+#ifndef FSR3_MW
+#define FSR3_MW 1280
+#endif
+#ifndef FSR3_MH
+#define FSR3_MH 720
+#endif
+#if FSR3_MW * 9 != FSR3_MH * 16 || (FSR3_MW % 320) != 0
+#error "the vector field must be 16:9 (the 3840x2160 output's: one scale for both axes) and a multiple of 320 wide"
+#endif
+const uint MW = uint(FSR3_MW), MH = uint(FSR3_MH), MN = MW * MH;
+const float INV_S720 = float(FSR3_MW) / 3840.0; // mv4K -> field texels (1280: 1 / 3, 960: 1 / 4)
 
 layout(push_constant) uniform PC
 {

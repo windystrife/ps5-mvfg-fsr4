@@ -11,8 +11,21 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 #define HW_HDR 1
 #endif
 
-const float S_MV = 3.0; // 3840 / 1280 = 3.0, 2160 / 720 = 3.0
-const uint MW = 1280u, MH = 720u;
+/* the vector field (F4s): the same block as fi_mv_prep.comp's - keep the four equal. Field texels in this pass: the
+ * 4 cardinal neighbours of max_cardinal_* (+-1) and the exit band's (+-2) are kept as texel counts at 960x540 - the
+ * render / field ratio is 2 in both builds (2560 / 1280, 1920 / 960), so they stay +-2 / +-4 render px (4K px: +-3 /
+ * +-6 become +-4 / +-8). Every other distance below is in 4K px and does not depend on the field. */
+#ifndef FSR3_MW
+#define FSR3_MW 1280
+#endif
+#ifndef FSR3_MH
+#define FSR3_MH 720
+#endif
+#if FSR3_MW * 9 != FSR3_MH * 16 || (FSR3_MW % 320) != 0
+#error "the vector field must be 16:9 (the 3840x2160 output's: one scale for both axes) and a multiple of 320 wide"
+#endif
+const float S_MV = 3840.0 / float(FSR3_MW); // 4K px per field texel: 3.0 at 1280x720, 4.0 at 960x540
+const uint MW = uint(FSR3_MW), MH = uint(FSR3_MH);
 const float MAX_EZ = 17.0;
 const uint STALE = 0x80000000u;
 const uint CUT   = 0x40000000u;
@@ -254,6 +267,7 @@ ivec2 to_m720(vec2 pos4K, ivec2 hiM)
     return clamp(ivec2(pos4K * (1.0 / S_MV)), ivec2(0), hiM);
 }
 
+/* the 4 field texels beside rm (+-1 at any field size: the top of this file) */
 float max_cardinal_prev(ivec2 rm, float nCenter, ivec2 hiM)
 {
     float nR = texelFetch(dmPrev, ivec2(min(rm.x + 1, hiM.x), rm.y), 0).z;
@@ -376,6 +390,7 @@ void main()
 
     uint tCur = tags.tag[12u + slot_of(pc.seq)];
     uint tPrv = tags.tag[12u + slot_of(pc.seq - 1u)];
+    /* (fi_mv_prep counts on a fixed 320x180 grid at any field size: 64 is the same share of the screen at 960x540) */
     bool mvCorruptCur = (tags.tag[224u + slot_of(pc.seq)] >= 64u);
     bool mvCorruptPrv = (tags.tag[224u + slot_of(pc.seq - 1u)] >= 64u);
     bool copyOrFirst = ((pc.flags & (2u | 16u)) != 0u);
@@ -676,7 +691,8 @@ void main()
         /* exit band (capture fgcap-g6, CAL7): the diffuser's thin fins over the road came through as dark streaks
          * below the car - one 720p texel's vector said road, the next said car, and a fin whose depth test failed first
          * was taken back by the last-resort branch's looser test. In the band: tested whether or not the depth test
-         * passed, and against the 720p neighbours too (any one that is the car's throws the sample out) */
+         * passed, and against the 720p neighbours too (any one that is the car's throws the sample out). +-2 field
+         * texels at any field size (the top of this file) */
         if (fill_fix() && exitBand && !velRejA && !mvCorruptPrv && m2 > 16.0)
         {
             const float lim = 0.35 * sqrt(m2) + 8.0;

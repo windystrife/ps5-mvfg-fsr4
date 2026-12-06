@@ -2,6 +2,7 @@
 // Phase 2 Pass 11: Snapshot live motion + depth (frame seq+1; the render size is pc.rw x pc.rh: 2560x1440, 1920x1080
 // or 1280x720) into hardware-tiled 1280x720 RGBA16F dual-depth history image (mv4K.x, mv4K.y, nearness_near,
 // nearness_far), tag slot, and clear 720p scatter targets.
+// ("720p" / "1280x720" here and in the other fi_mv_* passes and fi_resolve = the vector field, MW x MH below.)
 //
 // Storing BOTH nearness_near (nearest occluder in the 2x2 1440p / 3x3 4K cell) AND nearness_far (farthest background
 // in the cell) as 17.0 - log2(1.0 + z_metres) gives <0.5% depth precision from 5 cm to 100 km in FP16, preserves
@@ -9,7 +10,20 @@
 #extension GL_EXT_samplerless_texture_functions : require
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-const uint MW = 1280u, MH = 720u, MN = MW * MH;
+/* the vector field (F4s): 1280x720 by default (half a 1440p render); FSR3_MW=960 FSR3_MH=540 for fsr3_spv_f4s.h
+ * (gen_fsr3_spv_h.sh: MOTION's pyramid level 1 at its 1920x1080 ring in an FSR4 build, 1080p / 720p renders - a
+ * render above 1920 wide would skip texels in the 2x2 taps below). Plain integers: the preprocessor tests them.
+ * The same block is in fi_mv_scatter_keys / fi_mv_scatter_write / fi_resolve: keep the four equal. */
+#ifndef FSR3_MW
+#define FSR3_MW 1280
+#endif
+#ifndef FSR3_MH
+#define FSR3_MH 720
+#endif
+#if FSR3_MW * 9 != FSR3_MH * 16 || (FSR3_MW % 320) != 0
+#error "the vector field must be 16:9 (the 3840x2160 output's: one scale for both axes) and a multiple of 320 wide"
+#endif
+const uint MW = uint(FSR3_MW), MH = uint(FSR3_MH), MN = MW * MH;
 const float NEAR = 0.05;
 const float MAX_EZ = 17.0;
 const uint STALE = 0x80000000u;
@@ -35,8 +49,16 @@ layout(push_constant) uniform PC
  * (mvfg.inc es_record: mvfg.comp pass 0 in the game's own stream, before PSSR runs) - by the time this block runs, PSSR
  * and the frames after it have reused the live images. Slot (seq+1) % 3, stride 2560, one uvec2 per texel:
  * (packHalf2x16(motion), floatBitsToUint(depth)); NaN motion is already the game's (-10000, -10000) there (counted by
- * pass 0 in tags.tag[9]). Binding 1 stays in the set layout (fsr3.inc t_mv_prep_snap) and is not read. */
-const uint SRW = 2560u, SRN = 2560u * 1440u;
+ * pass 0 in tags.tag[9]). Binding 1 stays in the set layout (fsr3.inc t_mv_prep_snap) and is not read.
+ * The stride and slot are MOTION's ring (mvfg.comp RW x RH): 2560x1440, or 1920x1080 in an FSR4 build (mvfg_spv_f4i.h;
+ * fsr3_spv_f4s.h is compiled with FSR3_SRW=1920 FSR3_SRH=1080 to match). */
+#ifndef FSR3_SRW
+#define FSR3_SRW 2560
+#endif
+#ifndef FSR3_SRH
+#define FSR3_SRH 1440
+#endif
+const uint SRW = uint(FSR3_SRW), SRN = uint(FSR3_SRW) * uint(FSR3_SRH);
 layout(std430, set = 0, binding = 0) readonly buffer Snap { uvec2 px[]; } snap;
 uvec2 snap_at(ivec2 q) { return snap.px[((pc.seq + 1u) % 3u) * SRN + uint(q.y) * SRW + uint(q.x)]; }
 #define READ_DEPTH(q) uintBitsToFloat(snap_at(q).y)
@@ -90,7 +112,8 @@ void main()
 
 void prep(uvec2 o)
 {
-    /* each 720p texel covers rw / 1280 render texels a side (2 at 1440p, 1.5 at 1080p, 1 at 720p): 2x2 taps inside */
+    /* each field texel covers rw / MW render texels a side (1280x720: 2 at 1440p, 1.5 at 1080p, 1 at 720p; 960x540:
+     * 2 at 1080p, 1.33 at 720p): 2x2 taps inside */
     const float k = float(pc.rw) / float(MW);
     const ivec2 hi = ivec2(pc.rw, pc.rh) - 1;
     float bestNear = -1.0;
@@ -154,7 +177,14 @@ void prep(uvec2 o)
 
     uint nextSeq = pc.seq + 1u;
     uint nextSlot = nextSeq % 3u;
+    /* one texel in MW / 320 x MW / 320 is counted (4 x 4 at 1280x720, 3 x 3 at 960x540): the same 320x180 grid, a
+     * sample every 12 4K px, at any field size - so fi_resolve's ">= 64" and the 1024 cap below mean the same share
+     * of the screen (64 = 0.11 %) */
+#if FSR3_MW == 1280
     if (cellBad && ((o.x & 3u) == 0u) && ((o.y & 3u) == 0u))
+#else
+    if (cellBad && (o.x % (MW / 320u)) == 0u && (o.y % (MW / 320u)) == 0u)
+#endif
     {
         if (tags.tag[MVC_TAG + nextSlot] < 1024u)
             atomicAdd(tags.tag[MVC_TAG + nextSlot], 1u);

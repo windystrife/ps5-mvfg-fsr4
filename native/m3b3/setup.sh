@@ -161,19 +161,25 @@ if [ "${G6_FSR4_F1:-0}" = 1 ]; then
 fi
 cp "$M3/mvfg.inc" /tmp/mvfg.inc           # motion-vector frame generation (included only with G6_MVFG=1)
 if [ "$G6_FSR3" = 1 ]; then
+  # F4s (G6_FSR4_FG=1): the passes for a 960x540 vector field, fsr3_spv_f4s.h (gen_fsr3_spv_h.sh with FSR3_MW=960
+  # FSR3_MH=540 FSR3_SRW=1920 FSR3_SRH=1080 FSR3_OUT=fsr3_spv_f4s.h), go in as fsr3_spv.h - as mvfg_spv_f4i.h below
+  fsr3_hdr=fsr3_spv.h
+  if [ "$G6_FSR4_FG" = 1 ]; then
+    fsr3_hdr=fsr3_spv_f4s.h
+  fi
   fsr3_want=$(python3 -c 'import hashlib,sys; h=hashlib.sha256(); [h.update(open(p,"rb").read().replace(b"\r",b"")) for p in sys.argv[1:]]; print(h.hexdigest()[:16])' \
     "$M3/fsr3/of_luma.comp" "$M3/fsr3/of_downsample.comp" "$M3/fsr3/of_scd.comp" "$M3/fsr3/of_scd_finalize.comp" \
     "$M3/fsr3/of_search.comp" "$M3/fsr3/of_filter.comp" "$M3/fsr3/of_scale.comp" "$M3/fsr3/of_warp.comp" \
     "$M3/fsr3/fi_of_clear.comp" "$M3/fsr3/fi_of_scatter.comp" "$M3/fsr3/fi_of_resolve.comp" \
     "$M3/fsr3/fi_mv_prep.comp" "$M3/fsr3/fi_mv_scatter_keys.comp" "$M3/fsr3/fi_mv_scatter_write.comp" \
     "$M3/fsr3/fi_mv_down4.comp" "$M3/fsr3/fi_resolve.comp")
-  fsr3_have=$(sed -n 's/^#define FSR3_SRC_HASH "\([0-9a-f]*\)".*/\1/p' "$M3/fsr3_spv.h")
+  fsr3_have=$(sed -n 's/^#define FSR3_SRC_HASH "\([0-9a-f]*\)".*/\1/p' "$M3/$fsr3_hdr")
   if [ "$fsr3_have" != "$fsr3_want" ]; then
-    echo "FAIL: fsr3_spv.h is stale (built from ${fsr3_have:-unknown}, the tree has $fsr3_want): run native/m3b3/fsr3/gen_fsr3_spv_h.sh" >&2
+    echo "FAIL: $fsr3_hdr is stale (built from ${fsr3_have:-unknown}, the tree has $fsr3_want): run native/m3b3/fsr3/gen_fsr3_spv_h.sh" >&2
     exit 1
   fi
   cp "$M3/fsr3.inc" /tmp/fsr3.inc
-  cp "$M3/fsr3_spv.h" /tmp/fsr3_spv.h
+  cp "$M3/$fsr3_hdr" /tmp/fsr3_spv.h
 fi
 cp "$M3/menu.inc" /tmp/menu.inc           # the in-game menu (included by the inline loop)
 cp "$M3/menu_draw.h" /tmp/menu_draw.h     # its look + compositing (no console code; menu_preview.py runs it on a PC)
