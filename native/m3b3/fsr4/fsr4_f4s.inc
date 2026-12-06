@@ -15,6 +15,14 @@
  *     /data/ps5-fg-compare/<stamp>-f4s/.
  *   - /data/ps5-fg-f4s-off: FSR3 is never built. /data/ps5-fg-f4s-building is there only while FSR3 is being built: a
  *     launch that finds it (the last build did not finish) builds nothing and takes the Generator flag back to MOTION.
+ *   - step 4 (design 4.3, 4.4; run A2 12-06: FSR3 1.45 / 2.45 ms against MOTION's 4.19 / 5.46 - GO at both outputs):
+ *     the Generator row (main page) MOTION / FSR3, its flag /data/ps5-fg-fsr3. FSR3 is built once a session on the
+ *     worker when the row picks it (at launch with the flag there: at once after Frame gen READY, Output 4K waiting for
+ *     it) and then SHOWN - one generated frame a real one, as MOTION. Back to MOTION at once when the row says so, or
+ *     whenever FSR3 cannot run a block (no build, g_fg_copy). The measure above stays, behind its switch only.
+ *   - the freeze capture is also the frame gen set of the diet store (the menu's Capture frame gen set: the classic set
+ *     wants display buffers from the kernel that the diet store's layout does not leave): the next generated frame
+ *     shown, of either generator, and P after it -> /data/ps5-fg-compare/<stamp>-fgfz-<gen>/.
  * Included by loop_label_inline.inc after fsr4_f4k.inc. Everything here runs on the frame worker unless said otherwise. */
 
 #if G6_FSR4_FG
@@ -48,6 +56,8 @@ static double f4s_mib(uint64_t v)
 static struct
 {
     bool ms;              /* F4S_FLAG_MS at launch (and the last build finished) */
+    bool want0;           /* step 4: the Generator row was FSR3 at launch - built at once, Output 4K waits for it */
+    bool live;            /* step 4: the last block with a generated frame asked was FSR3's, shown (the "live:" lines) */
     bool off;             /* F4S_FLAG_OFF */
     bool crashed;         /* F4S_BUILDING was there at launch */
     int build;            /* 0 still to come, 1 built and placed, -1 unavailable (failed / placed NO), -2 not this session */
@@ -65,6 +75,18 @@ static struct
     uint32_t type, blocks0, ntypes;
     uint64_t kfree0, unused0;
 } g_f4s = {};
+
+/* step 4: the Generator row picks FSR3 (the menu's value, menu.inc: the row's press or the flag read at launch) */
+static bool f4s_want(void)
+{
+    return g_ival[IT_GEN] == GEN_FSR3;
+}
+/* the Generator row's help (menu.inc menu_refresh -> md_state.f4s_gen): FSR3's state this session, F4S_MS_* */
+static volatile int g_f4s_menu = F4S_MS_NONE;
+static int f4s_menu_state(void)
+{
+    return __atomic_load_n(&g_f4s_menu, __ATOMIC_ACQUIRE);
+}
 
 #if G6_FSR3
 /* the kernel's free direct memory (f4fg_free's sum) and the allocator's blocks (vmaGetHeapBudgets) */
@@ -214,7 +236,9 @@ static void f4s_build(void)
         f4s_log("F4s: FSR3 FG beside FSR4: not built (ps5-worker.txt: the fsr3: lines) - FSR3 unavailable, MOTION stays\n");
     g_f4s.build = g_fsr3_fi_ready ? 1 : -1;
     f4s_log("F4s: FSR3 %s (%llu ms in all; kernel free %.1f -> %.1f MiB)\n",
-            g_f4s.build == 1 ? "READY - run dry by the measure schedule (its frames are written, never shown)"
+            g_f4s.build == 1 ? (g_f4s.ms ? "READY - shown while the Generator row is FSR3; the measure runs it dry in its "
+                                           "windows"
+                                         : "READY - shown while the Generator row is FSR3")
                              : "unavailable - MOTION stays",
             (unsigned long long)ms, f4s_mib(k0), f4s_mib(f4q_kfree()));
 }
@@ -253,21 +277,34 @@ static void f4s_start(void)
     }
     g_f4s.off = sw_on(F4S_FLAG_OFF);
     g_f4s.ms = sw_on(F4S_FLAG_MS) && !g_f4s.crashed;
+    if (g_f4s.crashed && f4s_want())
+    {
+        /* the menu read the flag before it was taken away: the row shows MOTION now (the switch is gone already) */
+        g_ival[IT_GEN] = GEN_MOTION;
+        __atomic_add_fetch(&g_menu_change, 1u, __ATOMIC_RELEASE);
+    }
+    g_f4s.want0 = f4s_want();
     g_f4s.resets_seen = __atomic_load_n(&g_ul_resets_done, __ATOMIC_ACQUIRE);
     const bool fg = __atomic_load_n(&g_f4fg_on, __ATOMIC_ACQUIRE);
     const char *why = !G6_FSR3       ? "no FSR3 in this build (G6_FSR3=0)"
                       : g_f4s.off     ? F4S_FLAG_OFF " is there"
                       : g_f4s.crashed ? "the last build did not finish"
-                      : !g_f4s.ms     ? F4S_FLAG_MS " was not there at launch"
                       : !fg           ? "Frame gen was not built"
                       : !g_f4q_diet   ? "not on the diet store (F4n's layout)"
                                       : nullptr;
     g_f4s.build = why ? -2 : 0;
+    __atomic_store_n(&g_f4s_menu, why ? (f4s_want() ? F4S_MS_OFF : F4S_MS_NONE) : (f4s_want() ? F4S_MS_WAIT : F4S_MS_NONE),
+                     __ATOMIC_RELEASE);
     __atomic_store_n(&g_f4s.started, true, __ATOMIC_RELEASE); /* the worker's f4s_poll may build from now on */
     if (!why)
-        f4s_log("F4s: " F4S_FLAG_MS ": FSR3 is built on the worker now that Frame gen is READY (Output 4K waits for it), "
-                "then measured dry against MOTION after 20 s of Frame gen, and again after each game reset; GPU "
-                "timestamps around the FG block (label + 0x1200)\n");
+        f4s_log("F4s: FSR3 %s; GPU timestamps around the FG block (label + 0x1200)%s\n",
+                g_f4s.want0 ? "(the Generator row is FSR3) is built on the worker now that Frame gen is READY - Output 4K "
+                              "waits for it - and shown"
+                : g_f4s.ms ? "is built on the worker now that Frame gen is READY (" F4S_FLAG_MS "; Output 4K waits for it)"
+                           : "is built when the Generator row picks it (at Output 1440P: at 4K the kernel has no room)",
+                g_f4s.ms ? "; " F4S_FLAG_MS ": measured dry against MOTION after 20 s of Frame gen, and again after each "
+                           "game reset"
+                         : "");
     else
         f4s_log("F4s: GPU timestamps around the FG block (label + 0x1200%s); FSR3 not built this session: %s%s\n",
                 __atomic_load_n(&g_f4_nots, __ATOMIC_ACQUIRE) ? ", off now: " F4_FLAG_NOTS : "", why,
@@ -285,8 +322,20 @@ static void f4s_poll(void)
         f4s_sched_reset();
     }
 #if G6_FSR3
-    if (!__atomic_load_n(&g_f4s.started, __ATOMIC_ACQUIRE) || !g_f4s.ms || g_f4s.build != 0)
+    if (!__atomic_load_n(&g_f4s.started, __ATOMIC_ACQUIRE))
         return;
+    const bool want = f4s_want();
+    if (g_f4s.build != 0 || (!g_f4s.ms && !want))
+    {
+        /* the Generator row's help */
+        const int st = !want ? F4S_MS_NONE
+                       : g_f4s.build == 1 && g_fsr3_fi_ready ? F4S_MS_LIVE
+                       : g_f4s.build == -2                  ? F4S_MS_OFF
+                       : g_f4s.build == 0                   ? F4S_MS_WAIT
+                                                            : F4S_MS_FAILED;
+        __atomic_store_n(&g_f4s_menu, st, __ATOMIC_RELEASE);
+        return;
+    }
     const uint64_t now = tsc();
     if (g_f4s.t_first == 0)
         g_f4s.t_first = now;
@@ -306,13 +355,16 @@ static void f4s_poll(void)
                  __atomic_load_n(&g_f4q_fg_hold, __ATOMIC_ACQUIRE));
     else if (g_f4s.reset_any && since < 120u)
         snprintf(why, sizeof(why), "%llu of 120 real frames since the game's last reset", (unsigned long long)since);
-    else
+    bool short_k = false;
+    if (!why[0])
     {
         const uint64_t k = f4q_kfree();
-        if (k < F4S_KFREE_NEED)
+        short_k = k < F4S_KFREE_NEED;
+        if (short_k)
             snprintf(why, sizeof(why), "the kernel has %.1f MiB free, %.0f wanted (at Output 1440P it has more)",
                      f4s_mib(k), f4s_mib(F4S_KFREE_NEED));
     }
+    __atomic_store_n(&g_f4s_menu, !want ? F4S_MS_NONE : short_k ? F4S_MS_WAIT4K : F4S_MS_WAIT, __ATOMIC_RELEASE);
     if (why[0])
     {
         /* the reason once each time it changes (numbers left out of the comparison) */
@@ -324,6 +376,8 @@ static void f4s_poll(void)
         return;
     }
     f4s_build();
+    const int st = !f4s_want() ? F4S_MS_NONE : g_f4s.build == 1 ? F4S_MS_LIVE : F4S_MS_FAILED;
+    __atomic_store_n(&g_f4s_menu, st, __ATOMIC_RELEASE);
 #endif
 }
 static bool f4s_holds_4k(void)
@@ -331,10 +385,12 @@ static bool f4s_holds_4k(void)
     if (!G6_FSR3)
         return false;
     /* f4_defer reaches f4s_start a moment after Frame gen READY, and the worker polls in between: hold the gate there too
-     * when the switch is on (run A 12-06 opened it before f4s_start) */
+     * when the switch or the Generator flag is on (run A 12-06 opened it before f4s_start) */
     if (!__atomic_load_n(&g_f4s.started, __ATOMIC_ACQUIRE))
-        return sw_on(F4S_FLAG_MS);
-    return g_f4s.ms && g_f4s.build == 0 && !g_f4s.gate_gave_up;
+        return sw_on(F4S_FLAG_MS) || sw_on(F4S_FSR3_FLAG);
+    /* design 4.4, Keep after restart: FSR3 picked at launch is built before the 4K reset (the kernel keeps 84 at 1440P,
+     * ~8.6 at 4K) - not for a pick made later in the session (then: "pick it at Output 1440P once, or restart") */
+    return (g_f4s.ms || g_f4s.want0) && g_f4s.build == 0 && !g_f4s.gate_gave_up;
 }
 
 /* ================================================================ the timestamps */
@@ -353,8 +409,9 @@ static inline volatile uint64_t *f4s_ts(uint64_t seq, uint32_t which)
 enum
 {
     F4S_GEN_MOTION = 0,
-    F4S_GEN_FSR3 = 1,
-    F4S_GEN_FSR3_NOOF = 2
+    F4S_GEN_FSR3 = 1,      /* the measure's FSR3 window: dry */
+    F4S_GEN_FSR3_NOOF = 2, /* the measure's FSR3 window without optical flow: dry */
+    F4S_GEN_FSR3_LIVE = 3  /* step 4: the Generator row's FSR3, shown */
 };
 /* what the worker knows of each block whose stamps are on the page */
 struct f4s_blk
@@ -443,20 +500,31 @@ static struct
     bool out4k, froze;
     char where[160];
     f4s_win w[F4S_NWIN];
-    /* the freeze capture */
-    uint64_t fz_seq, fz_t0, fz_t1;
-    int fz_step;
-    char fz_dir[96], fz_stamp[32];
-    /* MOTION's block ms without the switch (one line a minute) */
-    float bg[2048];
-    uint32_t bgn, bgsplit, bgcopy;
-    double bgsum, bgmin, bgf, bgr, bgc;
-    uint64_t bgwords, bg_t0;
+    /* the shown generator's block ms outside the measure's windows, [0] MOTION, [1] FSR3 (one line a minute each) */
+    struct
+    {
+        float v[2048];
+        uint32_t n, nsplit, ncopy;
+        double sum, minv, f, r, c;
+        uint64_t words;
+    } bg[2];
+    uint64_t bg_t0;
 } g_f4s_ms = {};
 /* the freeze capture's results (the writer thread fills them) */
 static volatile int g_f4s_fz_failed = 0;
 static unsigned long long g_f4s_fz_ms[2] = {};
 static long long g_f4s_fz_bytes[2] = {};
+/* the freeze capture (below) */
+static struct
+{
+    bool on;     /* a freeze runs */
+    bool manual; /* the menu's set (else the measure's) */
+    bool asked;  /* the menu asked: the next generated frame shown */
+    int gen;     /* F4S_GEN_* of the frozen block */
+    int step;
+    uint64_t t_ask, seq, t0, t1;
+    char dir[96], stamp[32], name0[40];
+} g_f4s_fz = {};
 
 static void f4s_sort(float *v, uint32_t n)
 {
@@ -489,15 +557,33 @@ static bool f4s_fsr3_ok(void)
     return false;
 #endif
 }
-/* the generator of the block about to be recorded */
+/* FSR3 can record this block (g_fg_copy: the real frame written through - MOTION's path) */
+static bool f4s_fsr3_can(void)
+{
+    return f4s_fsr3_ok() && g_f4q_diet && g_fg_on && g_fg_ready && !g_fg_copy;
+}
+/* the generator of the block about to be recorded: the measure's window while it runs, else the Generator row's */
 static int f4s_block_gen(uint32_t gens)
 {
     const auto &S = g_f4s_ms;
-    if (S.state != F4S_RUN || S.win < 0 || gens == 0u)
+    if (gens == 0u)
         return F4S_GEN_MOTION;
-    const int g = k_f4s_gen[S.win];
-    if (g == F4S_GEN_MOTION || !f4s_fsr3_ok() || !g_f4q_diet || !g_fg_on || !g_fg_ready || g_fg_copy)
-        return F4S_GEN_MOTION; /* g_fg_copy: the real frame written through - MOTION's path, not counted */
+    int g = F4S_GEN_MOTION;
+    if (S.state == F4S_RUN && S.win >= 0)
+        g = k_f4s_gen[S.win] != F4S_GEN_MOTION && f4s_fsr3_can() ? k_f4s_gen[S.win] : F4S_GEN_MOTION;
+    else if (S.state != F4S_FREEZE && f4s_want() && f4s_fsr3_can())
+        g = F4S_GEN_FSR3_LIVE;
+    /* the status line's eng= and the "live:" lines: what the shown frames come from */
+    const bool live = g == F4S_GEN_FSR3_LIVE;
+    __atomic_store_n(&g_f4s_eng, live ? 1 : 0, __ATOMIC_RELEASE);
+    if (live != g_f4s.live && (live || S.state != F4S_RUN))
+    {
+        g_f4s.live = live;
+        f4s_log("F4s: live: FSR3 %s\n", live                ? "ON (the Generator row is FSR3)"
+                                        : f4s_want()          ? "off - MOTION (FSR3 cannot run this block: no build, or "
+                                                                "the real frame is written through)"
+                                                              : "off - MOTION (the Generator row is MOTION)");
+    }
     return g;
 }
 static void f4s_hold_release(void)
@@ -571,6 +657,12 @@ static void f4s_run_stop(const char *why, bool counts)
 #endif
     if (counts)
         S.tries++;
+    if (g_f4s_fz.on && !g_f4s_fz.manual)
+    {
+        /* the measure's freeze, given up: Frame gen goes on (what the writer still writes may be torn) */
+        g_f4s_fz.on = false;
+        f4s_log("F4s: freeze capture of FSR3 block %llu given up with the run\n", (unsigned long long)g_f4s_fz.seq);
+    }
     f4s_log("F4s ms: run %d stopped in window %s: %s - %s\n", S.runs, S.win >= 0 ? k_f4s_name[S.win] : "-", why,
             counts && S.tries >= F4S_TRIES ? "no new run before the next game reset"
                                            : "a new run after 20 s of Frame gen without a stop");
@@ -606,12 +698,19 @@ static void f4s_run_start(uint64_t now)
     f4s_next_window(now);
 }
 
-/* the freeze capture: the writer thread (mvview.inc) or the worker when there is none */
+/* the freeze capture: the writer thread (mvview.inc) or the worker when there is none. Two callers: the measure (its last
+ * active FSR3 block, dry) and the menu's Capture frame gen set on the diet store (the next generated frame shown, of the
+ * generator that runs). Either way Frame gen is held (bit 16 of g_f4q_fg_hold) from that block on, so no block after it
+ * touches the output image or P while the two are written; then Frame gen goes on. */
+static const char *f4s_gen_name(int gen)
+{
+    return gen == F4S_GEN_MOTION ? "MOTION" : "FSR3";
+}
 static void f4s_mf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void f4s_mf(const char *fmt, ...)
 {
     char path[128], line[600];
-    snprintf(path, sizeof(path), "%s/manifest.txt", g_f4s_ms.fz_dir);
+    snprintf(path, sizeof(path), "%s/manifest.txt", g_f4s_fz.dir);
     va_list ap;
     va_start(ap, fmt);
     int n = vsnprintf(line, sizeof(line) - 1u, fmt, ap);
@@ -631,12 +730,12 @@ static void f4s_write_now(void)
 {
     const void *const src[2] = {g_backend ? g_backend->OutputMapped(0, 0) : nullptr,
                                 g_backend ? g_backend->FrameMapped() : nullptr};
-    static const char *const names[2] = {"00-fsr3-generated.raw", "01-p-real-next.raw"};
+    const char *const names[2] = {g_f4s_fz.name0, "01-p-real-next.raw"};
     int failed = 0;
     for (int i = 0; i < 2; i++)
     {
         char path[160];
-        snprintf(path, sizeof(path), "%s/%s", g_f4s_ms.fz_dir, names[i]);
+        snprintf(path, sizeof(path), "%s/%s", g_f4s_fz.dir, names[i]);
         const uint64_t t0 = tsc();
         int64_t written = -1;
         const int fd = src[i] ? open(path, O_WRONLY | O_CREAT | O_TRUNC, 0777) : -1;
@@ -661,94 +760,123 @@ static void f4s_write_now(void)
         g_f4s_fz_ms[i] = (unsigned long long)(TSC_NS(t0, tsc()) / 1000000ull);
         g_f4s_fz_bytes[i] = (long long)written;
         failed += written != (int64_t)g_buf_bytes;
-        f4s_mf("img=%02d file=%s kind=%s fg=1 gens=1 seq=%llu gen=FSR3 bytes=%lld write_ms=%llu%s", i, names[i],
-               i == 0 ? "gen" : "real", (unsigned long long)(g_f4s_ms.fz_seq + (uint64_t)i), (long long)written,
-               g_f4s_fz_ms[i], written == (int64_t)g_buf_bytes ? "" : " FAILED=short");
+        f4s_mf("img=%02d file=%s kind=%s fg=1 gens=1 seq=%llu gen=%s bytes=%lld write_ms=%llu%s", i, names[i],
+               i == 0 ? "gen" : "real", (unsigned long long)(g_f4s_fz.seq + (uint64_t)i), f4s_gen_name(g_f4s_fz.gen),
+               (long long)written, g_f4s_fz_ms[i], written == (int64_t)g_buf_bytes ? "" : " FAILED=short");
     }
     f4s_mf("done=1 images=2 failed=%d", failed);
     __atomic_store_n(&g_f4s_fz_failed, failed, __ATOMIC_RELEASE);
 }
-/* the last active FSR3 block was just built: can its frame and P be kept on screen-free hold and saved? */
-static bool f4s_freeze_begin(uint64_t seq)
+/* block seq (gen) was just built: keep its frame and P on hold and save them? */
+static bool f4s_freeze_begin(uint64_t seq, int gen, bool manual)
 {
     auto &S = g_f4s_ms;
-    if (S.froze)
-        return false; /* one a run */
+    auto &Z = g_f4s_fz;
+    if (Z.on)
+        return false;
+    if (!manual && S.froze)
+        return false; /* the measure: one a run */
+    if (!manual)
+        S.froze = true;
+    const char *why = nullptr;
     if (!g_backend || !g_backend->OutputMapped(0, 0) || !g_backend->FrameMapped() ||
         g_buf_bytes != 3840ull * 2176ull * 4ull)
+        why = "the output and P are not the 4K store this code writes";
+    char stamp[32] = "", dir[96] = "";
+    if (!why)
     {
-        S.froze = true;
-        f4s_log("F4s: freeze capture skipped: the output and P are not the 4K store this code writes (%llu bytes)\n",
-                (unsigned long long)g_buf_bytes);
+        f4k_make_stamp(stamp, sizeof(stamp));
+        snprintf(dir, sizeof(dir), "%s/%s-%s", F4K_DIR, stamp,
+                 manual ? (gen == F4S_GEN_MOTION ? "fgfz-motion" : "fgfz-fsr3") : "f4s");
+        mkdir(F4K_DIR, 0777);
+        struct stat st;
+        if (mkdir(dir, 0777) != 0 && stat(dir, &st) != 0)
+            why = "could not make its folder in /data";
+    }
+    if (why)
+    {
+        f4s_log("F4s: freeze capture skipped: %s (%llu bytes)\n", why, (unsigned long long)g_buf_bytes);
+        if (manual)
+            f4k_last(1, "Last: refused - %s.\nWait a moment, then press again.", why);
         return false;
     }
-    f4k_make_stamp(S.fz_stamp, sizeof(S.fz_stamp));
-    snprintf(S.fz_dir, sizeof(S.fz_dir), "%s/%s-f4s", F4K_DIR, S.fz_stamp);
-    mkdir(F4K_DIR, 0777);
-    struct stat st;
-    if (mkdir(S.fz_dir, 0777) != 0 && stat(S.fz_dir, &st) != 0)
-    {
-        f4s_log("F4s: freeze capture skipped: could not make %s (errno %d)\n", S.fz_dir, errno);
-        S.froze = true;
-        return false;
-    }
-    S.froze = true;
-    S.fz_seq = seq;
-    S.fz_t0 = tsc();
-    S.fz_step = 0;
+    Z = {};
+    Z.on = true;
+    Z.manual = manual;
+    Z.gen = gen;
+    Z.seq = seq;
+    Z.t0 = tsc();
+    snprintf(Z.stamp, sizeof(Z.stamp), "%s", stamp);
+    snprintf(Z.dir, sizeof(Z.dir), "%s", dir);
+    snprintf(Z.name0, sizeof(Z.name0), "00-%s-generated.raw", gen == F4S_GEN_MOTION ? "motion" : "fsr3");
     __atomic_or_fetch(&g_f4q_fg_hold, F4S_HOLD_FREEZE, __ATOMIC_ACQ_REL); /* no block after it: P and the output stay */
-    f4s_mf("f4k=1 build=F4s stamp=%s set=fg hdr=%d w=3840 h=2160 alloc_h=2176 bytes=%llu tile=64KB_R_X gen=FSR3 field=%ux%u "
-           "seq=%llu out=%s render=%ux%u",
-           S.fz_stamp, g_fg_hdr ? 1 : 0, (unsigned long long)g_buf_bytes,
+    const bool out4k = (__atomic_load_n(&g_ul_applied, __ATOMIC_ACQUIRE) & UL_OUT4K) != 0u;
+    const char *chain = g_f4.phase == F4P_READY && g_f4.var >= 0 ? f4_var_tab[g_f4.var].name : "none";
+    f4s_mf("f4k=1 build=F4s stamp=%s set=%s hdr=%d w=3840 h=2160 alloc_h=2176 bytes=%llu tile=64KB_R_X gen=%s field=%ux%u "
+           "seq=%llu out=%s render=%ux%u chain=%s shown=%d",
+           Z.stamp, manual ? "fgfz" : "fg", g_fg_hdr ? 1 : 0, (unsigned long long)g_buf_bytes, f4s_gen_name(gen),
 #if G6_FSR3
-           FSR3_MW, FSR3_MH,
+           gen == F4S_GEN_MOTION ? FG_RW : FSR3_MW, gen == F4S_GEN_MOTION ? FG_RH : FSR3_MH,
 #else
-           0u, 0u,
+           FG_RW, FG_RH,
 #endif
-           (unsigned long long)seq, S.out4k ? "4K" : "1440P", g_fg_rw, g_fg_rh);
-    S.state = F4S_FREEZE;
+           (unsigned long long)seq, out4k ? "4K" : "1440P", g_fg_rw, g_fg_rh, chain,
+           gen == F4S_GEN_FSR3 || gen == F4S_GEN_FSR3_NOOF ? 0 : 1);
+    if (!manual)
+        S.state = F4S_FREEZE;
     return true;
 }
 static void f4s_freeze_end(uint64_t now, const char *how)
 {
-    auto &S = g_f4s_ms;
+    auto &Z = g_f4s_fz;
+    Z.on = false;
     f4s_hold_release();
+    const char *g = f4s_gen_name(Z.gen);
     if (how)
-        f4s_log("F4s: freeze capture of FSR3 block %llu skipped: %s\n", (unsigned long long)S.fz_seq, how);
+        f4s_log("F4s: freeze capture of %s block %llu skipped: %s\n", g, (unsigned long long)Z.seq, how);
     else
-        f4s_log("F4s: freeze capture: FSR3's generated frame (block %llu) and P (real frame %llu) -> %s (%lld + %lld bytes, "
+        f4s_log("F4s: freeze capture: %s's generated frame (block %llu) and P (real frame %llu) -> %s (%lld + %lld bytes, "
                 "%llu + %llu ms, %s); Frame gen held %.1f s\n",
-                (unsigned long long)S.fz_seq, (unsigned long long)S.fz_seq, S.fz_dir, g_f4s_fz_bytes[0], g_f4s_fz_bytes[1],
+                g, (unsigned long long)Z.seq, (unsigned long long)Z.seq, Z.dir, g_f4s_fz_bytes[0], g_f4s_fz_bytes[1],
                 g_f4s_fz_ms[0], g_f4s_fz_ms[1], __atomic_load_n(&g_f4s_fz_failed, __ATOMIC_ACQUIRE) ? "FAILED" : "ok",
-                (double)TSC_NS(S.fz_t0, now) / 1e9);
-    S.state = F4S_RUN;
+                (double)TSC_NS(Z.t0, now) / 1e9);
+    if (Z.manual)
+    {
+        if (how)
+            f4k_last(1, "Last: not saved - %s.\nPress again (keep the camera moving).", how);
+        else
+            f4k_last(1, "Last: %s frame + the real one after it saved:\n%s%s", g, Z.stamp,
+                     __atomic_load_n(&g_f4s_fz_failed, __ATOMIC_ACQUIRE) ? " (a file is short)" : "");
+        return;
+    }
+    g_f4s_ms.state = F4S_RUN;
     f4s_next_window(now);
 }
 static void f4s_freeze_step(uint64_t seq, uint64_t now)
 {
-    auto &S = g_f4s_ms;
-    if (S.fz_step == 0)
+    auto &Z = g_f4s_fz;
+    if (Z.step == 0)
     {
-        if (seq <= S.fz_seq + 1u)
+        if (seq <= Z.seq + 1u)
             return; /* whether the hook took it is known from frame seq + 1 on */
-        const f4s_blk &b = g_f4s_blk[S.fz_seq % F4S_TS_RING];
-        if (b.seq != S.fz_seq || !b.noted || !b.called)
+        const f4s_blk &b = g_f4s_blk[Z.seq % F4S_TS_RING];
+        if (b.seq != Z.seq || !b.noted || !b.called)
         {
             f4s_freeze_end(now, "the block was not inserted (a miss)");
             return;
         }
         ps5vk_flush_cpu_cache((const void *)g_chain_marker, 4);
-        if ((int32_t)(*g_chain_marker - (uint32_t)S.fz_seq) < 0)
+        if ((int32_t)(*g_chain_marker - (uint32_t)Z.seq) < 0)
         {
-            if (TSC_NS(S.fz_t0, now) > 2000000000ull)
+            if (TSC_NS(Z.t0, now) > 2000000000ull)
                 f4s_freeze_end(now, "the block did not finish in 2 s");
             return;
         }
-        S.fz_t1 = now;
+        Z.t1 = now;
         if (g_mv_writer_ok)
         {
             __atomic_store_n(&g_f4s_write_req, true, __ATOMIC_RELEASE);
-            S.fz_step = 1;
+            Z.step = 1;
             return;
         }
         f4s_write_now(); /* no writer thread: here (the game waits for it) */
@@ -757,7 +885,7 @@ static void f4s_freeze_step(uint64_t seq, uint64_t now)
     }
     if (__atomic_load_n(&g_f4s_write_req, __ATOMIC_ACQUIRE))
     {
-        if (TSC_NS(S.fz_t1, now) > 20000000000ull)
+        if (TSC_NS(Z.t1, now) > 20000000000ull)
         {
             /* the writer is stuck: let Frame gen go (what it still writes may be torn) */
             f4s_freeze_end(now, "the writer took more than 20 s (the files may be torn)");
@@ -765,6 +893,21 @@ static void f4s_freeze_step(uint64_t seq, uint64_t now)
         return;
     }
     f4s_freeze_end(now, nullptr);
+}
+/* fsr4_f4k.inc f4k_arm_fg on the diet store: the next generated frame shown is frozen and saved; nullptr, or why not */
+static const char *f4s_fz_ask(void)
+{
+    if (g_f4s_fz.on || g_f4s_fz.asked)
+        return "a frame gen set is being saved";
+    if (g_f4s_ms.state == F4S_RUN || g_f4s_ms.state == F4S_FREEZE)
+        return "the FSR3 measure runs (/data/ps5-fg-f4s-ms)";
+    if (!g_f4q_diet)
+        return "not on the diet store";
+    g_f4s_fz.asked = true;
+    g_f4s_fz.t_ask = tsc();
+    f4s_log("F4s: frame gen set (freeze): the next generated frame shown (%s now) and P after it\n",
+            __atomic_load_n(&g_f4s_eng, __ATOMIC_ACQUIRE) ? "FSR3" : "MOTION");
+    return nullptr;
 }
 
 /* the stamps of block q, read F4S_LAG frames after it was built */
@@ -824,24 +967,25 @@ static void f4s_harvest(uint64_t q)
             W->ncopy++;
         }
     }
-    else if (b.gen == F4S_GEN_MOTION)
+    else if (b.gen == F4S_GEN_MOTION || b.gen == F4S_GEN_FSR3_LIVE)
     {
-        if (S.bgn < 2048u)
-            S.bg[S.bgn] = (float)ms;
-        S.bgmin = S.bgn == 0 || ms < S.bgmin ? ms : S.bgmin;
-        S.bgn++;
-        S.bgsum += ms;
-        S.bgwords += b.words;
+        auto &G = S.bg[b.gen == F4S_GEN_FSR3_LIVE ? 1 : 0];
+        if (G.n < 2048u)
+            G.v[G.n] = (float)ms;
+        G.minv = G.n == 0 || ms < G.minv ? ms : G.minv;
+        G.n++;
+        G.sum += ms;
+        G.words += b.words;
         if (fm >= 0.0)
         {
-            S.bgf += fm;
-            S.bgr += rm;
-            S.bgsplit++;
+            G.f += fm;
+            G.r += rm;
+            G.nsplit++;
         }
         if (cm >= 0.0)
         {
-            S.bgc += cm;
-            S.bgcopy++;
+            G.c += cm;
+            G.ncopy++;
         }
     }
 }
@@ -908,7 +1052,7 @@ static void f4s_report(void)
             N.missed, M2.missed, M.late, F.late, N.late, M2.late, fails, miss, f4s_avg(M.field, M.nsplit),
             f4s_avg(M.res, M.nsplit), f4s_avg(M.copy, M.ncopy), M2.minv, f4s_p95(M2.ms, m2n), f4s_fps(N), f4s_fps(M2));
 }
-/* MOTION's block ms without the measure: one line a minute */
+/* the shown generator's block ms outside the measure: one line a minute for each generator that ran */
 static void f4s_bg_line(uint64_t now)
 {
     auto &S = g_f4s_ms;
@@ -919,19 +1063,22 @@ static void f4s_bg_line(uint64_t now)
     }
     if (TSC_NS(S.bg_t0, now) < 60000000000ull)
         return;
-    if (S.bgn > 0)
+    for (int i = 0; i < 2; i++)
     {
-        const uint32_t n = S.bgn < 2048u ? S.bgn : 2048u;
-        F4L("F4s: FG block ms (MOTION, the last %.0f s, %u active blocks): %.2f avg / %.2f min / %.2f p95 (field %.2f, "
-            "resolve %.2f, copy %.2f) | words avg %llu%s\n",
-            (double)TSC_NS(S.bg_t0, now) / 1e9, S.bgn, f4s_avg(S.bgsum, S.bgn), S.bgmin, f4s_p95(S.bg, n),
-            f4s_avg(S.bgf, S.bgsplit), f4s_avg(S.bgr, S.bgsplit), f4s_avg(S.bgc, S.bgcopy),
-            (unsigned long long)(S.bgwords / S.bgn), g_f4s_ts_bad ? " (some blocks without stamps: their words unknown)" : "");
+        auto &G = S.bg[i];
+        if (G.n == 0)
+            continue;
+        const uint32_t n = G.n < 2048u ? G.n : 2048u;
+        F4L("F4s: FG block ms (%s, the last %.0f s, %u active blocks): %.2f avg / %.2f min / %.2f p95 (%s %.2f, resolve "
+            "%.2f, copy %.2f) | words avg %llu%s\n",
+            i ? "FSR3" : "MOTION", (double)TSC_NS(S.bg_t0, now) / 1e9, G.n, f4s_avg(G.sum, G.n), G.minv, f4s_p95(G.v, n),
+            i ? "field + OF" : "field", f4s_avg(G.f, G.nsplit), f4s_avg(G.r, G.nsplit), f4s_avg(G.c, G.ncopy),
+            (unsigned long long)(G.words / G.n), g_f4s_ts_bad ? " (some blocks without stamps: their words unknown)" : "");
+        G.n = G.nsplit = G.ncopy = 0;
+        G.sum = G.minv = G.f = G.r = G.c = 0.0;
+        G.words = 0;
     }
     S.bg_t0 = now;
-    S.bgn = S.bgsplit = S.bgcopy = 0;
-    S.bgsum = S.bgmin = S.bgf = S.bgr = S.bgc = 0.0;
-    S.bgwords = 0;
 }
 /* the worker, at the top of every frame (every path) */
 static void f4s_frame_begin(uint64_t seq, uint32_t gens)
@@ -960,10 +1107,19 @@ static void f4s_frame_begin(uint64_t seq, uint32_t gens)
     else if (S.streak_t0 == 0)
         S.streak_t0 = now;
     f4s_bg_line(now);
+    /* step 4: the menu's frame gen set (freeze) - its wait for a generated frame, its writing */
+    if (g_f4s_fz.asked && TSC_NS(g_f4s_fz.t_ask, now) > 10000000000ull)
+    {
+        g_f4s_fz.asked = false;
+        f4s_log("F4s: frame gen set (freeze): no generated frame shown in 10 s - not saved\n");
+        f4k_last(1, "Last: no generated frame in 10 s (Frame gen held,\na menu or Mode OFF?). Press again.");
+    }
+    if (g_f4s_fz.on && g_f4s_fz.manual)
+        f4s_freeze_step(seq, now);
+    if (!g_f4s_fz.on)
+        f4s_hold_release(); /* the freeze's bit, should another holder's load + store have brought it back */
     if (!g_f4s.ms)
         return;
-    if (S.state != F4S_FREEZE)
-        f4s_hold_release(); /* the freeze's bit, should another holder's load + store have brought it back */
     switch (S.state)
     {
     case F4S_IDLE:
@@ -1005,9 +1161,17 @@ static void f4s_frame_begin(uint64_t seq, uint32_t gens)
         return;
     }
 }
+/* step 4: the menu's frame gen set waits for a generated frame shown (an active block when the stamps say) */
+static void f4s_fz_take(uint64_t seq, int gen, bool shown, bool active)
+{
+    if (!g_f4s_fz.asked || g_f4s_fz.on || !shown || !active || (gen != F4S_GEN_MOTION && gen != F4S_GEN_FSR3_LIVE))
+        return;
+    g_f4s_fz.asked = false;
+    (void)f4s_freeze_begin(seq, gen, true);
+}
 /* the worker, the block built (n words in buf: the wait, the recorded words, the end packets): the stamps into it,
- * what the block was for the measure; the block's words with them */
-static uint32_t f4s_rec_end(uint32_t *buf, uint32_t n, uint64_t seq)
+ * what the block was for the measure; the block's words with them. shown: it has a generated frame for the present */
+static uint32_t f4s_rec_end(uint32_t *buf, uint32_t n, uint64_t seq, bool shown)
 {
     f4s_blk &b = g_f4s_blk[seq % F4S_TS_RING];
     b = f4s_blk{};
@@ -1015,7 +1179,10 @@ static uint32_t f4s_rec_end(uint32_t *buf, uint32_t n, uint64_t seq)
     b.gen = -1;
     b.win = -1;
     if (!g_f4s_rec.on)
+    {
+        f4s_fz_take(seq, g_f4s_rec.gen, shown, true); /* no stamps (/data/ps5-fsr4-nots): any block shown */
         return n;
+    }
     g_f4s_rec.on = false;
     if (n < F4S_WAIT_WORDS + F4S_END_WORDS || buf[0] != F4S_HDR_WAIT || buf[n - 16u] != k_f4_ts_packet[0] ||
         buf[n - 8u] != k_f4_ts_packet[0])
@@ -1024,6 +1191,7 @@ static uint32_t f4s_rec_end(uint32_t *buf, uint32_t n, uint64_t seq)
             f4s_log("F4s: block %llu: not the words the timestamps expect (%u words, %08x .. %08x %08x) - none in it "
                     "(counted)\n",
                     (unsigned long long)seq, n, n ? buf[0] : 0u, n >= 16u ? buf[n - 16u] : 0u, n >= 8u ? buf[n - 8u] : 0u);
+        f4s_fz_take(seq, g_f4s_rec.gen, shown, true);
         return n;
     }
     const uint32_t count = n - F4S_WAIT_WORDS - F4S_END_WORDS;
@@ -1068,6 +1236,7 @@ static uint32_t f4s_rec_end(uint32_t *buf, uint32_t n, uint64_t seq)
     b.mid = use[1];
     b.copy = use[2];
     b.active = use[1] && g_f4s_rec.active;
+    f4s_fz_take(seq, b.gen, shown, b.active);
     /* the measure: warm-up blocks, then the window's blocks */
     auto &S = g_f4s_ms;
     if (S.state != F4S_RUN || S.win < 0 || S.w[S.win].done || b.gen != k_f4s_gen[S.win])
@@ -1091,20 +1260,22 @@ static uint32_t f4s_rec_end(uint32_t *buf, uint32_t n, uint64_t seq)
     {
         f4s_win_mark(W, true);
         if (k_f4s_gen[S.win] == F4S_GEN_FSR3)
-            (void)f4s_freeze_begin(seq); /* else the next frame moves to the next window */
+            (void)f4s_freeze_begin(seq, F4S_GEN_FSR3, false); /* else the next frame moves to the next window */
     }
     return n;
 }
 
 #if G6_FSR3
-/* FSR3's dry block: the diet store's head and tail around fsr3_record (one generated frame, output 0); nothing for the
- * present (gens 0) - the frame is written and not shown */
-static bool f4s_fsr3_block(VkCommandBuffer cmd, uint64_t seq)
+/* FSR3's block: the diet store's head and tail around fsr3_record (one generated frame, output 0). The measure's (dry):
+ * nothing for the present (gens 0) - the frame is written and not shown. The Generator row's (F4S_GEN_FSR3_LIVE): shown
+ * when fsr3_record made one (false on the block that primes its history: that frame goes out real-only) */
+static bool f4s_fsr3_block(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, int gen)
 {
     f4q_diet_begin(seq);
-    (void)fsr3_record(cmd, seq, 1u, 0u);
+    (void)gens; /* F4: one generated frame at the most (gens is 1 here) */
+    const bool made = fsr3_record(cmd, seq, 1u, 0u);
     f4q_diet_end(cmd, seq);
-    return false;
+    return gen == F4S_GEN_FSR3_LIVE && made;
 }
 #endif
 

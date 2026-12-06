@@ -112,6 +112,17 @@ enum
     GEN_LSFG,
     GEN_FSR3
 };
+/* F4s step 4: FSR3's state this session, for the F4 builds' Generator row (fsr4/fsr4_f4s.inc f4s_menu_state) */
+enum
+{
+    F4S_MS_NONE,   /* the row is not FSR3 */
+    F4S_MS_WAIT,   /* FSR3 picked: built in a moment (once a session) */
+    F4S_MS_WAIT4K, /* FSR3 picked at Output 4K: no room in the kernel to build it */
+    F4S_MS_LIVE,   /* FSR3 runs */
+    F4S_MS_FAILED, /* the build failed this session */
+    F4S_MS_OFF,    /* not this session: /data/ps5-fg-f4s-off, the last build did not finish, no diet store */
+    F4S_MS_COUNT
+};
 enum
 {
     HUD_DETECT,
@@ -333,6 +344,23 @@ static const char *const MD_GEN_HELP[3] = {
     "The game’s own motion vectors: the sharpest picture.\nThe character guard (Tuning) keeps the player clean.",
     "Lossless Scaling’s frame generation: the cleanest HUD\nand menus. Its flow scale (Tuning) sets its cost.",
     "AMD FidelityFX FSR 3.1 frame generation: sharp, and\nnative in HDR."};
+#if G6_FSR4_F4
+/* F4s step 4: the Generator row in FSR4 builds - MOTION / FSR3 beside FSR4 (no LSFG there yet), live. [F4S_MS_*] for
+ * FSR3 picked; MOTION's own; LSFG set by hand; Frame gen not running (greyed) */
+static const char *const MD_GEN_F4_FSR3_HELP[F4S_MS_COUNT] = {
+    "AMD FidelityFX FSR 3.1: optical flow + interpolation,\nthe lighter generator beside FSR4. Live.",
+    "FSR3 starts in a moment: built once a session, Frame\ngen pauses ~2 s for it. MOTION until then.",
+    "FSR3: pick it at Output 1440P once, or restart (no\nroom to build it at 4K). MOTION until then.",
+    "AMD FidelityFX FSR 3.1: optical flow + interpolation,\nthe lighter generator beside FSR4. Live.",
+    "FSR3 could not start this session (the FSR4 log says\nwhy). MOTION runs; it tries at the next launch.",
+    "FSR3 is off this session (/data/ps5-fg-f4s-off, or\nits last build did not finish). MOTION runs."};
+static const char *const MD_GEN_F4_MOTION_HELP =
+    "MOTION: the game’s motion vectors. FSR3: AMD FSR 3.1\noptical flow + interpolation, lighter. Live.";
+static const char *const MD_GEN_F4_LSFG_HELP =
+    "LSFG is not in the FSR4 build: MOTION runs.\nLeft / right picks MOTION or FSR3.";
+static const char *const MD_GEN_F4_OFF_HELP =
+    "Frame gen does not run this session (Frame gen row).\nThe generator is picked while it runs.";
+#endif
 static const char *const MD_HUD_HELP[4] = {
     "The minimap and HUD from the real frame while they\nare seen, their rectangles kept sharp.",
     "The minimap and HUD boxes always from the real frame.\nBest in HDR, where seeing them is harder.",
@@ -404,6 +432,7 @@ struct md_state
     const char *f4k_help = nullptr, *f4k_fg_help = nullptr; /* F4k: the rows' last result (menu.inc g_f4k_last) */
     const char *f4r_help = nullptr;                        /* F4r: the render-switch test's last result */
     bool rcas_f4 = false; /* F4l: the upscaler is FSR4 (either): the Sharpness row drives the chain's RCAS */
+    int f4s_gen = 0;      /* F4s step 4: FSR3's state for the Generator row (F4S_MS_*, fsr4/fsr4_f4s.inc) */
 };
 /* pages 0-2 and 4: the rows that apply now (md_build_pages), with the item each one is (page 3 is built in menu.inc) */
 static md_item g_md_rows[MD_PAGES][MD_MAX_ITEMS];
@@ -461,8 +490,19 @@ static void md_page_set(int page, const int *ids, int n, const md_state &s)
             it.greyed = !s.rcas_f4;
         }
 #endif
+#if G6_FSR4_F4
+        else if (id == IT_GEN) /* F4s step 4: MOTION / FSR3 beside FSR4 (menu.inc steps over LSFG) */
+        {
+            it.greyed = !s.f4fg_now;
+            it.help = !s.f4fg_now    ? MD_GEN_F4_OFF_HELP
+                      : v == GEN_FSR3 ? MD_GEN_F4_FSR3_HELP[s.f4s_gen >= 0 && s.f4s_gen < F4S_MS_COUNT ? s.f4s_gen : 0]
+                      : v == GEN_LSFG ? MD_GEN_F4_LSFG_HELP
+                                      : MD_GEN_F4_MOTION_HELP;
+        }
+#else
         else if (id == IT_GEN)
             it.help = MD_GEN_HELP[v >= 0 && v <= GEN_FSR3 ? v : 0];
+#endif
         else if (id == IT_HUD)
             it.help = MD_HUD_HELP[v >= 0 && v <= HUD_OTHER ? v : 0];
         else if (id == IT_SAVE)
@@ -525,8 +565,9 @@ static void md_page_set(int page, const int *ids, int n, const md_state &s)
 static void md_build_pages(const md_state &s)
 {
 #if G6_FSR4_F4
-    /* F4i: an FSR4 build runs MOTION only (or nothing): its Frame gen row takes the Generator row's place */
-    static const int MAIN[] = {IT_PRESET, IT_MODE, IT_F4FG, IT_RCAS, IT_COLOR, IT_TUNING, IT_UPSCALE, IT_PATCHES};
+    /* F4i: an FSR4 build's Frame gen row (MOTION beside FSR4, next launch); F4s step 4: the Generator row under it -
+     * MOTION / FSR3, live */
+    static const int MAIN[] = {IT_PRESET, IT_MODE, IT_F4FG, IT_GEN, IT_RCAS, IT_COLOR, IT_TUNING, IT_UPSCALE, IT_PATCHES};
     /* F4 builds keep the Launch resolution row and its launch upscale (F4g) under it - v0.9's main dropped the row
      * (below); FSR4's launch pairs need it until a live render switch is known clean (F4r). Ten rows (MD_MAX_ITEMS) */
     static const int PATCHES[] = {IT_RES,     IT_F4LUP,  IT_OVERLAY, IT_BLUR, IT_SKIPINTRO,
@@ -540,7 +581,8 @@ static void md_build_pages(const md_state &s)
     static const int PATCHES[] = {IT_OVERLAY, IT_BLUR, IT_SKIPINTRO, IT_WEATHER, IT_WSTORY, IT_FOV, IT_AUTO, IT_XML};
 #endif
     const int npatches = (int)(sizeof(PATCHES) / sizeof(PATCHES[0]));
-    const int gen = s.v[IT_GEN];
+    /* F4s step 4: an FSR4 build has no LSFG - LSFG set by hand runs MOTION there, and its rows stay away */
+    const int gen = G6_FSR4_F4 && s.v[IT_GEN] == GEN_LSFG ? GEN_MOTION : s.v[IT_GEN];
     int tuning[MD_MAX_ITEMS], n = 0;
     tuning[n++] = IT_HUD;
     if (gen != GEN_LSFG || s.hdr) /* MOTION, FSR3 and LSFG in HDR read the exact UI masks */

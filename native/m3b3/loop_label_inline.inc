@@ -2047,7 +2047,7 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
     if (vkResetCommandBuffer(cmd, 0) == VK_SUCCESS && vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS)
     {
 #if G6_FSR4_F4 && G6_FSR4_FG
-        /* F4s: the block's generator (FSR3 dry only in the measure's FSR3 windows) and its timestamps (fsr4_f4s.inc) */
+        /* F4s: the block's generator (the Generator row; the measure's window while it runs) and its timestamps */
         const int f4s_gen = f4s_block_gen(gens);
         f4s_rec_begin(s.buf, f4s_gen);
 #endif
@@ -2070,7 +2070,7 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
                                   ? (fsr3_record(cmd, seq, gens, target) && (g_fg_copy || lh_ok))
 #if G6_FSR4_F4 && G6_FSR4_FG
                               : f4s_gen != F4S_GEN_MOTION
-                                  ? f4s_fsr3_block(cmd, seq) /* F4s: FSR3's frame written, not shown (gens 0) */
+                                  ? f4s_fsr3_block(cmd, seq, gens, f4s_gen) /* F4s: FSR3, shown or dry (the measure) */
 #endif
                                   : (g_fg_ready && g_fg_copy
                                          ? mvfg_record(cmd, seq, gens, target)
@@ -2111,7 +2111,7 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
             uint32_t n = ps5vk_ps5_build_inline(cmd, s.buf, INLINE_MAX_WORDS - f4s_room(), (const void *)g_copy_flag,
                                                 (uint32_t)seq, (uint32_t *)g_chain_marker, (uint32_t)seq);
             if (n != 0)
-                n = f4s_rec_end(s.buf, n, seq);
+                n = f4s_rec_end(s.buf, n, seq, has_gens && gens != 0u);
 #else
             const uint32_t n = ps5vk_ps5_build_inline(cmd, s.buf, INLINE_MAX_WORDS, (const void *)g_copy_flag,
                                                        (uint32_t)seq, (uint32_t *)g_chain_marker, (uint32_t)seq);

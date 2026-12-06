@@ -850,8 +850,23 @@ static void f4k_arm_fg(void)
         const uint64_t need = (uint64_t)CAP_IMGS * (uint64_t)g_buf_bytes + (64ull << 20);
         if (k < need)
         {
-            F4L("F4k: frame gen set: the kernel has %.1f MiB free, %.0f wanted (%d display buffers + 64 for the game)\n",
-                (double)k / 1048576.0, (double)need / 1048576.0, CAP_IMGS);
+            F4L("F4k: frame gen set: the kernel has %.1f MiB free, %.0f wanted (%d display buffers + 64 for the game)%s\n",
+                (double)k / 1048576.0, (double)need / 1048576.0, CAP_IMGS,
+                g_f4q_diet ? " - the diet store's set: the freeze capture (fsr4_f4s.inc)" : "");
+#if G6_FSR4_FG
+            /* F4s step 4 (design 5 row 4): on the diet store the set is frozen in place - the next generated frame
+             * shown and P after it, no staging memory */
+            if (g_f4q_diet)
+            {
+                const char *why = f4s_fz_ask();
+                if (why)
+                    return f4k_refuse(1, why);
+                g_menu_open = false;
+                __atomic_add_fetch(&g_menu_change, 1u, __ATOMIC_RELEASE);
+                f4k_last(1, "Running: keep moving the camera. The next\ngenerated frame + the real one after it.");
+                return;
+            }
+#endif
             return f4k_refuse(1, "not enough memory beside Frame gen");
         }
     }

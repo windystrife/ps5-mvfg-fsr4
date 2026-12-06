@@ -515,6 +515,14 @@ static int g_out_pick = OUT_1440;   /* the Output picked (OUT_1440 / OUT_4K) */
 /* fsr4/fsr4_f4.inc (below in this file's unit): the chains there are, from its table */
 static bool f4_has_pair(int family, uint32_t lw, uint32_t lh, uint32_t ow, uint32_t oh);
 static const char *f4_pairs_text(int family, uint32_t out_h);
+#if G6_FSR4_FG
+static int f4s_menu_state(void); /* fsr4/fsr4_f4s.inc: FSR3's state for the Generator row (F4S_MS_*) */
+#else
+static int f4s_menu_state(void)
+{
+    return F4S_MS_OFF;
+}
+#endif
 #endif
 static bool menu_ups_sizes(uint32_t sz[4]);
 static int menu_upscaler_now(void)
@@ -743,6 +751,7 @@ static void menu_refresh(void)
     s.f4k_fg_help = g_f4k_last[1][0] ? g_f4k_last[1] : nullptr;
     s.f4r_help = g_f4k_last[2][0] ? g_f4k_last[2] : nullptr; /* F4r */
     s.rcas_f4 = g_ival[IT_UPSCALER] == UPS_FSR4 || g_ival[IT_UPSCALER] == UPS_FSR4FULL; /* F4l */
+    s.f4s_gen = f4s_menu_state(); /* F4s step 4 */
 #endif
     md_build_pages(s);
     g_menu_change++;
@@ -1411,7 +1420,9 @@ static void menu_input(uint32_t b, uint64_t now)
     if (id == IT_UPSCALER && g_ival[id] == UPS_PSSR) /* PSSR kept: shown only */
         return;
     const int n = items[s].nvals, cur = g_ival[id];
-    const int next = cur < 0 || cur >= n ? (d > 0 ? 0 : n - 1) : (cur + n + d) % n; /* from OTHER / CUSTOM: an end */
+    int next = cur < 0 || cur >= n ? (d > 0 ? 0 : n - 1) : (cur + n + d) % n; /* from OTHER / CUSTOM: an end */
+    if (G6_FSR4_F4 && id == IT_GEN && next == GEN_LSFG) /* F4s step 4: no LSFG beside FSR4 - MOTION <-> FSR3 */
+        next = (next + n + d) % n;
     if (id == IT_PRESET)
         mp_apply(next);
     else
@@ -2148,8 +2159,8 @@ static void menu_poll(void)
                                                    * the 4K gate's state */
     const uint32_t sizes = menu_ups_sizes_key(); /* the render / output running now (the rows' "Now:" help) */
 #if G6_FSR4_F4
-    static uint32_t f4k_seen = 0; /* F4k: a row's "Last: ..." changed */
-    const uint32_t f4k = __atomic_load_n(&g_f4k_last_seq, __ATOMIC_ACQUIRE);
+    static uint32_t f4k_seen = 0; /* F4k: a row's "Last: ..." changed; F4s step 4: FSR3's state (the Generator row) */
+    const uint32_t f4k = __atomic_load_n(&g_f4k_last_seq, __ATOMIC_ACQUIRE) * 8u + (uint32_t)f4s_menu_state();
 #else
     const uint32_t f4k = 0, f4k_seen = 0;
 #endif

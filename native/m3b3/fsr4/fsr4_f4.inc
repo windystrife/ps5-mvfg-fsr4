@@ -1998,6 +1998,10 @@ static uint64_t g_f4m_need_1440 = 0;
 static void f4s_start(void);   /* module start, after Frame gen READY: the switches and the crash guard */
 static void f4s_poll(void);    /* twice a second on the worker: FSR3's build when its rules let it */
 static bool f4s_holds_4k(void); /* Output 4K waits while FSR3 is still to be built at the session's start */
+static const char *f4s_fz_ask(void); /* fsr4_f4k.inc's frame gen set on the diet store: the freeze capture (step 4) */
+/* step 4: the generator of the frames shown (the worker, each block with a generated frame asked): 0 MOTION, 1 FSR3 -
+ * the status line's eng= */
+static volatile int g_f4s_eng = 0;
 /* ================================================================ F4i: MOTION frame generation x2 beside FSR4 */
 /* The menu's Frame gen row (menu.inc, flag "f4-fg") asks for it at the next launch. Then, at module start:
  *  - FSR4's reservation leaves out the 4K-output pairs, and the Output row stays at 1440P: that memory goes to MOTION;
@@ -3886,11 +3890,13 @@ static void *f4_status_thread(void *)
         if (gn != 0u && dmr != 0u && s > 0.0)
             snprintf(meas, sizeof(meas), " real=%u total=%u", (unsigned)((double)dmr * 100.0 / s + 0.5),
                      (unsigned)((double)(dmr + dmg) * 100.0 / s + 0.5));
+        /* F4s step 4: the generator of the frames shown (fsr4_f4s.inc f4s_block_gen) */
+        const char *const eng = !fgon ? "-" : __atomic_load_n(&g_f4s_eng, __ATOMIC_ACQUIRE) ? "fsr3" : "mvfg";
         char line[256];
         const int n = snprintf(line, sizeof(line),
                                "v=1 seq=%llu fg=%u eng=%s gens=%u base=%u out=%u%s hz=%s hdr=%u ul=%d ups=%s rin=%ux%u "
                                "rout=%ux%u\n",
-                               (unsigned long long)++seq, gn != 0u ? 1u : 0u, fgon ? "mvfg" : "-", gn, c100,
+                               (unsigned long long)++seq, gn != 0u ? 1u : 0u, eng, gn, c100,
                                c100 * (1u + gn), meas, hz, menu_hdr_now() ? 1u : 0u, menu_ups_state(),
                                fsr4 ? (full ? "fsr4full" : "fsr4") : __atomic_load_n(&g_ul_on, __ATOMIC_ACQUIRE) ? "taa" : "off",
                                have ? K.lw : 0u, have ? K.lh : 0u, have ? K.ow : 0u, have ? K.oh : 0u);

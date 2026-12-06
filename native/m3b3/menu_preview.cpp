@@ -119,6 +119,7 @@ static void page_samples(const int *v, bool hdr, int out_now, int render_top)
             s.out_off = true, s.out_off_help = MD_OUT_YIELD_HELP[2];
     }
     s.rcas_f4 = v[IT_UPSCALER] == UPS_FSR4 || v[IT_UPSCALER] == UPS_FSR4FULL; /* F4l: as menu.inc */
+    s.f4s_gen = getenv("MD_F4S_GEN") ? atoi(getenv("MD_F4S_GEN")) : 0; /* F4s step 4: FSR3's state (F4S_MS_*) */
     md_build_pages(s);
 }
 
@@ -197,6 +198,11 @@ int main(int argc, char **argv)
 #if G6_FSR4_F4
     check("sharpness fsr4", 0, MD_RCAS_F4_HELP); /* F4l */
     check("sharpness greyed", 0, MD_RCAS_F4_OFF_HELP);
+    for (int i = 0; i < F4S_MS_COUNT; i++) /* F4s step 4: the Generator row beside FSR4 */
+        check("generator fsr3 f4", i, MD_GEN_F4_FSR3_HELP[i]);
+    check("generator motion f4", 0, MD_GEN_F4_MOTION_HELP);
+    check("generator lsfg f4", 0, MD_GEN_F4_LSFG_HELP);
+    check("generator off f4", 0, MD_GEN_F4_OFF_HELP);
 #endif
     for (int page = 0; page < MD_PAGES; page++)
     {
