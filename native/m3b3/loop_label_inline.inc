@@ -1443,6 +1443,7 @@ static void inline_chain_into(void *cb, const uint32_t *label, uint64_t prev)
 #if G6_FSR4_F4
 #include "fsr4_f4.inc" /* FSR4 fork, F4: the student chain over the game's TAA output, in the game's own stream */
 #include "fsr4_f4k.inc" /* F4k: the comparison capture (one shot per upscaler, the camera still) */
+#include "fsr4_f4s.inc" /* F4s: FSR 3.1 frame generation beside FSR4 (dry) and the FG block's GPU timestamps */
 #endif
 
 static void inline_counters_append(void)
@@ -1969,6 +1970,9 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
     if (f.gpu_flip)
     {
         s_prev_gens = 0; /* merge of v0.9: the game's own flip is a stretch without generated frames too */
+#if G6_FSR4_F4 && G6_FSR4_FG
+        f4s_frame_begin(seq, 0u); /* F4s: the timestamps read, the measure's schedule (fsr4_f4s.inc) */
+#endif
         gpu_flip_frame(f, seq);
         if (first && g_backend)
             g_backend->Reset();
@@ -1983,6 +1987,9 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
                                      : (uint32_t)g_gens;
     const bool restart = G6_FSR4_F4 && !first && gens != 0u && s_prev_gens == 0u;
     s_prev_gens = gens;
+#if G6_FSR4_F4 && G6_FSR4_FG
+    f4s_frame_begin(seq, gens); /* F4s: the timestamps read, the measure's schedule (fsr4_f4s.inc) */
+#endif
     const void *src = (const void *)(uintptr_t)game_buf(f.buf);
     /* run 230716: the first frame after arming goes out real-only, straight; LSFG starts its history over */
     if (first || restart || gens == 0 || !g_inline_on || !sceAgcCbNop || !src || !g_backend->FrameMapped() ||
@@ -2039,6 +2046,11 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
     VkCommandBuffer const cmd = g_cmd_ring_ok && g_cmd_ring_on ? g_cmds[seq % CMD_RING] : g_cmd;
     if (vkResetCommandBuffer(cmd, 0) == VK_SUCCESS && vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS)
     {
+#if G6_FSR4_F4 && G6_FSR4_FG
+        /* F4s: the block's generator (FSR3 dry only in the measure's FSR3 windows) and its timestamps (fsr4_f4s.inc) */
+        const int f4s_gen = f4s_block_gen(gens);
+        f4s_rec_begin(s.buf, f4s_gen);
+#endif
 #if G6_MVFG
         /* item 51: the motion-vector generator in place of LSFG's chain, on the same ring and output images.
          * g_fg_copy: no trusted format yet or generation blocked - write the real frame through so our display
@@ -2056,6 +2068,10 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
         }
         const bool has_gens = (g_fsr3_on && g_fsr3_ready)
                                   ? (fsr3_record(cmd, seq, gens, target) && (g_fg_copy || lh_ok))
+#if G6_FSR4_F4 && G6_FSR4_FG
+                              : f4s_gen != F4S_GEN_MOTION
+                                  ? f4s_fsr3_block(cmd, seq) /* F4s: FSR3's frame written, not shown (gens 0) */
+#endif
                                   : (g_fg_ready && g_fg_copy
                                          ? mvfg_record(cmd, seq, gens, target)
                                          : (g_fg_on ? mvfg_record(cmd, seq, gens, target)
@@ -2090,8 +2106,16 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
 #endif
         if (vkEndCommandBuffer(cmd) == VK_SUCCESS)
         {
+#if G6_FSR4_F4 && G6_FSR4_FG
+            /* F4s: room for the four timestamps, then them into the block */
+            uint32_t n = ps5vk_ps5_build_inline(cmd, s.buf, INLINE_MAX_WORDS - f4s_room(), (const void *)g_copy_flag,
+                                                (uint32_t)seq, (uint32_t *)g_chain_marker, (uint32_t)seq);
+            if (n != 0)
+                n = f4s_rec_end(s.buf, n, seq);
+#else
             const uint32_t n = ps5vk_ps5_build_inline(cmd, s.buf, INLINE_MAX_WORDS, (const void *)g_copy_flag,
                                                        (uint32_t)seq, (uint32_t *)g_chain_marker, (uint32_t)seq);
+#endif
             if (n != 0)
             {
                 s.seq = seq;

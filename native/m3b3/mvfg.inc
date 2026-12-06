@@ -266,6 +266,19 @@ static VkImageView g_f4q_gview = VK_NULL_HANDLE;
 static VkDescriptorSet g_f4q_set_copy = VK_NULL_HANDLE;
 static uint64_t g_f4q_copies = 0, g_f4q_noprev = 0;
 static void lh_words(uintptr_t addr, uint32_t fmt, uint32_t w[8]); /* lsfg_hdr.inc (included after this file) */
+/* F4s (fsr4/fsr4_f4s.inc, THIET-KE-F4S-FSR31-FG.md 3.3): GPU timestamps around the inline FG block. The generator says
+ * where its 4K resolve starts (F4S_MARK_RES, with whether the block is active: not first / stale / cut) and the diet
+ * store's tail where the copy into P starts (F4S_MARK_COPY); f4s_mark notes how many words are recorded by then. */
+enum
+{
+    F4S_MARK_RES = 0,
+    F4S_MARK_COPY = 1
+};
+#if G6_FSR4_F4
+static void f4s_mark(VkCommandBuffer cmd, int which, bool active);
+#else
+static inline void f4s_mark(VkCommandBuffer, int, bool) {}
+#endif
 static VkImageView g_fg_dil = VK_NULL_HANDLE;
 static VkImageView g_fg_lvl[2][FG_LEVELS + 1] = {};
 static uint32_t g_fg_lvl_w[FG_LEVELS + 1], g_fg_lvl_h[FG_LEVELS + 1];
@@ -2101,6 +2114,7 @@ static bool mvfg_record_body(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, u
     }
     if (g_fg_test_noresolve)
         pc.hud_mask |= 8u;
+    f4s_mark(cmd, F4S_MARK_RES, (pc.stale & 3u) == 0u); /* F4s: the timestamp in front of the 4K resolve */
     for (uint32_t g = 0; g < gens; g++)
     {
         pc.t = g == 0 ? pc.t0 : pc.t1;
@@ -2116,19 +2130,21 @@ static bool mvfg_record_body(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, u
     return true;
 }
 
-/* the worker, in place of LSFG's Record. F4q diet store: the game's display buffer of frame seq under the raw view
- * first (the driver takes the words when a dispatch is recorded), then MOTION's block as before (target 0: one output),
- * and LAST - on every path, a generating block or not - the game's frame into P, which the next block reads as its
- * previous frame and the present thread shows as this frame's real one (loop_label_inline.inc). g_f4q_pseq says the
- * block of seq made that copy (its slot still decides whether it ran) */
-static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32_t target)
+/* F4q diet store, the head and the tail of every block - shared by MOTION (mvfg_record) and FSR3 (F4s,
+ * fsr4/fsr4_f4s.inc), on every path, a generating block or not. The head: the game's display buffer of frame seq under
+ * the raw view (the driver takes the words when a dispatch is recorded). The tail, LAST: the game's frame into P, which
+ * the next block reads as its previous frame and the present thread shows as this frame's real one
+ * (loop_label_inline.inc); g_f4q_pseq says the block of seq made that copy (its slot still decides whether it ran) */
+static uint32_t g_f4q_gw[8] = {};
+static void f4q_diet_begin(uint64_t seq)
 {
-    if (!g_f4q_diet)
-        return mvfg_record_body(cmd, seq, gens, target);
-    uint32_t gw[8];
-    lh_words(g_f4q_gsrc, 56u /* 8_8_8_8: mvfg.comp px() unpacks 10-bit words itself */, gw);
-    ps5vk_ps5_set_raw_view(g_f4q_gview, gw);
-    const bool r = mvfg_record_body(cmd, seq, gens, 0u);
+    (void)seq;
+    lh_words(g_f4q_gsrc, 56u /* 8_8_8_8: mvfg.comp px() unpacks 10-bit words itself */, g_f4q_gw);
+    ps5vk_ps5_set_raw_view(g_f4q_gview, g_f4q_gw);
+}
+static void f4q_diet_end(VkCommandBuffer cmd, uint64_t seq)
+{
+    f4s_mark(cmd, F4S_MARK_COPY, false); /* F4s: the timestamp in front of the copy */
     fg_push pc = {};
     pc.seq = (uint32_t)seq;
     pc.ntimes = 1u;
@@ -2140,7 +2156,18 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
         flog("/data/ps5-framegen-logs/ps5-worker.txt",
              "mvfg: F4q diet store - first block: the game's frame %llu read at %#llx (words %08x %08x %08x %08x), copied "
              "into P at the block's end\n",
-             (unsigned long long)seq, (unsigned long long)g_f4q_gsrc, gw[0], gw[1], gw[2], gw[3]);
+             (unsigned long long)seq, (unsigned long long)g_f4q_gsrc, g_f4q_gw[0], g_f4q_gw[1], g_f4q_gw[2],
+             g_f4q_gw[3]);
+}
+/* the worker, in place of LSFG's Record. F4q diet store: its head, MOTION's block as before (target 0: one output),
+ * its tail */
+static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32_t target)
+{
+    if (!g_f4q_diet)
+        return mvfg_record_body(cmd, seq, gens, target);
+    f4q_diet_begin(seq);
+    const bool r = mvfg_record_body(cmd, seq, gens, 0u);
+    f4q_diet_end(cmd, seq);
     return r;
 }
 

@@ -330,6 +330,8 @@ static void cap_write_set(void); /* loop_label_inline.inc */
 #if G6_FSR4_F4
 static volatile bool g_f4k_write_req = false; /* F4k: the comparison's staged frame to /data (fsr4/fsr4_f4k.inc) */
 static void f4k_write_now(void);
+static volatile bool g_f4s_write_req = false; /* F4s: the freeze capture's two images to /data (fsr4/fsr4_f4s.inc) */
+static void f4s_write_now(void);
 #endif
 static void refresh_track(void); /* loop_label_inline.inc: keeps the limiter in step with the display */
 static void *mv_writer(void *arg)
@@ -358,6 +360,12 @@ static void *mv_writer(void *arg)
         {
             f4k_write_now();
             __atomic_store_n(&g_f4k_write_req, false, __ATOMIC_RELEASE);
+            continue;
+        }
+        if (__atomic_load_n(&g_f4s_write_req, __ATOMIC_ACQUIRE))
+        {
+            f4s_write_now();
+            __atomic_store_n(&g_f4s_write_req, false, __ATOMIC_RELEASE);
             continue;
         }
 #endif

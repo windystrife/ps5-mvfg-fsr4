@@ -1994,6 +1994,10 @@ static uint64_t g_f4j_need_all = 0;
 /* F4m: FSR4's reservation with its 1440p-output pairs only (f4_defer) - what it keeps beside a frame generator */
 static uint64_t g_f4m_need_1440 = 0;
 #if G6_FSR4_FG
+/* F4s (fsr4_f4s.inc, included after this file): FSR3 beside FSR4, dry, and the FG block's timestamps */
+static void f4s_start(void);   /* module start, after Frame gen READY: the switches and the crash guard */
+static void f4s_poll(void);    /* twice a second on the worker: FSR3's build when its rules let it */
+static bool f4s_holds_4k(void); /* Output 4K waits while FSR3 is still to be built at the session's start */
 /* ================================================================ F4i: MOTION frame generation x2 beside FSR4 */
 /* The menu's Frame gen row (menu.inc, flag "f4-fg") asks for it at the next launch. Then, at module start:
  *  - FSR4's reservation leaves out the 4K-output pairs, and the Output row stays at 1440P: that memory goes to MOTION;
@@ -2752,6 +2756,10 @@ static void f4q_poll(void)
             __atomic_store_n(&g_f4q_gate, F4Q_G_IDLE, __ATOMIC_RELEASE);
         return;
     }
+    /* F4s (design 4.4): with /data/ps5-fg-f4s-ms at launch FSR3 is built first (the kernel still has 84 MiB, 8.6 after
+     * the reset to 4K) - the gate waits for that build, 60 s at the most (fsr4_f4s.inc) */
+    if (f4s_holds_4k())
+        return;
     if (s_want >= 2 && __atomic_load_n(&g_f4q_step_fail, __ATOMIC_ACQUIRE))
         __atomic_store_n(&g_f4q_step_fail, false, __ATOMIC_RELEASE); /* picked again: the old failure's help goes */
     int ng = g;
@@ -3496,6 +3504,7 @@ static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
         f4m_fsr3_dry(device, allocator); /* F4m part B: FSR 3.1 FG's memory as UE sizes it, nothing kept */
     if (g_f4fg_asked)
         f4n_after_fg(device, allocator); /* F4n: can Output 4K take MOTION's store - or FSR4's 4K pairs back now */
+    f4s_start(); /* F4s: /data/ps5-fg-f4s-ms, -off, the unfinished-build marker (FSR3 is built later, on the worker) */
 #endif
     g_f4.deferred = true;
     pthread_attr_t attr;
@@ -3620,6 +3629,7 @@ static void f4_poll(void)
         }
         calls_prev = c;
     }
+    f4s_poll(); /* F4s: FSR3's build (before the 4K gate below, which waits for it at the session's start) */
     f4q_poll(); /* F4q: the 4K gate; F4n: Output 4K picked while MOTION runs - MOTION gives its store */
 #endif
 }
@@ -3835,6 +3845,10 @@ static void *f4_status_thread(void *)
     uint64_t w_skip[3] = {0, 0, 0};                      /* F4f: SKIP's counters at the window's start */
     bool said_skip = false, said_skip_why = false;
     uint32_t dump_seen = 0; /* F4h: g_f4_dump.seq written out */
+    /* F4s: the present thread's real flips and shown generated frames at the last line (the banner's counters, read
+     * here for the overlay's REAL / FRAME) */
+    uint64_t m_real = __atomic_load_n(&g_real_flips, __ATOMIC_RELAXED);
+    uint64_t m_gen = __atomic_load_n(&g_submit_ok, __ATOMIC_RELAXED);
     for (;;)
     {
         usleep(1000000);
@@ -3861,11 +3875,22 @@ static void *f4_status_thread(void *)
         char hz[16] = "-";
         if (gn != 0u && g_vblank_ticks != 0u)
             snprintf(hz, sizeof(hz), "%u", (unsigned)((double)g_tsc_hz * 100.0 / (double)g_vblank_ticks + 0.5));
+        /* F4s: measured real= / total= (fps x100) - only while frame generation presents (Mode OFF flips directly and
+         * these counters stand still): without them the overlay falls back to base= / out= */
+        const uint64_t mr = __atomic_load_n(&g_real_flips, __ATOMIC_RELAXED);
+        const uint64_t mg = __atomic_load_n(&g_submit_ok, __ATOMIC_RELAXED);
+        const uint64_t dmr = mr - m_real, dmg = mg - m_gen;
+        m_real = mr;
+        m_gen = mg;
+        char meas[48] = "";
+        if (gn != 0u && dmr != 0u && s > 0.0)
+            snprintf(meas, sizeof(meas), " real=%u total=%u", (unsigned)((double)dmr * 100.0 / s + 0.5),
+                     (unsigned)((double)(dmr + dmg) * 100.0 / s + 0.5));
         char line[256];
         const int n = snprintf(line, sizeof(line),
-                               "v=1 seq=%llu fg=%u eng=%s gens=%u base=%u out=%u hz=%s ups=%s rin=%ux%u rout=%ux%u\n",
+                               "v=1 seq=%llu fg=%u eng=%s gens=%u base=%u out=%u%s hz=%s ups=%s rin=%ux%u rout=%ux%u\n",
                                (unsigned long long)++seq, gn != 0u ? 1u : 0u, fgon ? "mvfg" : "-", gn, c100,
-                               c100 * (1u + gn), hz,
+                               c100 * (1u + gn), meas, hz,
                                fsr4 ? (full ? "fsr4full" : "fsr4") : __atomic_load_n(&g_ul_on, __ATOMIC_ACQUIRE) ? "taa" : "off",
                                have ? K.lw : 0u, have ? K.lh : 0u, have ? K.ow : 0u, have ? K.oh : 0u);
         const int fd = open(F4_STATUS ".tmp", O_WRONLY | O_CREAT | O_TRUNC, 0777);

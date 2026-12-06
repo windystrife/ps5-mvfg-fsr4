@@ -12,10 +12,19 @@
 
 #include "fsr3_spv.h"
 
+/* F4s (THIET-KE-F4S-FSR31-FG.md 4.1): in an FSR4 build with Frame gen (F4i) FSR3 runs on F4q's diet store - built and
+ * measured by fsr4/fsr4_f4s.inc (/data/ps5-fg-f4s-ms), never from the Generator flag */
+#define FSR3_F4S (G6_FSR4_F4 && G6_FSR4_FG)
+
 #define FSR3_OW 3840u
 #define FSR3_OH 2160u
-#define FSR3_MW 1280u
-#define FSR3_MH 720u
+/* the vector field: the size the passes were compiled for (fsr3_spv.h 1280x720; F4s: fsr3_spv_f4s.h 960x540, which
+ * setup.sh takes as fsr3_spv.h when G6_FSR4_FG=1). It is MOTION's pyramid level 1 (fsr3_init checks it) */
+#define FSR3_MW FSR3_SPV_MW
+#define FSR3_MH FSR3_SPV_MH
+/* pass 17 reads MOTION's snapshot buffer with MOTION's ring as its stride (fi_mv_prep.comp FROM_SNAP) */
+static_assert(FSR3_SPV_SRW == FG_RW && FSR3_SPV_SRH == FG_RH,
+              "fsr3_spv.h was built for another MOTION ring (gen_fsr3_spv_h.sh FSR3_SRW / FSR3_SRH)");
 #define FSR3_LW 480u
 #define FSR3_LH 270u
 #define FSR3_LEVELS 3
@@ -95,7 +104,7 @@ static VkImageView g_fsr3_of_pred[FSR3_LEVELS] = {};
 static VkImageView g_fsr3_of_ba = VK_NULL_HANDLE;
 static VkImageView g_fsr3_of_ab = VK_NULL_HANDLE;         /* Phase 1: A->B flow | Phase 2: gen 0 forward-projected OF */
 static VkImageView g_fsr3_of_ab1 = VK_NULL_HANDLE;        /* Phase 2: gen 1 forward-projected OF (allows parallel 4K resolves!) */
-static VkImageView g_fsr3_dm[3] = {};                     /* Phase 2: 3-slot 1280x720 tiled RGBA16F (mv4K, near_near, near_far) */
+static VkImageView g_fsr3_dm[3] = {};                     /* Phase 2: 3-slot FSR3_MW x FSR3_MH tiled RGBA16F (mv4K, near_near, near_far) */
 static VkBuffer g_fsr3_prev_hist = VK_NULL_HANDLE;
 static VkBuffer g_fsr3_scd = VK_NULL_HANDLE;
 static VkBuffer g_fsr3_of_keys = VK_NULL_HANDLE;
@@ -139,6 +148,36 @@ static inline VkDescriptorSet fsr3_fi_set(uint32_t r, uint32_t dms, uint32_t g, 
     return g_fsr3_post_pre ? g_fsr3_set_fi_resolve_post[r][dms][g][t] : g_fsr3_set_fi_resolve[r][dms][g][t];
 }
 
+#if FSR3_F4S
+/* F4s (design 2.2, rung 1): FSR3's own images and buffers go inside the blocks the allocator already holds - one memory
+ * type, VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT, no dedicated retry - and never take a new block from the kernel (it
+ * has 8.6 MiB left after the game's reset to 4K). Each one made is listed, so a refused placement gives all of them back
+ * (fsr3_drop). fsr4/fsr4_f4s.inc picks the type and judges the placement (f4s_place_before / f4s_place_after). */
+static uint32_t g_fsr3_place_type = ~0u; /* ~0u: allocate as before */
+struct fsr3_made
+{
+    VkImage image;
+    VkImageView view;
+    VkBuffer buffer;
+    VmaAllocation alloc;
+};
+static fsr3_made g_fsr3_made[40];
+static int g_fsr3_nmade = 0, g_fsr3_nrefused = 0;
+static VmaAllocator g_fsr3_made_va = VK_NULL_HANDLE;
+static uint64_t g_fsr3_made_bytes = 0, g_fsr3_made_dm_bytes = 0; /* all of them; the three dm images' */
+static uint64_t g_fsr3_pipes_ms = 0; /* the pipelines' build time (the F4s build line) */
+static bool f4s_place_before(void);      /* fsr4/fsr4_f4s.inc: the memory type, the numbers before; false: none */
+static bool f4s_place_after(bool made);  /* fsr4/fsr4_f4s.inc: the placed line; false: FSR3 unavailable */
+static void fsr3_made_add(VmaAllocator va, VkImage image, VkImageView view, VkBuffer buffer, VmaAllocation alloc,
+                          uint64_t bytes)
+{
+    g_fsr3_made_va = va;
+    if (g_fsr3_nmade < (int)(sizeof(g_fsr3_made) / sizeof(g_fsr3_made[0])))
+        g_fsr3_made[g_fsr3_nmade++] = {image, view, buffer, alloc};
+    g_fsr3_made_bytes += bytes;
+}
+#endif
+
 static VkImageView fsr3_image(VkDevice device, VmaAllocator allocator, VkFormat fmt, uint32_t w, uint32_t h)
 {
     VkImageCreateInfo ici = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -153,23 +192,48 @@ static VkImageView fsr3_image(VkDevice device, VmaAllocator allocator, VkFormat 
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     VmaAllocationCreateInfo aci = {};
     aci.usage = VMA_MEMORY_USAGE_GPU_ONLY;
+#if FSR3_F4S
+    const bool place = g_fsr3_place_type != ~0u;
+    if (place)
+    {
+        aci.flags = VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT; /* the blocks held already, no dedicated retry */
+        aci.memoryTypeBits = 1u << g_fsr3_place_type;
+    }
+#else
+    const bool place = false;
+#endif
     VkImage image = VK_NULL_HANDLE;
     VmaAllocation alloc = VK_NULL_HANDLE;
-    VkResult r = vmaCreateImage(allocator, &ici, &aci, &image, &alloc, nullptr);
-    if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY)
+    VmaAllocationInfo info = {};
+    VkResult r = vmaCreateImage(allocator, &ici, &aci, &image, &alloc, &info);
+    if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY && !place)
     {
         aci.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
-        r = vmaCreateImage(allocator, &ici, &aci, &image, &alloc, nullptr);
+        r = vmaCreateImage(allocator, &ici, &aci, &image, &alloc, &info);
     }
     if (r != VK_SUCCESS)
+    {
+#if FSR3_F4S
+        g_fsr3_nrefused += place;
+#endif
         return VK_NULL_HANDLE;
+    }
     VkImageViewCreateInfo vci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vci.image = image;
     vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
     vci.format = fmt;
     vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     VkImageView view = VK_NULL_HANDLE;
-    return vkCreateImageView(device, &vci, nullptr, &view) == VK_SUCCESS ? view : VK_NULL_HANDLE;
+    const bool vok = vkCreateImageView(device, &vci, nullptr, &view) == VK_SUCCESS;
+#if FSR3_F4S
+    if (place)
+    {
+        fsr3_made_add(allocator, image, vok ? view : VK_NULL_HANDLE, VK_NULL_HANDLE, alloc, info.size);
+        if (w == FSR3_MW && h == FSR3_MH)
+            g_fsr3_made_dm_bytes += info.size; /* only the dm images are the field's size */
+    }
+#endif
+    return vok ? view : VK_NULL_HANDLE;
 }
 
 static VkBuffer fsr3_buffer(VmaAllocator allocator, VkDeviceSize bytes, bool mapped, void **out_mapped)
@@ -181,15 +245,75 @@ static VkBuffer fsr3_buffer(VmaAllocator allocator, VkDeviceSize bytes, bool map
     aci.usage = mapped ? VMA_MEMORY_USAGE_CPU_TO_GPU : VMA_MEMORY_USAGE_GPU_ONLY;
     if (mapped)
         aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
+#if FSR3_F4S
+    const bool place = g_fsr3_place_type != ~0u;
+    if (place)
+    {
+        aci.flags |= VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT;
+        aci.memoryTypeBits = 1u << g_fsr3_place_type;
+    }
+#endif
     VkBuffer buffer = VK_NULL_HANDLE;
     VmaAllocation alloc = VK_NULL_HANDLE;
     VmaAllocationInfo info = {};
     if (vmaCreateBuffer(allocator, &bci, &aci, &buffer, &alloc, &info) != VK_SUCCESS)
+    {
+#if FSR3_F4S
+        g_fsr3_nrefused += place;
+#endif
         return VK_NULL_HANDLE;
+    }
+#if FSR3_F4S
+    if (place)
+        fsr3_made_add(allocator, VK_NULL_HANDLE, VK_NULL_HANDLE, buffer, alloc, info.size);
+#endif
     if (out_mapped)
         *out_mapped = info.pMappedData;
     return buffer;
 }
+
+#if FSR3_F4S
+/* everything fsr3_init made, given back: its images, buffers, sampler, pipelines (a refused placement, F4s) */
+static void fsr3_drop(VkDevice device)
+{
+    for (int i = g_fsr3_nmade - 1; i >= 0; i--)
+    {
+        const fsr3_made &m = g_fsr3_made[i];
+        if (m.view)
+            vkDestroyImageView(device, m.view, nullptr);
+        if (m.image)
+            vmaDestroyImage(g_fsr3_made_va, m.image, m.alloc);
+        if (m.buffer)
+            vmaDestroyBuffer(g_fsr3_made_va, m.buffer, m.alloc);
+    }
+    g_fsr3_nmade = 0;
+    g_fsr3_made_bytes = g_fsr3_made_dm_bytes = 0;
+    for (int l = 0; l < FSR3_LEVELS; l++)
+    {
+        g_fsr3_luma[0][l] = g_fsr3_luma[1][l] = VK_NULL_HANDLE;
+        g_fsr3_of_raw[l] = g_fsr3_of_filt[l] = g_fsr3_of_pred[l] = VK_NULL_HANDLE;
+    }
+    g_fsr3_of_ba = g_fsr3_of_ab = g_fsr3_of_ab1 = VK_NULL_HANDLE;
+    g_fsr3_dm[0] = g_fsr3_dm[1] = g_fsr3_dm[2] = VK_NULL_HANDLE;
+    g_fsr3_prev_hist = g_fsr3_scd = g_fsr3_of_keys = VK_NULL_HANDLE;
+    if (g_fsr3_sampler)
+        vkDestroySampler(device, g_fsr3_sampler, nullptr);
+    g_fsr3_sampler = VK_NULL_HANDLE;
+    for (int p = 0; p < FSR3_PASSES; p++)
+    {
+        if (g_fsr3_pipe[p])
+            vkDestroyPipeline(device, g_fsr3_pipe[p], nullptr);
+        if (g_fsr3_playout[p])
+            vkDestroyPipelineLayout(device, g_fsr3_playout[p], nullptr);
+        if (g_fsr3_dsl[p])
+            vkDestroyDescriptorSetLayout(device, g_fsr3_dsl[p], nullptr);
+        g_fsr3_pipe[p] = VK_NULL_HANDLE;
+        g_fsr3_playout[p] = VK_NULL_HANDLE;
+        g_fsr3_dsl[p] = VK_NULL_HANDLE;
+    }
+    g_fsr3_ready = g_fsr3_fi_ready = g_fsr3_snap_ok = false;
+}
+#endif
 
 static bool fsr3_pass(VkDevice device, int pass, const VkDescriptorType *types, uint32_t n)
 {
@@ -240,12 +364,29 @@ static void fsr3_init(VkDevice device, VmaAllocator allocator)
         flog(L, "fsr3: needs g_backend\n");
         return;
     }
+#if FSR3_F4S
+    /* F4s: on F4q's diet store only (the layout of /data/ps5-fg-f4q-ring3, F4n, still has no FSR3): A = P, B = the game's
+     * frame through g_f4q_gview, MOTION's pyramid level 1 as the vector field */
+    if (!g_f4q_diet || !g_fg_ready)
+    {
+        flog(L, "fsr3: F4s runs on F4q's diet store with MOTION built (diet %d, MOTION ready %d) - not built\n",
+             (int)g_f4q_diet, (int)g_fg_ready);
+        return;
+    }
+    if (g_fg_lvl_w[1] != FSR3_MW || g_fg_lvl_h[1] != FSR3_MH)
+    {
+        flog(L, "fsr3: MOTION's pyramid level 1 is %ux%u, the passes were compiled for a %ux%u field - not built\n",
+             g_fg_lvl_w[1], g_fg_lvl_h[1], FSR3_MW, FSR3_MH);
+        return;
+    }
+#else
     if (G6_FSR4_F4)
     {
         /* F4i: an FSR4 build's backend is MOTION's store, its memory counted to the MiB (f4fg_build) */
         flog(L, "fsr3: not in an FSR4 build\n");
         return;
     }
+#endif
     const VkDescriptorType SI = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, SB = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                            ST = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, CS = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     const VkDescriptorType t_luma[] = {CS, ST};
@@ -291,6 +432,16 @@ static void fsr3_init(VkDevice device, VmaAllocator allocator)
     flog(L, "fsr3: %d FSR 3.1 (OF + Fast Tiled FI HW/SW) pipelines -> OF %s, FI %s (%llu ms)\n",
          FSR3_PASSES, ok_of ? "ok" : "FAILED", ok_fi ? "ok" : "FAILED",
          (unsigned long long)(TSC_NS(c0, tsc()) / 1000000ull));
+#if FSR3_F4S
+    g_fsr3_pipes_ms = TSC_NS(c0, tsc()) / 1000000ull;
+    /* F4s needs phase 2 (frame interpolation); its own images and buffers go into the blocks held already */
+    if (!ok_of || !ok_fi || !f4s_place_before())
+    {
+        fsr3_drop(device);
+        return;
+    }
+    g_fsr3_nrefused = 0;
+#endif
     if (!ok_of)
         return;
 
@@ -353,8 +504,17 @@ static void fsr3_init(VkDevice device, VmaAllocator allocator)
     sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     sci.maxLod = 0.0f;
     res = res && vkCreateSampler(device, &sci, nullptr, &g_fsr3_sampler) == VK_SUCCESS;
-    flog(L, "fsr3: resources (~24 MB total: 3x 720p tiled dual-depth + 270p OF) + sampler -> OF %s, FI %s\n",
-         res ? "ok" : "FAILED", fi_res ? "ok" : "unavailable");
+    flog(L, "fsr3: resources (3x %ux%u tiled dual-depth %.1f MiB + %ux%u OF) + sampler -> OF %s, FI %s\n", FSR3_MW,
+         FSR3_MH, 3.0 * FSR3_MW * FSR3_MH * 8.0 / 1048576.0, FSR3_LW, FSR3_LH, res ? "ok" : "FAILED",
+         fi_res ? "ok" : "unavailable");
+#if FSR3_F4S
+    g_fsr3_place_type = ~0u;
+    if (!f4s_place_after(res && fi_res))
+    {
+        fsr3_drop(device); /* F4s: placed NO - FSR3 unavailable, MOTION stays */
+        return;
+    }
+#endif
     if (!res)
         return;
 
@@ -368,6 +528,9 @@ static void fsr3_init(VkDevice device, VmaAllocator allocator)
         if (vkCreateDescriptorPool(device, &ci, nullptr, &g_fsr3_pool) != VK_SUCCESS)
         {
             flog(L, "fsr3: descriptor pool FAILED\n");
+#if FSR3_F4S
+            fsr3_drop(device);
+#endif
             return;
         }
     }
@@ -386,10 +549,21 @@ static void fsr3_init(VkDevice device, VmaAllocator allocator)
 
     for (int r = 0; r < 3; r++)
     {
+#if FSR3_F4S
+        /* F4q diet: this block's frame is the game's display buffer under g_f4q_gview (f4q_diet_begin's raw words); two
+         * sets {gview, luma[s][0]} fill every [r][s] (count % 3 picks nothing) */
+        const VkImageView frame = g_f4q_gview;
+#else
         const VkImageView frame = g_backend->FrameView((uint64_t)r);
+#endif
         if (!frame) { sets = false; continue; }
         for (int s = 0; s < 2; s++)
         {
+            if (FSR3_F4S && r > 0)
+            {
+                g_fsr3_set_luma[r][s] = g_fsr3_set_luma[0][s];
+                continue;
+            }
             g_fsr3_set_luma[r][s] = alloc_set(FSR3_P_LUMA);
             if (!g_fsr3_set_luma[r][s]) { sets = false; continue; }
             w.begin(g_fsr3_set_luma[r][s]);
@@ -489,6 +663,7 @@ static void fsr3_init(VkDevice device, VmaAllocator allocator)
         }
     }
 
+#if !FSR3_F4S /* phase 1's warp sets (and the g_fg_copy path): not in F4s - phase 2 only, g_fg_copy goes to MOTION */
     for (int r = 0; r < 3; r++)
         for (int g = 0; g < 2; g++)
             for (int target = 0; target < 2; target++)
@@ -508,6 +683,7 @@ static void fsr3_init(VkDevice device, VmaAllocator allocator)
                 w.image(ST, out);
                 w.commit(device);
             }
+#endif
 
     /* Phase 2 FI descriptor sets (sharing mvfg's g_fg_lvl[h][1..9], g_fg_keys, and g_fg_tags) */
     bool fi_sets = fi_res && sets;
@@ -605,13 +781,15 @@ static void fsr3_init(VkDevice device, VmaAllocator allocator)
             w.image(ST, g_fg_lvl[1][1]);
             w.commit(device);
 
-            /* UI motion (FSR3 does not need it: without it the UI is held, as before) */
+            /* UI motion (FSR3 does not need it: without it the UI is held, as before). F4s: not made - mvfg.comp pass 12
+             * there is compiled for MOTION's 1920x1080 ring, not FSR3's field (design step 5b) */
             VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
             ai.descriptorPool = g_fsr3_pool;
             ai.descriptorSetCount = 1;
             ai.pSetLayouts = &g_fg_dsl[13]; /* #163's 12 */
             g_fsr3_set_uimo[s] = VK_NULL_HANDLE;
-            if (g_fg_dsl[13] && g_fg_masks && vkAllocateDescriptorSets(device, &ai, &g_fsr3_set_uimo[s]) == VK_SUCCESS)
+            if (!FSR3_F4S && g_fg_dsl[13] && g_fg_masks &&
+                vkAllocateDescriptorSets(device, &ai, &g_fsr3_set_uimo[s]) == VK_SUCCESS)
             {
                 w.begin(g_fsr3_set_uimo[s]);
                 w.buffer(g_fg_masks, FG_MASK_BYTES);
@@ -649,6 +827,37 @@ static void fsr3_init(VkDevice device, VmaAllocator allocator)
             w.commit(device);
         }
 
+#if FSR3_F4S
+        /* F4q diet: A = P (frame seq - 1), B = the game's frame (g_f4q_gview), one output; one set per dm slot fills
+         * every [r][dms][0][t] (count % 3 and target pick nothing, gens is held at 1). The HW and SW resolves share it,
+         * as every resolve set here does (their layouts are the same) */
+        {
+            const VkImageView pa = g_backend->FrameView(0), out0 = g_backend->OutputView(0, 0);
+            for (int dms = 0; dms < 3; dms++)
+            {
+                const VkDescriptorSet set = pa && out0 && g_f4q_gview ? alloc_set(FSR3_P_FI_RESOLVE_HW) : VK_NULL_HANDLE;
+                if (!set)
+                {
+                    fi_sets = false;
+                    continue;
+                }
+                w.begin(set);
+                w.image(CS, pa, g_fsr3_sampler);
+                w.image(CS, g_f4q_gview, g_fsr3_sampler);
+                w.image(CS, g_fsr3_of_ab, g_fsr3_sampler);
+                w.image(SI, g_fg_lvl[0][1]);
+                w.image(SI, g_fsr3_dm[(dms + 2) % 3]);
+                w.image(SI, g_fsr3_dm[dms]);
+                w.buffer(g_fg_tags, FG_TAGS_BYTES); /* the UI masks' tags are 16.. */
+                w.image(ST, out0);
+                w.buffer(g_fg_masks, FG_MASK_BYTES);
+                w.commit(device);
+                for (int r = 0; r < 3; r++)
+                    for (int target = 0; target < 2; target++)
+                        g_fsr3_set_fi_resolve[r][dms][0][target] = set;
+            }
+        }
+#else
         for (int r = 0; r < 3; r++)
             for (int dms = 0; dms < 3; dms++)
                 for (int g = 0; g < 2; g++)
@@ -673,23 +882,37 @@ static void fsr3_init(VkDevice device, VmaAllocator allocator)
                         w.buffer(g_fg_masks, FG_MASK_BYTES);
                         w.commit(device);
                     }
+#endif
     }
 
     g_fsr3_ready = sets;
     g_fsr3_fi_ready = fi_sets;
+#if FSR3_F4S
+    flog(L, "fsr3: descriptor sets on F4q's diet store (luma 2, resolve 3, no warp / UI motion / sharpened sets) -> %s; "
+            "%s (field %ux%u)\n",
+         sets && fi_sets ? "ok" : "FAILED", fi_sets ? "READY (F4s: Phase 2 FI+OF, run dry by fsr4/fsr4_f4s.inc)" : "not available",
+         FSR3_MW, FSR3_MH);
+    if (!sets || !fi_sets)
+    {
+        vkDestroyDescriptorPool(device, g_fsr3_pool, nullptr); /* its sets with it */
+        g_fsr3_pool = VK_NULL_HANDLE;
+        fsr3_drop(device);
+    }
+#else
     if (fi_sets)
         flog(L, "fsr3: UI motion sets -> %s\n",
              g_fsr3_set_uimo[0] && g_fsr3_set_uimo[1] && g_fsr3_set_uimo[2] ? "ok" : "FAILED (UI is held, not moved)");
     flog(L, "fsr3: descriptor sets -> OF %s, FI %s; %s (/data/ps5-fg-fsr3 or menu Generator -> FSR3)\n",
          sets ? "ok" : "FAILED", fi_sets ? "ok" : "fallback-OF",
          fi_sets ? "READY (Phase 2 Fast Tiled FI+OF, barrier-batched)" : (sets ? "READY (Phase 1 OF-only)" : "not available"));
+#endif
 }
 
 /* the resolve sets over the sharpening pass's three pictures (post_rcas.inc calls this once both exist) */
 static bool fsr3_post_sets(VkDevice device, VkDescriptorPool pool, const VkImageView post_view[3])
 {
-    if (!g_fsr3_fi_ready || !g_backend)
-        return false;
+    if (FSR3_F4S || !g_fsr3_fi_ready || !g_backend)
+        return false; /* F4s: an FSR4 build sharpens in FSR4's chain */
     const VkDescriptorType SI = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, ST = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                            CS = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     fg_writer w;
@@ -748,6 +971,10 @@ static bool fsr3_active(void)
 }
 static void fsr3_poll(void)
 {
+    /* F4s: an FSR4 build builds and runs FSR3 from fsr4/fsr4_f4s.inc only (/data/ps5-fg-f4s-ms, dry: its frames are not
+     * shown before step 4) - never from this flag, which a session of another build may have left */
+    if (G6_FSR4_F4)
+        return;
     const bool flag = sw_on("/data/ps5-fg-fsr3");
     if (flag && !g_fsr3_tried && g_fsr3_dev != VK_NULL_HANDLE)
     {
@@ -868,12 +1095,19 @@ static bool fsr3_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
         s_hdr = g_fg_hdr;
         g_fsr3_last_seq = ~0ull;
     }
+#if FSR3_F4S
+    /* F4s (design 4.2): 10-bit in software only - the resolve's pass 16 and of_luma's flags & 1 unpack the display
+     * buffer's words themselves (lsfg_hdr.inc's 2_10_10_10 views would go on ring images the diet store does not have) */
+    g_fsr3_hw_hdr = false;
+#endif
     const uint64_t count = g_backend->Advance();
     const uint32_t r = (uint32_t)(count % 3ull);
     const uint32_t cur = (uint32_t)(count & 1ull);
     if (gens < 1u || gens > 2u)
         gens = 1u;
 
+    if (FSR3_F4S && g_fg_copy)
+        return false; /* F4s: no copy path of its own (no warp sets); fsr4_f4s.inc gives these blocks to MOTION */
     if (g_fg_copy)
     {
         fsr3_push pc = {};
@@ -918,7 +1152,8 @@ static bool fsr3_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
 
         /* (review of #158) one primed block, as before: every dmPrev read in fi_resolve.comp checks the slot's frame tag
          * and falls back to B's depth when it is old, and a second primed block costs a generated frame per restart */
-        const bool first = (g_fsr3_last_seq != seq - 1ull) || (count < 1ull);
+        /* F4q diet: and P holds frame seq - 1 only when the block of seq - 1 ran and copied it there (as MOTION) */
+        const bool first = (g_fsr3_last_seq != seq - 1ull) || (count < 1ull) || (g_f4q_diet && !g_f4q_prev_ok);
         g_fsr3_last_seq = seq;
         g_fsr3_blocks++;
 
@@ -1158,7 +1393,7 @@ static bool fsr3_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
         {
             const int l = 8 - step;
             const bool has_of_step = run_of && (step < 5);
-            fpc.rw = g_fg_lvl_w[l]; /* mvfg.comp pass 5: the level's size (FSR3 fills the whole 1280x720 level 1) */
+            fpc.rw = g_fg_lvl_w[l]; /* mvfg.comp pass 5: the level's size (FSR3 fills the whole FSR3_MW x FSR3_MH level 1) */
             fpc.rh = g_fg_lvl_h[l];
             fsr3_fg_dispatch(cmd, 5, g_fg_set_up[0][l], fpc, g_fg_lvl_w[l], g_fg_lvl_h[l], gens == 1u && !has_of_step);
             if (gens > 1u)
@@ -1222,6 +1457,7 @@ static bool fsr3_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
         pc.w = FSR3_OW;
         pc.h = FSR3_OH;
         const int rp = fsr3_post_res_pass(res_pass, r, gens, target, &pc.flags);
+        f4s_mark(cmd, F4S_MARK_RES, true); /* F4s: the timestamp in front of the 4K resolve (an active block) */
         for (uint32_t g = 0; g < gens; g++)
         {
             pc.t = (g == 0u) ? t0 : t1;
@@ -1234,6 +1470,8 @@ static bool fsr3_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
         g_fsr3_gen_blocks++;
         return true;
     }
+    if (FSR3_F4S)
+        return false; /* F4s: phase 2 only (fsr4_f4s.inc runs FSR3 only once it is FI-ready) */
 
     /* ==================== PHASE 1 FALLBACK: RGB-ONLY BIDIRECTIONAL OPTICAL FLOW ==================== */
     const bool first = (g_fsr3_last_seq != seq - 1ull) || (count < 1ull);
