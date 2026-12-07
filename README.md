@@ -100,7 +100,7 @@ Memory on a base PS5 is the hard limit: FSR4 holds one 286 MiB reservation for b
 the game keeps at least 80 MiB free. All of it is checked at launch; when something would not fit, the FSR4 log says why
 and that feature stays off.
 
-<p align="center"><img src="docs/readme/fsr4/menu-upscaling.jpg" alt="The in-game menu's Upscaling page over gameplay: Upscaler FSR4-SOLIZ, Output 1440P, Render resolution 1080P, Texture detail AUTO, and the three capture rows" width="88%"></p>
+<p align="center"><img src="docs/readme/fsr4/menu-upscaling.jpg" alt="Grabbed on the console: the in-game menu's Upscaling page beside an orange Vapid pickup and a black 4x4 at sunset. Upscaler FSR4-SOLIZ, Output 1440P, Render resolution 1080P, Texture detail AUTO, the three capture rows; OnionHEN Mod's stats bar on top" width="88%"></p>
 
 **Coming next:** Lossless Scaling (LSFG) beside FSR4.
 
@@ -165,7 +165,8 @@ clock, fan duty and APU power, in the top-left corner. A warm reading turns ambe
 **Install:**
 
 1. Download the latest **[release](https://github.com/Swordpdf/ps5-mvfg/releases/latest)**. Its notes say which file
-   to send.
+   to send. For FSR4-SOLIZ / FSR 4.1.2, take `ps5-fg-f4x.elf` from **[this fork's releases](https://github.com/windystrife/ps5-mvfg-fsr4/releases/latest)**
+   instead.
 2. Close the game, then send the `.elf` to port 9021. It stays in the background and catches every launch until the
    console restarts.
 3. Start the game and load your save. Frame generation starts once you are in the world, and the banner says
