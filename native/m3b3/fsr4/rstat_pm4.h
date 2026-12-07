@@ -17,6 +17,16 @@
  * The multi-draw layout is Mesa radv's (PKT3 count 8 for both): data offset, base vertex reg, start instance reg,
  * draw-index reg | DRAW_INDEX_ENABLE (31) | COUNT_INDIRECT_ENABLE (30), count, count address lo / hi, stride, initiator.
  *
+ * PRIMS (design 4.1, step F3), in the same walk: the state the GPU carries through the frame - the primitive type
+ * (VGT_PRIMITIVE_TYPE, uconfig 0x242: SET_UCONFIG_REG 0x79, SET_UCONFIG_REG_INDEX 0x7A, AGC's uconfig table load 0x64
+ * whose records are {u16 register, u16 pad, u32 value}), the instance count (NUM_INSTANCES 0x2F, uconfig 0x24D) and the
+ * indirect arguments' base (SET_BASE 0x11, base index 1). A direct draw: its index / vertex count (0x2D word 1, 0x27
+ * word 4, 0x35 word 3) x the instance count; an indirect one: {count, instances} read at base + data offset (the multi
+ * draws: count records, stride apart); primitives by type (triangle list / rect count / 3, strips and fans count - 2,
+ * lines, points...). Guessed (counted in papx_draws, by draws): the type not set yet in the frame (taken as a triangle
+ * list), a patch or unknown type, arguments not readable or out of reason, 0x30 / 0x9C / 0x9D. Indirect arguments may be
+ * written by the GPU: they come through read_gpu (the console flushes the CPU cache first).
+ *
  * Plain C++ over the words: memory comes through a callback (on the console: fsr4_rstat.inc's mapping check), so a host
  * test runs it (fsr4/tests/rstat_walk_test.cpp). Nothing here writes anything but the walk's own struct. */
 #pragma once
@@ -34,6 +44,12 @@
 #define RS_SEEN 8192u               /* the links seen (open addressing, twice RS_MAX_LINKS) */
 #define RS_KICK_MAX 64u             /* a kick's words kept at submit */
 #define RS_NOP1 0xffff1000u
+#define RS_UC_PRIM_TYPE 0x242u     /* VGT_PRIMITIVE_TYPE, uconfig space */
+#define RS_UC_NUM_INSTANCES 0x24Du /* VGT_NUM_INSTANCES */
+#define RS_TABLE_MAX 1024u         /* one uconfig table's records read at most */
+#define RS_PRIM_COUNT_MAX (1u << 26) /* one draw's index / vertex count past this: out of reason (guessed, 0 added) */
+#define RS_PRIM_INST_MAX (1u << 20)  /* likewise its instances */
+#define RS_PRIMS_CAP 4000000000u     /* the status key's ceiling (design 7) */
 
 /* [addr, addr + nwords * 4) readable: its words, or nullptr */
 typedef const uint32_t *(*rs_read_fn)(void *ctx, uint64_t addr, uint64_t nwords);
@@ -62,6 +78,7 @@ enum rs_drop
     RS_DROP_BUDGET,     /* cut by a limit */
     RS_DROP_TRUNC,      /* packets running past their buffer's end in more than 1 % of the links */
     RS_DROP_UNREADABLE, /* the kick or a link not readable */
+    RS_DROP_RACED,      /* the caller's: a newer kick came while the frame was walked (its memory may be reused) */
     RS_DROP_COUNT
 };
 
@@ -69,7 +86,8 @@ struct rs_walk
 {
     /* in */
     rs_read_fn read;
-    rs_late_fn late; /* may be nullptr */
+    rs_read_fn read_gpu; /* memory the GPU may write (indirect arguments, draw counts); nullptr = read */
+    rs_late_fn late;     /* may be nullptr */
     void *ctx;
     const uint64_t *stop; /* other kicks' first buffers */
     uint32_t nstop;
@@ -83,6 +101,18 @@ struct rs_walk
     uint32_t multi_chain; /* links with more than one CHAIN (A2) */
     uint32_t truncated;   /* links whose last packet ran past the end */
     uint32_t count_reads, count_fails; /* multi draws' counts read from memory */
+    /* PRIMS */
+    uint64_t prims;          /* primitives sent (before culling) */
+    uint32_t papx_draws;     /* draws whose primitives were guessed */
+    uint32_t ptype_sets;     /* VGT_PRIMITIVE_TYPE writes seen (packets and table records) */
+    uint32_t ptype_seen;     /* bit t: type t seen (t < 32) */
+    uint32_t inst_sets;      /* NUM_INSTANCES / VGT_NUM_INSTANCES writes */
+    uint32_t base_sets, base_other; /* SET_BASE with base index 1 / another index */
+    uint32_t args_reads, args_fails; /* indirect arguments read / not readable or no base */
+    uint32_t tables_uc, tables_fail; /* uconfig tables read / not readable */
+    uint32_t ptype, ninst;   /* the state carried through the frame */
+    uint64_t ibase;
+    bool ptype_known, ibase_known;
     uint64_t words;
     int end, drop;
     uint32_t hist[256]; /* type-3 packets by opcode (the first walk's go to the log) */
@@ -127,25 +157,186 @@ static inline bool rs_stopped(const rs_walk *w, uint64_t a)
     return false;
 }
 
-/* one draw packet (b = its words after the header, size = header included) */
+/* the primitives of c vertices / indices drawn as type t (VGT_PRIMITIVE_TYPE's DI_PT_*); *sure cleared for a guess */
+static inline uint64_t rs_prims_of(uint32_t t, uint64_t c, bool *sure)
+{
+    switch (t)
+    {
+    case 0x01u: /* point list */
+    case 0x12u: /* line loop */
+        return c;
+    case 0x02u: /* line list */
+        return c / 2u;
+    case 0x03u: /* line strip */
+        return c > 1u ? c - 1u : 0u;
+    case 0x04u: /* triangle list */
+    case 0x11u: /* rect list */
+        return c / 3u;
+    case 0x05u: /* triangle fan */
+    case 0x06u: /* triangle strip */
+    case 0x15u: /* polygon */
+        return c > 2u ? c - 2u : 0u;
+    case 0x0Au: /* line list, adjacency */
+    case 0x13u: /* quad list */
+        return c / 4u;
+    case 0x0Bu: /* line strip, adjacency */
+        return c > 3u ? c - 3u : 0u;
+    case 0x0Cu: /* triangle list, adjacency */
+        return c / 6u;
+    case 0x0Du: /* triangle strip, adjacency */
+        return c >= 6u ? (c - 4u) / 2u : 0u;
+    case 0x14u: /* quad strip */
+        return c >= 4u ? (c - 2u) / 2u : 0u;
+    default: /* patches, unknown: as a triangle list, guessed */
+        *sure = false;
+        return c / 3u;
+    }
+}
+/* one draw of `count` vertices / indices x `inst` instances (sure: both known) */
+static inline void rs_prim_add(rs_walk *w, uint64_t count, uint64_t inst, bool sure)
+{
+    if (count > RS_PRIM_COUNT_MAX || inst > RS_PRIM_INST_MAX)
+    {
+        w->papx_draws++; /* garbage (arguments not written yet, or not arguments at all): nothing added */
+        return;
+    }
+    bool s = sure && w->ptype_known;
+    const uint64_t p = rs_prims_of(w->ptype_known ? w->ptype : 0x04u, count, &s) * inst;
+    w->prims = w->prims + p > RS_PRIMS_CAP ? RS_PRIMS_CAP : w->prims + p;
+    if (!s)
+        w->papx_draws++;
+}
+/* an indirect draw's {count, instances} at the base + off (false: not readable, or no base yet) */
+static inline bool rs_args(rs_walk *w, uint64_t off, uint64_t nrec, uint64_t stride, const uint32_t **out)
+{
+    w->args_reads++;
+    const uint64_t a = w->ibase + off;
+    const uint64_t nwords = ((nrec - 1u) * stride + 8u) / 4u;
+    const uint32_t *const m = (w->ibase_known && w->ibase && !(a & 3u))
+                                  ? (w->read_gpu ? w->read_gpu : w->read)(w->ctx, a, nwords)
+                                  : nullptr;
+    if (!m)
+        w->args_fails++;
+    *out = m;
+    return m != nullptr;
+}
+/* a register write in uconfig space */
+static inline void rs_uconfig(rs_walk *w, uint32_t reg, uint32_t v)
+{
+    if (reg == RS_UC_PRIM_TYPE)
+    {
+        w->ptype = v & 0x3fu;
+        w->ptype_known = true;
+        w->ptype_sets++;
+        if (w->ptype < 32u)
+            w->ptype_seen |= 1u << w->ptype;
+    }
+    else if (reg == RS_UC_NUM_INSTANCES)
+    {
+        w->ninst = v;
+        w->inst_sets++;
+    }
+}
+/* a state packet the PRIMS walk follows (b = its words after the header, size = header included) */
+static inline void rs_state_pkt(rs_walk *w, uint32_t op, const uint32_t *b, uint64_t size)
+{
+    switch (op)
+    {
+    case 0x79u: /* SET_UCONFIG_REG */
+    case 0x7Au: /* SET_UCONFIG_REG_INDEX */
+        if (size >= 3)
+        {
+            const uint32_t reg = b[0] & 0xffffu;
+            for (uint64_t k = 0; k + 2u < size; k++)
+                rs_uconfig(w, reg + (uint32_t)k, b[1 + k]);
+        }
+        return;
+    case 0x64u: /* AGC's uconfig table: address lo / hi, ?, records */
+        if (size >= 5)
+        {
+            const uint64_t ta = (uint64_t)(b[1] & 0xffffu) << 32 | (b[0] & ~3u);
+            const uint32_t n = b[3];
+            const uint32_t *const t = (ta && n && n <= RS_TABLE_MAX) ? w->read(w->ctx, ta, (uint64_t)n * 2u) : nullptr;
+            if (!t)
+            {
+                w->tables_fail++;
+                return;
+            }
+            w->tables_uc++;
+            for (uint32_t r = 0; r < n; r++)
+                rs_uconfig(w, t[2u * r] & 0xffffu, t[2u * r + 1u]);
+        }
+        return;
+    case 0x2Fu: /* NUM_INSTANCES */
+        if (size >= 2)
+        {
+            w->ninst = b[0];
+            w->inst_sets++;
+        }
+        return;
+    case 0x11u: /* SET_BASE */
+        if (size >= 4)
+        {
+            if ((b[0] & 0xfu) == 1u)
+            {
+                w->ibase = (uint64_t)(b[2] & 0xffffu) << 32 | (b[1] & ~7u);
+                w->ibase_known = true;
+                w->base_sets++;
+            }
+            else
+                w->base_other++;
+        }
+        return;
+    default:
+        return;
+    }
+}
+
+/* one draw packet (b = its words after the header, size = header included): DRAWS and PRIMS */
 static inline void rs_draw(rs_walk *w, uint32_t op, const uint32_t *b, uint64_t size)
 {
     switch (op)
     {
-    case 0x27u:
-    case 0x2Du:
-    case 0x35u:
-    case 0x24u:
-    case 0x25u:
-    case 0x30u:
+    case 0x2Du: /* DRAW_INDEX_AUTO: vertex count, initiator */
         w->draws++;
         w->packets++;
+        rs_prim_add(w, size >= 3 ? b[0] : 0u, w->ninst, size >= 3);
+        return;
+    case 0x27u: /* DRAW_INDEX_2: max size, index base lo / hi, index count, initiator */
+        w->draws++;
+        w->packets++;
+        rs_prim_add(w, size >= 6 ? b[3] : 0u, w->ninst, size >= 6);
+        return;
+    case 0x35u: /* DRAW_INDEX_OFFSET_2: max size, index offset, index count, initiator */
+        w->draws++;
+        w->packets++;
+        rs_prim_add(w, size >= 5 ? b[2] : 0u, w->ninst, size >= 5);
+        return;
+    case 0x24u: /* DRAW_INDIRECT: data offset, ... -> {vertex count, instances, ...} */
+    case 0x25u: /* DRAW_INDEX_INDIRECT: data offset, ... -> {index count, instances, ...} */
+    {
+        w->draws++;
+        w->packets++;
+        const uint32_t *m = nullptr;
+        if (size >= 2 && rs_args(w, b[0], 1u, 8u, &m))
+            rs_prim_add(w, m[0], m[1], true);
+        else
+            w->papx_draws++;
+        return;
+    }
+    case 0x30u: /* DRAW_INDEX_MULTI_AUTO: its primitive count, not checked on the console */
+        w->draws++;
+        w->packets++;
+        w->papx_draws++;
+        if (size >= 2)
+            w->prims = w->prims + b[0] > RS_PRIMS_CAP ? RS_PRIMS_CAP : w->prims + b[0];
         return;
     case 0x9Cu:
     case 0x9Du:
         w->draws++;
         w->packets++;
         w->apx++;
+        w->papx_draws++;
         return;
     case 0x2Cu:
     case 0x38u:
@@ -155,6 +346,7 @@ static inline void rs_draw(rs_walk *w, uint32_t op, const uint32_t *b, uint64_t 
         {
             w->draws++;
             w->apx++;
+            w->papx_draws++;
             return;
         }
         uint32_t count = b[4];
@@ -167,7 +359,7 @@ static inline void rs_draw(rs_walk *w, uint32_t op, const uint32_t *b, uint64_t 
         if (b[3] & (1u << 30)) /* COUNT_INDIRECT_ENABLE: the real count is in memory */
         {
             const uint64_t ca = (uint64_t)(b[6] & 0xffffu) << 32 | (b[5] & ~3u);
-            const uint32_t *const m = ca ? w->read(w->ctx, ca, 1) : nullptr;
+            const uint32_t *const m = ca ? (w->read_gpu ? w->read_gpu : w->read)(w->ctx, ca, 1) : nullptr;
             w->count_reads++;
             if (m)
                 count = *(const volatile uint32_t *)m < count ? *(const volatile uint32_t *)m : count;
@@ -181,9 +373,18 @@ static inline void rs_draw(rs_walk *w, uint32_t op, const uint32_t *b, uint64_t 
         w->draws += count;
         if (!sure)
             w->apx++;
+        /* PRIMS: count records {count, instances, ...}, stride apart */
+        const uint32_t stride = size >= 9 ? b[7] : 0u;
+        const uint32_t *m = nullptr;
+        if (count && stride >= 8u && stride <= 256u && (stride & 3u) == 0 && rs_args(w, b[0], count, stride, &m))
+            for (uint32_t r = 0; r < count; r++)
+                rs_prim_add(w, m[r * (stride / 4u)], m[r * (stride / 4u) + 1u], sure);
+        else
+            w->papx_draws += count;
         return;
     }
     default:
+        rs_state_pkt(w, op, b, size);
         return;
     }
 }
@@ -280,6 +481,7 @@ static inline uint64_t rs_kick_target(const uint32_t *w, uint64_t n)
 static bool rs_walk_frame(rs_walk *w, uint64_t addr, uint32_t n, const uint32_t *copy)
 {
     memset(&w->draws, 0, sizeof(*w) - offsetof(rs_walk, draws));
+    w->ninst = 1u;
     if (!addr || n == 0 || n > RS_KICK_MAX)
     {
         w->drop = RS_DROP_UNREADABLE;
@@ -372,8 +574,31 @@ static bool rs_walk_frame(rs_walk *w, uint64_t addr, uint32_t n, const uint32_t 
     return w->drop == RS_KEPT;
 }
 
+/* the frame to walk (its flip number, the tag its kicks were kept with): the newest tag below the newest kick's - the
+ * newest frame is still being recorded, and the ones before the one picked are what the game writes the newest over
+ * (F4u: a frame 3 flips back was already cut after 60-90 of its ~430 links). 0 = none, or older than `fresh` flips. */
+static inline uint64_t rs_pick_frame(const uint64_t *tag, const bool *ok, uint32_t n, uint64_t fs, uint64_t fresh)
+{
+    uint64_t newest = 0, want = 0;
+    for (uint32_t i = 0; i < n; i++)
+        if (ok[i] && tag[i] > newest)
+            newest = tag[i];
+    for (uint32_t i = 0; i < n; i++)
+        if (ok[i] && tag[i] < newest && tag[i] > want)
+            want = tag[i];
+    return (want != 0 && want + fresh >= fs) ? want : 0u;
+}
+
 /* the share (%) of draw packets whose count is not sure */
 static inline uint32_t rs_apx_pct(const rs_walk *w)
 {
     return w->packets ? (w->apx * 100u + w->packets / 2u) / w->packets : 0u;
+}
+/* the share (%) of draws whose primitives were guessed */
+static inline uint32_t rs_papx_pct(uint32_t papx_draws, uint32_t draws)
+{
+    if (!draws)
+        return 0u;
+    const uint32_t p = (uint32_t)(((uint64_t)papx_draws * 100u + draws / 2u) / draws);
+    return p > 100u ? 100u : p;
 }

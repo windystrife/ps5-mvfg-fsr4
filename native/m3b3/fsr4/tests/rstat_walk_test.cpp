@@ -1,5 +1,6 @@
-/* rstat_walk_test.cpp - host test of rstat_pm4.h (the frame's chain walk, DRAWS) and rstat_gpu.h (GPU TIME, the
- * GPU-bound share, the status keys): design onionhen-mod/THIET-KE-STAT-UNIT-GTAVI.md steps F1, F2, F4, F5.
+/* rstat_walk_test.cpp - host test of rstat_pm4.h (the frame's chain walk: DRAWS, PRIMS, which frame is walked) and
+ * rstat_gpu.h (GPU TIME, the GPU-bound share, the status keys): design onionhen-mod/THIET-KE-STAT-UNIT-GTAVI.md steps
+ * F1 to F5.
  *   bash native/m3b3/fsr4/tests/run_rstat_test.sh
  * The chains are made here, shaped like probe 5/6's notes (a ~20-word kick ending in a CHAIN, job buffers, 14-word glue
  * buffers chaining on); what the console's frames really hold is only known from its log. */
@@ -404,6 +405,187 @@ static void test_gpu()
     rs_gpu_second(g.data(), (uint32_t)g.size(), &o);
     CHECK(o.gb_ok && o.n_cls == 8 && o.n_bound == 2 && o.gb_pct == 25u, "2 of 8 frames GPU bound");
 }
+/* a chain by hand: the kick, then bufs in order (each gets its CHAIN to the next; the last one to 0) */
+struct chain
+{
+    uint64_t kick_a = 0;
+    W kick_w;
+};
+static chain make_chain(mem &m, std::vector<W> bufs)
+{
+    uint64_t nxt = 0;
+    uint32_t nxt_n = 0;
+    for (int i = (int)bufs.size() - 1; i >= 0; i--)
+    {
+        W b = bufs[(size_t)i];
+        ib(b, nxt, nxt_n, true);
+        nxt = m.place(b);
+        nxt_n = (uint32_t)b.size();
+    }
+    chain c;
+    c.kick_w = kick(nxt, nxt_n);
+    c.kick_a = m.place(c.kick_w);
+    return c;
+}
+static void uc(W &w, uint32_t reg, uint32_t v, uint32_t op = 0x79) { add(w, {hdr(op, 3), reg, v}); }
+static void set_base(W &w, uint64_t a, uint32_t index = 1) { add(w, {hdr(0x11, 4), index, (uint32_t)a, (uint32_t)(a >> 32)}); }
+static void ninst(W &w, uint32_t n) { add(w, {hdr(0x2f, 2), n}); }
+static void auto_n(W &w, uint32_t n) { add(w, {hdr(0x2d, 3), n, 2u}); }
+static void ind(W &w, uint32_t op, uint32_t off) { add(w, {hdr(op, 5), off, 0x4cu, 0x4du, 2u}); }
+static uint32_t g_gpu_reads = 0;
+static const uint32_t *rd_gpu(void *ctx, uint64_t a, uint64_t n)
+{
+    g_gpu_reads++;
+    return rd(ctx, a, n);
+}
+
+static void test_prims_of()
+{
+    struct
+    {
+        uint32_t t;
+        uint64_t c, p;
+        bool sure;
+    } k[] = {{0x01, 10, 10, true},  {0x02, 10, 5, true},  {0x03, 10, 9, true},  {0x03, 0, 0, true},
+             {0x04, 10, 3, true},   {0x11, 9, 3, true},   {0x05, 10, 8, true},  {0x06, 2, 0, true},
+             {0x0A, 8, 2, true},    {0x0B, 8, 5, true},   {0x0C, 12, 2, true},  {0x0D, 10, 3, true},
+             {0x12, 7, 7, true},    {0x13, 8, 2, true},   {0x14, 8, 3, true},   {0x15, 5, 3, true},
+             {0x08, 9, 3, false},   {0x00, 9, 3, false},  {0x3f, 9, 3, false}};
+    for (auto &x : k)
+    {
+        bool sure = true;
+        const uint64_t p = rs_prims_of(x.t, x.c, &sure);
+        CHECK(p == x.p && sure == x.sure, "rs_prims_of: a primitive type's count");
+    }
+}
+static void test_prims()
+{
+    mem m;
+    /* indirect arguments, 16-byte slots: {30, 2}, {300, 1}, the multi draw's {3, 1} {6, 4}, then garbage */
+    const uint64_t A = m.place({30u, 2u, 0u, 0u, 300u, 1u, 0u, 0u, 3u, 1u, 0u, 0u, 6u, 4u, 0u, 0u, 0x7fffffffu, 1u, 0u, 0u});
+    const uint64_t T = m.place({RS_UC_PRIM_TYPE, 4u, RS_UC_NUM_INSTANCES, 2u}); /* a uconfig table: 2 records */
+    W b;
+    uc(b, RS_UC_PRIM_TYPE, 4u);           /* triangle list */
+    set_base(b, A);
+    set_base(b, 0x1234560000ull, 2u);     /* another base index: not the arguments' */
+    auto_n(b, 36);                        /* 12 */
+    ninst(b, 3);
+    add(b, {hdr(0x27, 6), 1000u, 0u, 0u, 60u, 0u}); /* DRAW_INDEX_2: 20 x 3 = 60 */
+    add(b, {hdr(0x35, 5), 1000u, 0u, 90u, 0u});     /* DRAW_INDEX_OFFSET_2: 30 x 3 = 90 */
+    ind(b, 0x24, 0);                                /* {30, 2}: 10 x 2 = 20 */
+    ind(b, 0x25, 16);                               /* {300, 1}: 100 */
+    uc(b, RS_UC_PRIM_TYPE | (2u << 28), 6u, 0x7a);  /* SET_UCONFIG_REG_INDEX: triangle strip */
+    auto_n(b, 10);                                  /* (10 - 2) x 3 = 24 */
+    add(b, {hdr(0x64, 5), (uint32_t)T, (uint32_t)(T >> 32), 0u, 2u}); /* table: triangle list, 2 instances */
+    auto_n(b, 9);                                   /* 3 x 2 = 6 */
+    add(b, {hdr(0x38, 10), 32u, 0x4cu, 0x4du, 0x4eu, 2u, 0u, 0u, 16u, 2u}); /* multi: 2 records at +32: 1 + 8 */
+    uc(b, RS_UC_PRIM_TYPE, 8u);                     /* a patch: guessed */
+    auto_n(b, 30);                                  /* 10 x 2 = 20, guessed */
+    uc(b, RS_UC_PRIM_TYPE, 4u);
+    ind(b, 0x24, 64);                               /* garbage: guessed, nothing added */
+    std::vector<W> bufs{b};
+    for (int i = 0; i < 16; i++)
+    {
+        W g;
+        release(g);
+        bufs.push_back(g);
+    }
+    chain c = make_chain(m, bufs);
+    setup(g_w, m);
+    g_w.read_gpu = rd_gpu;
+    g_gpu_reads = 0;
+    CHECK(rs_walk_frame(&g_w, c.kick_a, (uint32_t)c.kick_w.size(), c.kick_w.data()), "kept");
+    CHECK(g_w.draws == 11, "11 draws (the multi draw's 2)");
+    CHECK(g_w.prims == 12 + 60 + 90 + 20 + 100 + 24 + 6 + 9 + 20, "primitives by type, instances and arguments");
+    CHECK(g_w.papx_draws == 2 && rs_papx_pct(g_w.papx_draws, g_w.draws) == 18, "the patch and the garbage guessed");
+    CHECK(g_w.ptype_sets == 5 && g_w.ptype_seen == ((1u << 4) | (1u << 6) | (1u << 8)), "the type's writes");
+    CHECK(g_w.inst_sets == 2 && g_w.base_sets == 1 && g_w.base_other == 1, "instances and bases");
+    CHECK(g_w.args_reads == 4 && g_w.args_fails == 0 && g_gpu_reads == 4, "arguments read through read_gpu");
+    CHECK(g_w.tables_uc == 1 && g_w.tables_fail == 0, "the uconfig table");
+
+    /* no type set yet, no SET_BASE, a table not readable, 0x30, 0x9C */
+    mem m2;
+    W b2;
+    auto_n(b2, 30);    /* no type: as a triangle list, guessed: 10 */
+    ind(b2, 0x25, 0);  /* no base: guessed, nothing */
+    add(b2, {hdr(0x64, 5), 0x40u, 0x77u, 0u, 2u}); /* table not readable */
+    add(b2, {hdr(0x30, 4), 7u, 2u, 0u});           /* DRAW_INDEX_MULTI_AUTO: its count, guessed */
+    add(b2, {hdr(0x9c, 6), 0u, 0u, 0u, 0u, 0u});   /* guessed, nothing */
+    std::vector<W> bufs2{b2};
+    for (int i = 0; i < 16; i++)
+    {
+        W g;
+        release(g);
+        bufs2.push_back(g);
+    }
+    chain c2 = make_chain(m2, bufs2);
+    setup(g_w, m2);
+    CHECK(rs_walk_frame(&g_w, c2.kick_a, (uint32_t)c2.kick_w.size(), c2.kick_w.data()), "kept");
+    CHECK(g_w.draws == 4 && g_w.prims == 10 + 7 && g_w.papx_draws == 4, "all four guessed");
+    CHECK(g_w.args_reads == 1 && g_w.args_fails == 1 && g_w.tables_fail == 1, "no base, the table not readable");
+    CHECK(rs_papx_pct(g_w.papx_draws, g_w.draws) == 100 && rs_papx_pct(5, 4) == 100 && rs_papx_pct(0, 0) == 0, "papx");
+
+    /* the state carries through calls and links; instances reset to 1 for each walk */
+    mem m3;
+    W called;
+    auto_n(called, 6); /* 2 x 4 */
+    const uint64_t ca = m3.place(called);
+    W b3;
+    uc(b3, RS_UC_PRIM_TYPE, 4u);
+    ninst(b3, 4);
+    ib(b3, ca, (uint32_t)called.size(), false);
+    W b4;
+    auto_n(b4, 3); /* the next link: 1 x 4 */
+    std::vector<W> bufs3{b3, b4};
+    for (int i = 0; i < 16; i++)
+    {
+        W g;
+        release(g);
+        bufs3.push_back(g);
+    }
+    chain c3 = make_chain(m3, bufs3);
+    setup(g_w, m3);
+    CHECK(rs_walk_frame(&g_w, c3.kick_a, (uint32_t)c3.kick_w.size(), c3.kick_w.data()) && g_w.prims == 8 + 4 &&
+              g_w.papx_draws == 0,
+          "state through a call and the next link");
+    setup(g_w, m3);
+    CHECK(rs_walk_frame(&g_w, c3.kick_a, (uint32_t)c3.kick_w.size(), c3.kick_w.data()) && g_w.prims == 8 + 4 && g_w.ninst == 4u,
+          "walked again: same count (state cleared, instances back to 1 first)");
+
+    /* the old frames of test_basic: draws counted as before, their indirect draws (no base) guessed */
+    mem m4;
+    frame f = make_frame(m4, 12, 0);
+    setup(g_w, m4);
+    CHECK(rs_walk_frame(&g_w, f.kick_a, (uint32_t)f.kick_w.size(), f.kick_w.data()) && g_w.draws == f.expect_draws &&
+              rs_papx_pct(g_w.papx_draws, g_w.draws) == 100,
+          "no type, no base: DRAWS right, PRIMS all guessed");
+}
+static void test_pick()
+{
+    {
+        const uint64_t t[8] = {10, 11, 12, 13, 13, 14, 9, 8};
+        const bool ok[8] = {true, true, true, true, true, true, true, true};
+        CHECK(rs_pick_frame(t, ok, 8, 15, 4) == 13, "the frame before the newest kick's (two kicks of it)");
+        CHECK(rs_pick_frame(t, ok, 8, 18, 4) == 0, "older than 4 flips: none");
+        CHECK(rs_pick_frame(t, ok, 8, 17, 4) == 13, "4 flips old: still");
+    }
+    {
+        const uint64_t t[8] = {10, 11, 12, 13, 14, 15, 16, 17};
+        const bool ok[8] = {true, true, true, true, true, true, false, false};
+        CHECK(rs_pick_frame(t, ok, 8, 16, 4) == 14, "kicks not read stably are left out");
+    }
+    {
+        const uint64_t t[8] = {20, 20, 20, 0, 0, 0, 0, 0};
+        const bool ok[8] = {true, true, true, false, false, false, false, false};
+        CHECK(rs_pick_frame(t, ok, 8, 20, 4) == 0, "one frame only: none before it");
+    }
+    {
+        const uint64_t t[8] = {};
+        const bool ok[8] = {};
+        CHECK(rs_pick_frame(t, ok, 8, 100, 4) == 0, "no kicks");
+    }
+}
+
 static void test_keys()
 {
     char b[200];
@@ -422,13 +604,28 @@ static void test_keys()
     k.gb_pct = 101;
     rs_format_keys(b, sizeof(b), &k);
     CHECK(strstr(b, "dapx=100 ") && strstr(b, "gb=100 "), "percentages held at 100");
+    k.dapx = 0;
+    k.gb_pct = 85;
+    k.prims_ok = true;
+    k.prims = 2345678;
+    k.papx = 3;
+    rs_format_keys(b, sizeof(b), &k);
+    CHECK(strcmp(b, " draws=5123 dapx=0 prims=2345678 papx=3 gpu=2140 gb=85 gfg=360") == 0, "the design's example, PRIMS in");
+    k.draws_ok = false;
+    rs_format_keys(b, sizeof(b), &k);
+    CHECK(strstr(b, " draws=- dapx=- prims=- papx=- "), "no DRAWS sample: no PRIMS either");
+    k.draws_ok = true;
+    k.prims = 4294967295u;
+    k.papx = 200;
+    rs_format_keys(b, sizeof(b), &k);
+    CHECK(strstr(b, " prims=4000000000 papx=100 "), "held at the design's ceilings");
     /* the whole status line fits the writer's 400 bytes with the longest values */
     char line[400];
     const int n = snprintf(line, sizeof(line),
                            "v=1 seq=18446744073709551615 fg=1 eng=fsr3 gens=1 base=4294967295 out=4294967295 "
                            "real=4294967295 total=4294967295 hz=4294967295 hdr=1 ul=-2 ups=fsr4full rin=65535x65535 "
                            "rout=65535x65535%s\n",
-                           " draws=4294967295 dapx=100 prims=- papx=- gpu=4294967295 gb=100 gfg=4294967295");
+                           " draws=4294967295 dapx=100 prims=4000000000 papx=100 gpu=4294967295 gb=100 gfg=4294967295");
     CHECK(n > 0 && n < (int)sizeof(line), "the longest line fits 400");
 }
 
@@ -440,6 +637,9 @@ int main()
     test_kick_changed();
     test_drops();
     test_depth();
+    test_prims_of();
+    test_prims();
+    test_pick();
     test_gpu();
     test_keys();
     printf("rstat_walk_test: %d checks, %d failed\n", g_checks, g_failed);

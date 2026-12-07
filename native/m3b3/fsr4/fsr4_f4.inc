@@ -3409,7 +3409,7 @@ static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
         if (fd >= 0)
             close(fd);
     }
-    F4L("F4b (FSR4 fork) F4i F4j F4k F4l F4m F4u: module start; student weights: %s; teacher: %s\n", F4_WEIGHTS, F4_TEACHER);
+    F4L("F4b (FSR4 fork) F4i F4j F4k F4l F4m F4u F4v F4w: module start; student weights: %s; teacher: %s\n", F4_WEIGHTS, F4_TEACHER);
 #if G6_FSR4_FG
     /* F4i: Frame gen asked at launch - FSR4 keeps its 1440p-output pairs only and the Output row stays at 1440P, so
      * that memory goes to MOTION (f4fg_build, after the reservation) */

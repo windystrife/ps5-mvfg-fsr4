@@ -111,20 +111,25 @@ static void rs_gpu_second(const rs_frame *f, uint32_t nf, rs_gpu_out *o)
     o->gb_pct = o->gb_ok ? (o->n_bound * 100u + o->n_cls / 2u) / o->n_cls : 0u;
 }
 
-/* the status line's keys (design 6.1), with a leading space: "-" for every number not known. prims / papx stay "-"
- * until step F3 (PRIM) is in. */
+/* the status line's keys (design 6.1), with a leading space: "-" for every number not known. prims / papx: "-" when
+ * prims_ok is false (no DRAWS sample, or more than half the draws' primitives guessed - the caller's rule). */
 struct rs_keys
 {
-    bool draws_ok, gpu_ok, gfg_ok, gb_ok;
-    uint32_t draws, dapx, gpu_x100, gfg_x100, gb_pct;
+    bool draws_ok, gpu_ok, gfg_ok, gb_ok, prims_ok;
+    uint32_t draws, dapx, gpu_x100, gfg_x100, gb_pct, prims, papx;
 };
 static inline int rs_format_keys(char *out, size_t cap, const rs_keys *k)
 {
-    char d[24] = "-", da[8] = "-", g[16] = "-", gb[8] = "-", gf[16] = "-";
+    char d[24] = "-", da[8] = "-", g[16] = "-", gb[8] = "-", gf[16] = "-", pr[24] = "-", pa[8] = "-";
     if (k->draws_ok)
     {
         snprintf(d, sizeof(d), "%u", k->draws);
         snprintf(da, sizeof(da), "%u", k->dapx > 100u ? 100u : k->dapx);
+    }
+    if (k->draws_ok && k->prims_ok)
+    {
+        snprintf(pr, sizeof(pr), "%u", k->prims > 4000000000u ? 4000000000u : k->prims);
+        snprintf(pa, sizeof(pa), "%u", k->papx > 100u ? 100u : k->papx);
     }
     if (k->gpu_ok)
         snprintf(g, sizeof(g), "%u", k->gpu_x100);
@@ -132,5 +137,5 @@ static inline int rs_format_keys(char *out, size_t cap, const rs_keys *k)
         snprintf(gb, sizeof(gb), "%u", k->gb_pct > 100u ? 100u : k->gb_pct);
     if (k->gfg_ok)
         snprintf(gf, sizeof(gf), "%u", k->gfg_x100);
-    return snprintf(out, cap, " draws=%s dapx=%s prims=- papx=- gpu=%s gb=%s gfg=%s", d, da, g, gb, gf);
+    return snprintf(out, cap, " draws=%s dapx=%s prims=%s papx=%s gpu=%s gb=%s gfg=%s", d, da, pr, pa, g, gb, gf);
 }

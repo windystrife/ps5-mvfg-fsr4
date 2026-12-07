@@ -1,14 +1,19 @@
-/* fsr4_rstat.inc - the overlay's DRAWS and GPU TIME (OnionHEN Mod), measured inside the game (design
- * onionhen-mod/THIET-KE-STAT-UNIT-GTAVI.md, steps F1 F2 F4 F5; PRIM, step F3, comes once DRAWS ran right on the
- * console). New keys in /data/ps5-fg-status.txt: draws= dapx= prims= papx= gpu= gb= gfg= ("-" = not known).
+/* fsr4_rstat.inc - the overlay's DRAWS, PRIMS and GPU TIME (OnionHEN Mod), measured inside the game (design
+ * onionhen-mod/THIET-KE-STAT-UNIT-GTAVI.md, steps F1 to F5). New keys in /data/ps5-fg-status.txt: draws= dapx= prims=
+ * papx= gpu= gb= gfg= ("-" = not known).
  *
- * DRAWS (rstat_pm4.h): the SubmitDcb hook (dcbprobe.inc, the flip thread) keeps each kick - its address, word count,
- * its words (<= 64) and the flip number - in a ring of 8: a few stores, no system call (the descriptor and its words are
- * the ones the driver reads next). Once a second the status thread walks the chain of a kick 3 flips old (assumption
- * A1: its memory not used again by then), read only, every buffer through sceKernelQueryMemoryProtection first (a
- * mapping cache cleared each walk); draws= is the median of the last 3 samples kept, "-" after 5 s without one. Never
- * walked while the module's menu is open, within 5 s of a game reset (g_ul_resets_done), or more than once a second;
- * 3 walks cut in a row by the 4 ms budget -> once every 5 s.
+ * DRAWS and PRIMS (rstat_pm4.h): the SubmitDcb hook (dcbprobe.inc, the flip thread) keeps each kick - its address, word
+ * count, its words (<= 64) and the flip number - in a ring of 8: a few stores, no system call (the descriptor and its
+ * words are the ones the driver reads next). Once a second the status thread walks the frame BEFORE the newest kick -
+ * every kick of it (a frame's kicks share their flip number), their draws and primitives added - read only, every
+ * buffer through sceKernelQueryMemoryProtection first (a mapping cache cleared each walk). F4u on the console answered
+ * assumption A1 (a frame 3 flips back still whole): no - those walks ended after 60-90 links ("no CHAIN": the game had
+ * written the newest frame over that memory) and counted 40-600 draws, where dcbprobe's UI-layer scan of the kick
+ * before the newest saw the whole frame (433 links) in the same session. A newer kick while a frame is walked drops the
+ * sample (its memory may be taken next). draws= / prims= are the medians of the last 3 samples kept, "-" after 5 s
+ * without one; prims= "-" too when more than half the draws' primitives were guessed (papx > 50). Never walked while
+ * the module's menu is open, within 5 s of a game reset (g_ul_resets_done), or more than once a second; 3 walks cut in
+ * a row by the 4 ms budget -> once every 5 s.
  *
  * GPU TIME (rstat_gpu.h): two RELEASE_MEM timestamps (fsr4_f4.inc's k_f4_ts_packet, 8 words) in the flip's DCB, next
  * to the label the hook writes there each frame: E before the label, X after the FG block when one went in. A ring of
@@ -30,7 +35,8 @@
 #define RS_TS_OFF 0x1400u
 #define RS_TS_ROOM 64u
 #define RS_WALK_NS 4000000ull
-#define RS_AGE 3u
+#define RS_AGE 3u   /* GPU TIME: the frames up to 3 flips back (their timestamps are in) */
+#define RS_FRESH 4u /* DRAWS: the frame walked is at most 4 flips old */
 
 struct rs_kick
 {
@@ -44,6 +50,7 @@ static volatile uint32_t g_rs_kick_w = 0;
 static volatile int g_rs_on = 0;     /* rstat_start: the switch not there */
 static volatile int g_rs_ts_off = 0; /* AGC refused a timestamp's NOP once */
 static uint64_t g_rs_kicks = 0, g_rs_kicks_big = 0; /* the flip thread's; read roughly by the status thread */
+static volatile int g_rs_kicks_seen = 0;             /* a kick came (rstat_tick logs the hook in once) */
 /* A4: the flip thread's time from the hook's return to the next kick */
 static volatile uint64_t g_rs_flip_ret_tsc = 0;
 static uint64_t g_rs_fk_sum_ns = 0, g_rs_fk_max_ns = 0, g_rs_fk_n = 0;
@@ -78,6 +85,8 @@ static void rstat_on_kick(uint64_t a)
     const uint64_t wp = (uint64_t)(uintptr_t)s->words;
     const uint32_t wn = s->word_count;
     g_rs_kicks++;
+    if (!g_rs_kicks_seen)
+        __atomic_store_n(&g_rs_kicks_seen, 1, __ATOMIC_RELEASE);
     if (wp == 0 || wn < 4u || wn > RS_KICK_MAX)
     {
         g_rs_kicks_big++;
@@ -217,6 +226,14 @@ static const uint32_t *rs_read_live(void *, uint64_t p, uint64_t nwords)
         g_rs_maps[g_rs_nmaps < 16 ? g_rs_nmaps++ : (g_rs_queries & 15u)] = m;
     return ((prot & 1u) != 0 && m.start <= p && p + n <= m.end) ? (const uint32_t *)(uintptr_t)p : nullptr;
 }
+/* memory the GPU may have written (indirect arguments, draw counts): the CPU's cached copy flushed first */
+static const uint32_t *rs_read_gpu(void *ctx, uint64_t p, uint64_t nwords)
+{
+    const uint32_t *const m = rs_read_live(ctx, p, nwords);
+    if (m)
+        ps5vk_flush_cpu_cache((const void *)m, (size_t)nwords * 4u);
+    return m;
+}
 static bool rs_walk_late(void *)
 {
     return TSC_NS(g_rs_walk_t0, tsc()) > RS_WALK_NS;
@@ -225,17 +242,19 @@ static bool rs_walk_late(void *)
 static rs_walk g_rs_w; /* 64 KiB: not on the status thread's stack */
 struct rs_state
 {
-    /* DRAWS */
-    uint32_t samp_draws[3], samp_apx[3];
+    /* DRAWS, PRIMS */
+    uint32_t samp_draws[3], samp_apx[3], samp_prims[3], samp_papx[3];
     uint64_t samp_t[3];
     uint32_t nsamp;
     uint64_t next_walk_t, quiet_until_t;
     uint32_t resets_seen, cuts_in_row;
-    bool said_hist;
-    /* the minute's counters */
+    bool said_hist, said_hook, said_nokick;
+    /* the minute's counters (m_walks .. m_links_max cleared together) */
     uint64_t m_t0;
     uint32_t m_walks, m_kept, m_drop[RS_DROP_COUNT], m_end[RS_END_COUNT], m_nokick, m_skipped;
     uint64_t m_links, m_words, m_us, m_us_max, m_multi, m_disp, m_calls;
+    uint64_t m_age_sum, m_ptype_sets, m_args_reads, m_args_fails, m_tables, m_tables_fail, m_base, m_kicks_walked;
+    uint32_t m_age_n, m_ptype_seen;
     uint32_t m_links_max;
     /* GPU */
     uint64_t last_n;
@@ -251,8 +270,9 @@ static void rstat_start(void)
 {
     const bool off = sw_on(RS_FLAG_OFF);
     __atomic_store_n(&g_rs_on, off ? 0 : 1, __ATOMIC_RELEASE);
-    F4L("rstat: the overlay's DRAWS / GPU TIME %s (SubmitDcb hook %s, timestamps %s)\n",
-        off ? "OFF (" RS_FLAG_OFF ")" : "on", g_orig_submitdcb ? "in" : "NOT in: draws= stays -",
+    /* the SubmitDcb hook goes in later, with the flip hook (lsfg_test.cpp write_setflip_got): rstat_tick says when */
+    F4L("rstat: the overlay's DRAWS / PRIMS / GPU TIME %s (SubmitDcb hook %s, timestamps %s)\n",
+        off ? "OFF (" RS_FLAG_OFF ")" : "on", g_orig_submitdcb ? "in" : "not in yet - it goes in with the flip hook",
         __atomic_load_n(&g_f4_nots, __ATOMIC_ACQUIRE) ? "off (" F4_FLAG_NOTS ")" : "on");
 }
 
@@ -283,21 +303,22 @@ static void rs_walk_once(uint64_t now_t)
     const uint64_t fs = __atomic_load_n(&g_flip_seq, __ATOMIC_ACQUIRE);
     if (fs < 16u)
         return;
+    const uint32_t w0 = __atomic_load_n(&g_rs_kick_w, __ATOMIC_ACQUIRE);
     static rs_kick k[RS_KICKS];
     bool ok[RS_KICKS];
     for (uint32_t i = 0; i < RS_KICKS; i++)
         ok[i] = rs_kick_read(i, &k[i]);
-    /* the kick(s) of the frame RS_AGE flips back; none -> the newest at least that old (at most 6 back) */
-    uint64_t want = fs - RS_AGE, best = 0;
+    /* the frame before the newest kick's: the newest one is still being recorded, the ones before it are what the game
+     * writes the newest over (A1, F4u) - dcbprobe's UI-layer scan walks the same one */
+    uint64_t tags[RS_KICKS];
     for (uint32_t i = 0; i < RS_KICKS; i++)
-        if (ok[i] && k[i].tag <= want && k[i].tag + 6u >= fs && k[i].tag > best)
-            best = k[i].tag;
-    if (best == 0)
+        tags[i] = k[i].tag;
+    const uint64_t want = rs_pick_frame(tags, ok, RS_KICKS, fs, RS_FRESH);
+    if (want == 0)
     {
         S.m_nokick++;
         return;
     }
-    want = best;
     uint64_t stop[RS_KICKS];
     uint32_t nstop = 0;
     for (uint32_t i = 0; i < RS_KICKS; i++)
@@ -307,7 +328,8 @@ static void rs_walk_once(uint64_t now_t)
             if (t)
                 stop[nstop++] = t;
         }
-    uint32_t draws = 0, packets = 0, apx = 0;
+    uint32_t draws = 0, packets = 0, apx = 0, papx_draws = 0, nk = 0, last_n = 0;
+    uint64_t prims = 0, last_a = 0;
     bool kept_all = true, any = false;
     g_rs_walk_t0 = tsc();
     g_rs_nmaps = 0;
@@ -316,7 +338,11 @@ static void rs_walk_once(uint64_t now_t)
         if (!ok[i] || k[i].tag != want)
             continue;
         any = true;
+        nk++;
+        last_a = k[i].addr;
+        last_n = k[i].n;
         g_rs_w.read = rs_read_live;
+        g_rs_w.read_gpu = rs_read_gpu;
         g_rs_w.late = rs_walk_late;
         g_rs_w.ctx = nullptr;
         g_rs_w.stop = stop;
@@ -330,6 +356,13 @@ static void rs_walk_once(uint64_t now_t)
         S.m_multi += g_rs_w.multi_chain;
         S.m_disp += g_rs_w.dispatches;
         S.m_calls += g_rs_w.calls;
+        S.m_ptype_sets += g_rs_w.ptype_sets;
+        S.m_ptype_seen |= g_rs_w.ptype_seen;
+        S.m_args_reads += g_rs_w.args_reads;
+        S.m_args_fails += g_rs_w.args_fails;
+        S.m_tables += g_rs_w.tables_uc;
+        S.m_tables_fail += g_rs_w.tables_fail;
+        S.m_base += g_rs_w.base_sets;
         if (g_rs_w.links > S.m_links_max)
             S.m_links_max = g_rs_w.links;
         if (!kept)
@@ -340,35 +373,51 @@ static void rs_walk_once(uint64_t now_t)
         draws += g_rs_w.draws;
         packets += g_rs_w.packets;
         apx += g_rs_w.apx;
-        if (!S.said_hist)
+        papx_draws += g_rs_w.papx_draws;
+        prims = prims + g_rs_w.prims > RS_PRIMS_CAP ? RS_PRIMS_CAP : prims + g_rs_w.prims;
+    }
+    /* a newer kick while walking: the frame walked is now two back - the game may have been writing over it */
+    const bool raced = any && kept_all && __atomic_load_n(&g_rs_kick_w, __ATOMIC_ACQUIRE) != w0;
+    if (raced)
+    {
+        S.m_drop[RS_DROP_RACED]++;
+        S.m_drop[RS_KEPT] -= nk; /* counted as kept above */
+        kept_all = false;
+    }
+    if (any && kept_all && !S.said_hist)
+    {
+        S.said_hist = true;
+        char t[640];
+        size_t tl = 0;
+        t[0] = 0;
+        for (int shown = 0; shown < 24; shown++) /* the 24 commonest opcodes, each taken out once shown */
         {
-            S.said_hist = true;
-            char t[640];
-            size_t tl = 0;
-            t[0] = 0;
-            for (int shown = 0; shown < 24; shown++) /* the 24 commonest opcodes, each taken out once shown */
-            {
-                uint32_t bo = 256, bc = 0;
-                for (uint32_t op = 0; op < 256u; op++)
-                    if (g_rs_w.hist[op] > bc)
-                        bo = op, bc = g_rs_w.hist[op];
-                if (bo == 256 || bc == 0)
-                    break;
-                const int m = snprintf(t + tl, sizeof(t) - tl, "%s%02x:%u", tl ? " " : "", bo, bc);
-                if (m > 0 && (size_t)m < sizeof(t) - tl)
-                    tl += (size_t)m;
-                g_rs_w.hist[bo] = 0; /* the next walk clears it anyway */
-            }
-            F4L("rstat: the first kept walk - kick %#llx x %u, %u links, %llu words, %u draws in %u draw packets (%u "
-                "unsure), %u dispatches, %u calls, %u multi-CHAIN links, ends %s | opcodes (hex:count) %s\n",
-                (unsigned long long)k[i].addr, k[i].n, g_rs_w.links, (unsigned long long)g_rs_w.words, g_rs_w.draws,
-                g_rs_w.packets, g_rs_w.apx, g_rs_w.dispatches, g_rs_w.calls, g_rs_w.multi_chain,
-                g_rs_w.end == RS_END_ZERO      ? "at a CHAIN to 0"
-                : g_rs_w.end == RS_END_NOCHAIN ? "at a link without a CHAIN"
-                : g_rs_w.end == RS_END_LOOP    ? "at a link seen before"
-                                               : "at the next frame's first buffer",
-                t);
+            uint32_t bo = 256, bc = 0;
+            for (uint32_t op = 0; op < 256u; op++)
+                if (g_rs_w.hist[op] > bc)
+                    bo = op, bc = g_rs_w.hist[op];
+            if (bo == 256 || bc == 0)
+                break;
+            const int m = snprintf(t + tl, sizeof(t) - tl, "%s%02x:%u", tl ? " " : "", bo, bc);
+            if (m > 0 && (size_t)m < sizeof(t) - tl)
+                tl += (size_t)m;
+            g_rs_w.hist[bo] = 0; /* the next walk clears it anyway */
         }
+        F4L("rstat: the first kept walk - frame %llu flips back (%u kick(s), the last %#llx x %u), %u links, %llu words, "
+            "%u draws in %u draw packets (%u unsure), %llu primitives (%u of the draws guessed; VGT_PRIMITIVE_TYPE set %u "
+            "times, types seen %#x; instances set %u times; SET_BASE 1: %u, other %u; indirect arguments read %u, not "
+            "readable %u; uconfig tables %u, not readable %u), %u dispatches, %u calls, %u multi-CHAIN links, ends %s | "
+            "opcodes (hex:count) %s\n",
+            (unsigned long long)(fs - want), nk, (unsigned long long)last_a, last_n,
+            g_rs_w.links, (unsigned long long)g_rs_w.words, draws, packets, apx, (unsigned long long)prims, papx_draws,
+            g_rs_w.ptype_sets, g_rs_w.ptype_seen, g_rs_w.inst_sets, g_rs_w.base_sets, g_rs_w.base_other,
+            g_rs_w.args_reads, g_rs_w.args_fails, g_rs_w.tables_uc, g_rs_w.tables_fail, g_rs_w.dispatches,
+            g_rs_w.calls, g_rs_w.multi_chain,
+            g_rs_w.end == RS_END_ZERO      ? "at a CHAIN to 0"
+            : g_rs_w.end == RS_END_NOCHAIN ? "at a link without a CHAIN"
+            : g_rs_w.end == RS_END_LOOP    ? "at a link seen before"
+                                           : "at the next frame's first buffer",
+            t);
     }
     const uint64_t us = TSC_NS(g_rs_walk_t0, tsc()) / 1000ull;
     S.m_us += us;
@@ -376,6 +425,9 @@ static void rs_walk_once(uint64_t now_t)
         S.m_us_max = us;
     if (!any)
         return;
+    S.m_age_sum += fs - want;
+    S.m_age_n++;
+    S.m_kicks_walked += nk;
     if (kept_all)
     {
         S.m_kept++;
@@ -383,10 +435,12 @@ static void rs_walk_once(uint64_t now_t)
         const uint32_t j = S.nsamp % 3u;
         S.samp_draws[j] = draws;
         S.samp_apx[j] = packets ? (apx * 100u + packets / 2u) / packets : 0u;
+        S.samp_prims[j] = (uint32_t)prims;
+        S.samp_papx[j] = rs_papx_pct(papx_draws, draws);
         S.samp_t[j] = now_t;
         S.nsamp++;
     }
-    else if (g_rs_w.drop == RS_DROP_BUDGET)
+    else if (!raced && g_rs_w.drop == RS_DROP_BUDGET)
     {
         if (++S.cuts_in_row >= 3)
             S.next_walk_t = now_t + 5ull * g_tsc_hz; /* three cuts in a row: once every 5 s */
@@ -486,16 +540,22 @@ static void rs_minute_log(uint64_t now_t)
         return;
     const uint32_t w = S.m_walks ? S.m_walks : 1u;
     const uint64_t fk_n = g_rs_fk_n;
-    F4L("rstat: a minute - walks %u, kept %u (dropped: kick used again %u, short %u, cut by a limit %u, packets past "
-        "the end %u, not readable %u; no kick old enough %u, held back %u) | links avg %llu max %u, words avg %llu, us "
-        "avg %llu max %llu, calls avg %llu, dispatches avg %llu, multi-CHAIN links %llu | ends: CHAIN to 0 %u, no CHAIN "
-        "%u, loop %u, next frame %u | draws %s | kicks seen %llu (not kept: %llu too big or empty) | GPU: frames %u (E "
-        "in %u, X in %u, refused %llu, no room %llu%s), spans %u (out of order %u, over 200 ms %u), gpu %s gfg %s ms, "
-        "GPU-bound %u of %u | label after the hook's return, frames that waited: <1 ms %u, 1-2 %u, 2-4 %u, 4-8 %u, >=8 "
-        "%u | hook return -> next kick avg %llu us max %llu us (%llu)\n",
-        S.m_walks, S.m_kept, S.m_drop[RS_DROP_KICK], S.m_drop[RS_DROP_SHORT], S.m_drop[RS_DROP_BUDGET],
-        S.m_drop[RS_DROP_TRUNC], S.m_drop[RS_DROP_UNREADABLE], S.m_nokick, S.m_skipped,
-        (unsigned long long)(S.m_links / w), S.m_links_max, (unsigned long long)(S.m_words / w),
+    const uint32_t an = S.m_age_n ? S.m_age_n : 1u;
+    F4L("rstat: a minute - walks %u (frames %u, %llu kicks; the frame before the newest kick, %llu.%llu flips back "
+        "avg), kept %u (dropped: kick used again %u, short %u, cut by a limit %u, packets past the end %u, not readable "
+        "%u, a newer kick during the walk %u; no frame before the newest kick %u, held back %u) | links avg %llu max %u "
+        "(the UI-layer scan's frame: %u), words avg %llu, us avg %llu max %llu, calls avg %llu, dispatches avg %llu, "
+        "multi-CHAIN links %llu | ends: CHAIN to 0 %u, no CHAIN %u, loop %u, next frame %u | draws %s, prims %s | "
+        "PRIMS state a walk: VGT_PRIMITIVE_TYPE set %llu (types seen %#x), SET_BASE 1 %llu, indirect arguments %llu "
+        "(not readable %llu), uconfig tables %llu (not readable %llu) | kicks seen %llu (not kept: %llu too big or "
+        "empty) | GPU: frames %u (E in %u, X in %u, refused %llu, no room %llu%s), spans %u (out of order %u, over 200 "
+        "ms %u), gpu %s gfg %s ms, GPU-bound %u of %u | label after the hook's return, frames that waited: <1 ms %u, "
+        "1-2 %u, 2-4 %u, 4-8 %u, >=8 %u | hook return -> next kick avg %llu us max %llu us (%llu)\n",
+        S.m_walks, S.m_age_n, (unsigned long long)S.m_kicks_walked, (unsigned long long)(S.m_age_sum / an),
+        (unsigned long long)(S.m_age_sum * 10u / an % 10u), S.m_kept, S.m_drop[RS_DROP_KICK], S.m_drop[RS_DROP_SHORT],
+        S.m_drop[RS_DROP_BUDGET], S.m_drop[RS_DROP_TRUNC], S.m_drop[RS_DROP_UNREADABLE], S.m_drop[RS_DROP_RACED],
+        S.m_nokick, S.m_skipped, (unsigned long long)(S.m_links / w), S.m_links_max, g_uiauto_links,
+        (unsigned long long)(S.m_words / w),
         (unsigned long long)(S.m_us / w), (unsigned long long)S.m_us_max, (unsigned long long)(S.m_calls / w),
         (unsigned long long)(S.m_disp / w), (unsigned long long)S.m_multi, S.m_end[RS_END_ZERO], S.m_end[RS_END_NOCHAIN],
         S.m_end[RS_END_LOOP], S.m_end[RS_END_KICK],
@@ -508,7 +568,19 @@ static void rs_minute_log(uint64_t now_t)
                          S.samp_apx[(S.nsamp - 1u) % 3u]);
             return (const char *)d;
         }(),
-        (unsigned long long)g_rs_kicks, (unsigned long long)g_rs_kicks_big, S.m_frames, S.m_e, S.m_x,
+        [&] {
+            static char d[64];
+            if (S.nsamp == 0)
+                snprintf(d, sizeof(d), "none kept");
+            else
+                snprintf(d, sizeof(d), "last %u (guessed %u %%)", S.samp_prims[(S.nsamp - 1u) % 3u],
+                         S.samp_papx[(S.nsamp - 1u) % 3u]);
+            return (const char *)d;
+        }(),
+        (unsigned long long)(S.m_ptype_sets / w), S.m_ptype_seen, (unsigned long long)(S.m_base / w),
+        (unsigned long long)(S.m_args_reads / w), (unsigned long long)(S.m_args_fails / w),
+        (unsigned long long)(S.m_tables / w), (unsigned long long)(S.m_tables_fail / w), (unsigned long long)g_rs_kicks,
+        (unsigned long long)g_rs_kicks_big, S.m_frames, S.m_e, S.m_x,
         (unsigned long long)g_rs_ts_refused, (unsigned long long)g_rs_ts_noroom,
         __atomic_load_n(&g_rs_ts_off, __ATOMIC_ACQUIRE) ? ", timestamps OFF for the session" : "", S.m_spans, S.m_bad,
         S.m_long,
@@ -559,17 +631,32 @@ static void rstat_tick(char *out, size_t cap)
     }
     if (g_orig_submitdcb != 0)
     {
+        if (!S.said_hook && __atomic_load_n(&g_rs_kicks_seen, __ATOMIC_ACQUIRE))
+        {
+            S.said_hook = true;
+            F4L("rstat: SubmitDcb hook in, kicks coming (%llu so far) - DRAWS / PRIMS walk the frame before the newest "
+                "kick once a second\n",
+                (unsigned long long)g_rs_kicks);
+        }
         if (__atomic_load_n(&g_menu_open, __ATOMIC_ACQUIRE) || now_t < S.quiet_until_t || now_t < S.next_walk_t)
             S.m_skipped++;
         else
             rs_walk_once(now_t);
     }
-    uint32_t v[3], a[3], nv = 0;
+    if (!S.said_hook && !S.said_nokick && S.m_t0 != 0 && now_t - S.m_t0 > 60ull * g_tsc_hz)
+    {
+        S.said_nokick = true;
+        F4L("rstat: no kick in the first minute (SubmitDcb hook %s) - draws= prims= stay -\n",
+            g_orig_submitdcb ? "in, nothing through it" : "NOT in: its slot did not match (worker log)");
+    }
+    uint32_t v[3], a[3], pv[3], pa[3], nv = 0;
     for (uint32_t i = 0; i < 3u && i < S.nsamp; i++)
         if (now_t - S.samp_t[i] < 5ull * g_tsc_hz)
         {
             v[nv] = S.samp_draws[i];
             a[nv] = S.samp_apx[i];
+            pv[nv] = S.samp_prims[i];
+            pa[nv] = S.samp_papx[i];
             nv++;
         }
     if (nv != 0)
@@ -577,6 +664,9 @@ static void rstat_tick(char *out, size_t cap)
         K.draws_ok = true;
         K.draws = rs_median_u32(v, nv);
         K.dapx = rs_median_u32(a, nv);
+        K.papx = rs_median_u32(pa, nv);
+        K.prims = rs_median_u32(pv, nv);
+        K.prims_ok = K.papx <= 50u; /* design 4.1: more than half guessed -> prims=- */
     }
     /* GPU TIME */
     rs_gpu_tick();
