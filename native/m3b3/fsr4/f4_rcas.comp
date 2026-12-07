@@ -15,6 +15,15 @@
 // texel this kernel does not store (sharpness 0, a NaN) keeps the post kernel's value - never a hole.
 // The size comes from the UBO, never from gl_NumWorkGroups (it reads 0 on this driver: F1c). No shared memory.
 // Design: ps5-fsr4-lite/THIET-KE-F4L-SHARPNESS.md (Fable), section 9.1.
+//
+// F4u: the menu's Color & contrast row, in the same dispatch (design THIET-KE-F4U-COLOR.md, section 9.1). After RCAS -
+// or on the post kernel's picture when Sharpness is OFF - the colour is graded where it is still scene-linear, before
+// the game's post, tonemap and HUD: a contrast S-curve in stops around the scene's mean luminance (the exposure
+// state's texel 1, f4_exp.comp's smoothed mean - the grey the chain's own exposure aims at), whose gain falls back to
+// 0 far from the pivot (black stays black, a highlight moves by at most con * 0.75 stops), then a vibrance that
+// keeps the luminance, weighs muted colours more and fades out 3..6 stops above the pivot.
+// UBO byte 100 (the chain's kernels declare it as pad and never read it): bits 0..9 contrast x 1000, bits 10..20
+// vibrance x 1000, bit 31 the test split (left half graded only). 0 = no grade: this kernel is then F4l's, bit for bit.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform texture2D r_rcas_input;          // the chain's history: this frame's model colour
 layout(set = 0, binding = 1) uniform texture2D r_input_exposure;      // the exposure state, texel 0 (f4_exp.comp)
@@ -22,7 +31,7 @@ layout(set = 0, binding = 2, rgba16f) uniform image2D rw_rcas_output; // the gam
 layout(set = 0, binding = 3, std140) uniform MLSR_Optimized_Constants {
     vec2 inv_size; vec2 scale; vec2 inv_scale; vec2 jitter; vec2 mv_scale; vec2 tex_size; vec2 max_renderSize;
     vec2 fMotionVectorJitterCancellation; uint width; uint height; uint reset; uint width_lr; uint height_lr;
-    float preExposure; float previous_preExposure; uint rcas_enabled; float rcas_sharpness; float pad; };
+    float preExposure; float previous_preExposure; uint rcas_enabled; float rcas_sharpness; uint grade; };
 
 // ffxApproximateReciprocalMedium (ffx_core_gpu_common.h)
 float rcp_medium(float v)
@@ -37,13 +46,9 @@ vec3 load_in(ivec2 p, ivec2 hi)
         return vec3(0.0);
     return texelFetch(r_rcas_input, p, 0).rgb;
 }
-void main()
+// F4l's filter, unchanged: false = this texel keeps the post kernel's picture (a NaN)
+bool f4l_rcas(ivec2 p, out vec3 o)
 {
-    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-    if (p.x >= int(width) || p.y >= int(height))
-        return;
-    if (!(rcas_sharpness > 0.0)) // enableSharpening = (sharpness != 0): the post kernel's picture stays
-        return;
     const ivec2 hi = ivec2(int(width) - 1, int(height) - 1);
     //    b
     //  d e f
@@ -81,12 +86,66 @@ void main()
     const float rcpL = rcp_medium(4.0 * lobe + 1.0);
     const vec3 c = (lobe * b + lobe * d + lobe * h + lobe * f + e) * rcpL;
     if (any(isnan(c)) || any(isinf(c)))
-        return;
+        return false;
     // rcas.hlsl CurrFilter: RemoveMuLaw(c) / LoadExposureValue() - the post kernel's own conversion and clamp
     const float ie = texelFetch(r_input_exposure, ivec2(0), 0).r;
     const float exposureValue = (ie == 0.0 ? 1.0 : ie) / preExposure;
-    const vec3 o = max(exp2(c * (8.51788 * 1.4426950409)) - 1.0, vec3(0.0)) * (1.0 / (150.0 * exposureValue));
+    o = max(exp2(c * (8.51788 * 1.4426950409)) - 1.0, vec3(0.0)) * (1.0 / (150.0 * exposureValue));
     if (any(isnan(o)))
+        return false;
+    o = clamp(o, vec3(0.0), vec3(64000.0));
+    return true;
+}
+// F4u: scene-linear grade. c >= 0; sm = the scene's smoothed mean luminance (the pivot)
+vec3 f4u_grade(vec3 c, float sm, float con, float vib)
+{
+    c = max(c, vec3(0.0)); // the game's image holds small negatives (cap nat_taa: -0.023)
+    float L = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    if (!(L > 1e-6) || !(sm > 0.0) || isinf(sm) || isinf(L))
+        return c; // black, or no pivot yet: as it is
+    const float t = log2(L / sm);              // stops from the pivot
+    const float q = t * (t > 0.0 ? (1.0 / 1.5) : (1.0 / 2.5));
+    const float dt = con * t / (1.0 + q * q);   // slope 1 + con at the pivot, back to 0 far from it
+    const float g = exp2(dt);
+    c *= g;
+    L *= g;
+    const float mx = max(c.r, max(c.g, c.b)), mn = min(c.r, min(c.g, c.b));
+    const float sat = mx > 0.0 ? (mx - mn) / mx : 0.0;
+    const float hi = 1.0 - clamp((t + dt - 3.0) * (1.0 / 3.0), 0.0, 1.0);
+    return max(vec3(L) + (c - vec3(L)) * (1.0 + vib * (1.0 - sat) * hi), vec3(0.0));
+}
+void main()
+{
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(width) || p.y >= int(height))
         return;
-    imageStore(rw_rcas_output, p, vec4(clamp(o, vec3(0.0), vec3(64000.0)), imageLoad(rw_rcas_output, p).a));
+    const bool sharp = rcas_sharpness > 0.0; // enableSharpening = (sharpness != 0)
+    const bool tint = (grade & 0x1fffffu) != 0u && ((grade & 0x80000000u) == 0u || p.x * 2 < int(width));
+    if (!sharp && !tint) // the post kernel's picture stays
+        return;
+    const vec4 dst = imageLoad(rw_rcas_output, p); // the post kernel's picture (unsharpened), the game's alpha
+    vec3 o = dst.rgb;
+    bool have = false;
+    if (sharp)
+    {
+        vec3 r;
+        if (f4l_rcas(p, r))
+        {
+            o = r;
+            have = true;
+        }
+    }
+    if (tint)
+    {
+        const float sm = texelFetch(r_input_exposure, ivec2(1, 0), 0).r;
+        const vec3 g = f4u_grade(o, sm, float(grade & 1023u) * 0.001, float((grade >> 10) & 2047u) * 0.001);
+        if (!any(isnan(g)) && !any(isinf(g)))
+        {
+            o = g;
+            have = true;
+        }
+    }
+    if (!have)
+        return;
+    imageStore(rw_rcas_output, p, vec4(clamp(o, vec3(0.0), vec3(64000.0)), dst.a));
 }

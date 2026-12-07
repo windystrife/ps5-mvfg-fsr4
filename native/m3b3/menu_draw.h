@@ -321,6 +321,12 @@ static const char *const MD_RCAS_F4_HELP =
     "FSR4’s own RCAS, as in AMD’s SDK: sharpens the upscaled\npicture before the game’s post and tonemap. At once.";
 static const char *const MD_RCAS_F4_OFF_HELP =
     "Sharpens the FSR4 chains’ output only: pick FSR4-SOLIZ\nor FSR4 (Upscaling). GAME TAA is not sharpened here.";
+/* F4u: the Color & contrast row in FSR4 builds grades the colour in the same last dispatch (fsr4_f4.inc, scene-linear,
+ * before the game's post); the display grade (post_rcas.inc) is not built there. Greyed as Sharpness is */
+static const char *const MD_COLOR_F4_HELP =
+    "Vibrance & contrast on FSR4’s picture, before the\ngame’s post and tonemap. The HUD keeps its colours.";
+static const char *const MD_COLOR_F4_OFF_HELP =
+    "Grades the FSR4 chains’ output only: pick FSR4-SOLIZ\nor FSR4 (Upscaling). GAME TAA is not graded here.";
 #endif
 /* F4i: the Frame gen row's help - [its value][MOTION runs beside FSR4 this session] - and, while it runs, the Mode
  * row's names and help (one generated frame a real frame; none in 40 -> 120: two do not fit beside FSR4) */
@@ -487,6 +493,11 @@ static void md_page_set(int page, const int *ids, int n, const md_state &s)
         else if (id == IT_RCAS) /* F4l */
         {
             it.help = s.rcas_f4 ? MD_RCAS_F4_HELP : MD_RCAS_F4_OFF_HELP;
+            it.greyed = !s.rcas_f4;
+        }
+        else if (id == IT_COLOR) /* F4u: the same footing as Sharpness */
+        {
+            it.help = s.rcas_f4 ? MD_COLOR_F4_HELP : MD_COLOR_F4_OFF_HELP;
             it.greyed = !s.rcas_f4;
         }
 #endif

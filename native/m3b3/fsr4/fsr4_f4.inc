@@ -93,7 +93,7 @@
 #define F4_KMAX 14 /* a chain's kernels at the most: the student has 13, the teacher 14 (pre, 12 passes, post) */
 #define F4_NPIPE (F4_KMAX + 2) /* + the exposure kernel (F4f) + the RCAS kernel (F4l) */
 #define F4_PIPE_EXP F4_KMAX
-#define F4_PIPE_RCAS (F4_KMAX + 1) /* F4l: FSR4's own sharpening, the block's last dispatch while Sharpness is not OFF */
+#define F4_PIPE_RCAS (F4_KMAX + 1) /* F4l: FSR4's own sharpening + F4u's colour grade: the last dispatch while either row is on */
 #define F4_NOP1 0xffff1000u /* a one-word type-3 NOP */
 /* F4f: the game's own TAA is timed too - one more timestamp packet (the block's own, 8 words) goes into the game's
  * command buffer BEFORE its upscaler records (f4_apply_before), only while a chain is live and the insertion is proven
@@ -174,7 +174,7 @@ struct f4_slot
     int var;
     uint32_t build;
     void *ubo; /* this block's own 112-byte UBO, mapped */
-    bool rcas; /* F4l: the block ends with the RCAS dispatch */
+    bool rcas; /* F4l: the block ends with the RCAS dispatch (F4u: RCAS and / or the colour grade) */
     /* F4e, the render thread's own (the worker never touches them): the block it last inserted from this slot (0:
      * none), the reset word it wrote into the UBO for it, and which UBO that was */
     uint64_t rt_seq;
@@ -284,7 +284,43 @@ static inline int f4_sharp_now(void)
     const int v = f >= 0 ? f : __atomic_load_n(&g_f4_sharp, __ATOMIC_ACQUIRE);
     return v < 0 ? 0 : v > 3 ? 3 : v;
 }
-static volatile int g_f4_skiptaa = 0;   /* F4f: 1 the game's TAA dispatches are skipped under our block (the switch) */
+/* F4u: the menu's Color & contrast row (the /data/ps5-fg-color-subtle|vivid|cinema switches, f4_poll) grades the
+ * colour in the same last dispatch, after RCAS, on the game's TAA output while it is still scene-linear (before the
+ * game's post, tonemap and HUD). OFF / SUBTLE / VIVID / CINEMA = contrast 0 / 0.16 / 0.26 / 0.42 (an S-curve in stops
+ * around the exposure state's smoothed mean luminance, texel 1), vibrance 0 / 0.45 / 1.00 / 0.30 (design
+ * THIET-KE-F4U-COLOR.md). The levels go to the kernel in UBO byte 100 (f4_grade_word): bits 0..9 contrast x 1000,
+ * bits 10..20 vibrance x 1000, bit 31 the test split (/data/ps5-fg-color-split: the left half graded only).
+ * g_f4_color_force (F4k): -1 follows the menu, 0..3 forces that level for the comparison's shots. */
+static volatile int g_f4_color = 0;
+static volatile int g_f4_color_force = -1;
+static volatile int g_f4_color_split = 0;
+static const float k_f4_color_con[4] = {0.0f, 0.16f, 0.26f, 0.42f};
+static const float k_f4_color_vib[4] = {0.0f, 0.45f, 1.00f, 0.30f};
+static const char *const k_f4_color_name[4] = {"OFF", "SUBTLE", "VIVID", "CINEMA"};
+static inline int f4_color_now(void)
+{
+    const int f = __atomic_load_n(&g_f4_color_force, __ATOMIC_ACQUIRE);
+    const int v = f >= 0 ? f : __atomic_load_n(&g_f4_color, __ATOMIC_ACQUIRE);
+    return v < 0 ? 0 : v > 3 ? 3 : v;
+}
+/* the level's word without the split bit (also for the log) */
+static inline uint32_t f4_grade_level_word(int lv)
+{
+    if (lv <= 0 || lv > 3)
+        return 0u;
+    const uint32_t con = (uint32_t)(k_f4_color_con[lv] * 1000.0f + 0.5f);
+    const uint32_t vib = (uint32_t)(k_f4_color_vib[lv] * 1000.0f + 0.5f);
+    return (con > 1023u ? 1023u : con) | (vib > 2047u ? 2047u : vib) << 10;
+}
+/* the render thread's read: atomics and constants only (no wait, no log, no Vulkan) */
+static inline uint32_t f4_grade_word(void)
+{
+    const uint32_t w = f4_grade_level_word(f4_color_now());
+    if (w == 0u)
+        return 0u;
+    return w | (__atomic_load_n(&g_f4_color_split, __ATOMIC_ACQUIRE) ? 0x80000000u : 0u);
+}
+static volatile int g_f4_skiptaa = 0;  /* F4f: 1 the game's TAA dispatches are skipped under our block (the switch) */
 static volatile uint64_t g_f4_use = 1;  /* the next block the render thread takes (it alone writes this) */
 /* F4e: render threads between "may I insert" and "inserted" (f4_apply_after). The worker frees a chain only while
  * this is 0, read after it took g_f4_live_var away: a thread held up for longer than the drain's 200 ms between taking
@@ -311,6 +347,7 @@ static struct
      * the block went in but the TAA's words did not pass the list (nothing patched, the TAA ran) */
     volatile uint64_t skip_frames, skip_disp, skip_refused;
     volatile uint64_t rcas_blocks; /* F4l: blocks with the RCAS dispatch that went into the game's stream */
+    volatile uint64_t color_blocks; /* F4u: of those, blocks whose UBO carried a colour grade (byte 100 != 0) */
 } g_f4c;
 /* F4f: why SKIP did not patch, the first time (the render thread writes the fields, then `set`; said once) */
 static struct
@@ -866,8 +903,12 @@ static void f4_apply_after(uint64_t a, uint64_t b, bool inputs_ok, bool cut)
         /* F4l: byte 92 (rcas_enabled) stays 0 - the post kernel reads it and would store mu-law colour into the
          * game's image; byte 96 (rcas_sharpness) = s of the level now, read by f4_rcas.comp only (0: it stores
          * nothing, for a block built with RCAS just before the row went OFF) */
-        const float rs[3] = {0.0f, k_f4_sharp_s[f4_sharp_now()], 0.0f};
-        memcpy(u + 92, rs, 12);
+        const float rs[2] = {0.0f, k_f4_sharp_s[f4_sharp_now()]};
+        memcpy(u + 92, rs, 8);
+        /* F4u: byte 100 (the chain's kernels declare it pad and never read it) = the colour grade's word, read by
+         * f4_rcas.comp only; 0 (Color OFF) is the 4 bytes F4l wrote here */
+        const uint32_t gw = f4_grade_word();
+        memcpy(u + 100, &gw, 4);
         /* word 26: the exposure state's tag; word 27 (F4e): 0 the exposure moves smoothly, 1 in steps (f4_exp.comp;
          * both are past what the chain's kernels read) */
         const uint32_t tail[2] = {s->build, __atomic_load_n(&g_f4_expmode, __ATOMIC_ACQUIRE) ? 1u : 0u};
@@ -907,6 +948,8 @@ static void f4_apply_after(uint64_t a, uint64_t b, bool inputs_ok, bool cut)
             __atomic_store_n(&g_f4c.inserted, g_f4c.inserted + 1u, __ATOMIC_RELEASE);
             if (s->rcas)
                 __atomic_store_n(&g_f4c.rcas_blocks, g_f4c.rcas_blocks + 1u, __ATOMIC_RELEASE);
+            if (s->rcas && gw != 0u)
+                __atomic_store_n(&g_f4c.color_blocks, g_f4c.color_blocks + 1u, __ATOMIC_RELEASE);
             done = true;
             /* F4f: the TAA's own words were walked above (F4q: on every apply, before the block was taken) */
             const bool skip = __atomic_load_n(&g_f4_skiptaa, __ATOMIC_ACQUIRE) != 0;
@@ -1419,7 +1462,7 @@ static void f4_base_step(void)
         /* F4l: RCAS. Without it FSR4 runs as F4k and the Sharpness row does nothing this session */
         g_f4.rcas_ok = f4_pipeline(F4_PIPE_RCAS, "rcas", f4_spv_rcas, (uint32_t)(sizeof(f4_spv_rcas) / 4u), k_f4_rcas_b, 4);
         if (!g_f4.rcas_ok)
-            F4L("F4l: the RCAS kernel did not compile - Sharpness does nothing this session, FSR4 runs\n");
+            F4L("F4l: the RCAS kernel did not compile - Sharpness and Color do nothing this session, FSR4 runs\n");
     }
     if (!ok)
     {
@@ -1616,7 +1659,7 @@ static void f4_build_step(void)
         if ((g_f4.set_slot[i][3] = f4_set(F4_PIPE_RCAS, k_f4_rcas_b, 4, i)) == VK_NULL_HANDLE)
         {
             g_f4.rcas_ok = false;
-            F4L("F4l: the RCAS sets could not be made - Sharpness does nothing this session, FSR4 runs\n");
+            F4L("F4l: the RCAS sets could not be made - Sharpness and Color do nothing this session, FSR4 runs\n");
         }
     if (!ok)
     {
@@ -1698,8 +1741,9 @@ static bool f4_build_slot(uint64_t seq, const f4_key &K)
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     if (vkResetCommandBuffer(cmd, 0) != VK_SUCCESS || vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS)
         return false;
-    /* F4l: + the RCAS dispatch while the Sharpness row is not OFF (a block at OFF is F4k's, word for word) */
-    const bool rcas = g_f4.rcas_ok && f4_sharp_now() != 0;
+    /* F4l: + the last dispatch (F4u: RCAS and / or the colour grade) while the Sharpness or the Color row is not OFF
+     * (a block with both OFF is F4k's, word for word) */
+    const bool rcas = g_f4.rcas_ok && (f4_sharp_now() != 0 || f4_color_now() != 0);
     const int ndisp = V.nk + 1 + (rcas ? 1 : 0); /* F4f: one exposure dispatch; every dispatch ends with its barrier */
     for (int d = 0; d < ndisp; d++)
     {
@@ -1838,9 +1882,9 @@ static bool f4_build_slot(uint64_t seq, const f4_key &K)
     {
         g_f4.said_rcas = true;
         F4L("block %llu: %u words (%d dispatches, %u barriers), RCAS yes: %u x %u groups, reads the history %ux%u, "
-            "timestamp %s\n",
+            "timestamp %s (sharpness %s, color %s)\n",
             (unsigned long long)seq, s.words, ndisp, found + 1u, (K.ow + 7u) / 8u, (K.oh + 7u) / 8u, K.ow, K.oh,
-            q_rcas ? "in front of it" : "off");
+            q_rcas ? "in front of it" : "off", k_f4_sharp_name[f4_sharp_now()], k_f4_color_name[f4_color_now()]);
     }
     if (!g_f4.said_first)
     {
@@ -3365,7 +3409,7 @@ static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
         if (fd >= 0)
             close(fd);
     }
-    F4L("F4b (FSR4 fork) F4i F4j F4k F4l F4m: module start; student weights: %s; teacher: %s\n", F4_WEIGHTS, F4_TEACHER);
+    F4L("F4b (FSR4 fork) F4i F4j F4k F4l F4m F4u: module start; student weights: %s; teacher: %s\n", F4_WEIGHTS, F4_TEACHER);
 #if G6_FSR4_FG
     /* F4i: Frame gen asked at launch - FSR4 keeps its 1440p-output pairs only and the Output row stays at 1440P, so
      * that memory goes to MOTION (f4fg_build, after the reservation) */
@@ -3597,6 +3641,43 @@ static void f4_poll(void)
                          : "no FSR4 chain is live (GAME TAA / OFF): nothing is sharpened in this build");
             sh_said = sh;
             force_said = force;
+        }
+    }
+    {
+        /* F4u: the Color & contrast row's switches (the same ones the display grade of the plain builds reads) and
+         * the test split (no menu row) */
+        const int co = sw_on("/data/ps5-fg-color-cinema") ? 3 : sw_on("/data/ps5-fg-color-vivid") ? 2
+                     : sw_on("/data/ps5-fg-color-subtle") ? 1 : 0;
+        const int split = sw_on("/data/ps5-fg-color-split") ? 1 : 0;
+        static int co_said = -1, cforce_said = -2, split_said = -1;
+        const int force = __atomic_load_n(&g_f4_color_force, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&g_f4_color, co, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_f4_color_split, split, __ATOMIC_RELEASE);
+        if (co != co_said || force != cforce_said || split != split_said)
+        {
+            const int now = f4_color_now();
+            const bool live = __atomic_load_n(&g_f4_live_var, __ATOMIC_ACQUIRE) >= 0;
+            const uint32_t w = f4_grade_word();
+            if (co_said < 0)
+                F4L("F4u: Color & contrast is graded in the FSR4 block (its last dispatch, after RCAS, on scene-linear "
+                    "colour before the game's post): OFF / SUBTLE / VIVID / CINEMA = contrast 0 / 0.16 / 0.26 / 0.42, "
+                    "vibrance 0 / 0.45 / 1.00 / 0.30; pivot: the exposure state's mean luminance; no memory of its own; "
+                    "now %s%s\n",
+                    k_f4_color_name[now], split ? " (TEST split: left half only)" : "");
+            else
+            {
+                char forced[48] = "";
+                if (force >= 0)
+                    snprintf(forced, sizeof forced, "; forced %s by the comparison capture", k_f4_color_name[now]);
+                F4L("F4u: Color %s -> %s (contrast %.2f, vibrance %.2f, UBO byte 100 = 0x%08x)%s%s - %s\n",
+                    k_f4_color_name[co_said < 0 ? 0 : co_said], k_f4_color_name[co], (double)k_f4_color_con[now],
+                    (double)k_f4_color_vib[now], w, forced, split ? "; TEST split: left half only" : "",
+                    live ? "in the blocks built from now on"
+                         : "no FSR4 chain is live (GAME TAA / OFF): nothing is graded in this build");
+            }
+            co_said = co;
+            cforce_said = force;
+            split_said = split;
         }
     }
     /* F4j: after each game reset the live path asked for (a new render / output): the kernel's memory and the sizes
@@ -4293,6 +4374,22 @@ static void *f4_status_thread(void *)
                 rc_n ? rc_sum / rc_n : 0.0, rc_n, rc_n ? ch_sum / rc_n : 0.0);
             w_rcas = rb;
             w_ins = ins;
+        }
+        {
+            /* F4u: the colour grade, what reached the GPU and what the last dispatch (RCAS and / or the grade) costs */
+            static uint64_t w_col = 0, w_ins2 = 0;
+            const uint64_t cb = __atomic_load_n(&g_f4c.color_blocks, __ATOMIC_ACQUIRE);
+            const int now = f4_color_now();
+            F4L("15 s color: %s (contrast %.2f, vibrance %.2f)%s%s | sharpness %s | blocks with the grade inserted %llu "
+                "of %llu | last dispatch (RCAS and / or grade) on the GPU %s%.2f ms min %.2f ms avg (%d blocks) | UBO "
+                "byte 100 = 0x%08x\n",
+                k_f4_color_name[now], (double)k_f4_color_con[now], (double)k_f4_color_vib[now],
+                __atomic_load_n(&g_f4_color_force, __ATOMIC_ACQUIRE) >= 0 ? " forced (comparison)" : "",
+                __atomic_load_n(&g_f4_color_split, __ATOMIC_ACQUIRE) ? " split test" : "",
+                k_f4_sharp_name[f4_sharp_now()], (unsigned long long)(cb - w_col), (unsigned long long)(ins - w_ins2),
+                rc_n ? "" : "(no stamps) ", rc_n ? rc_min : 0.0, rc_n ? rc_sum / rc_n : 0.0, rc_n, f4_grade_word());
+            w_col = cb;
+            w_ins2 = ins;
         }
         /* F4f: the game's TAA in GPU time, a line of its own. Both timestamps are written when the GPU's pipe reaches
          * them: "TAA" is what ran between the upscaler's first command and the block's head; if the TAA's compute

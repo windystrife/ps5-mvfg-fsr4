@@ -437,6 +437,17 @@ static void post_rcas_poll(void)
     const int color = sw_on("/data/ps5-fg-color-cinema") ? 3
                     : sw_on("/data/ps5-fg-color-vivid") ? 2
                     : sw_on("/data/ps5-fg-color-subtle") ? 1 : 0;
+#if G6_FSR4_F4
+    /* F4u: an FSR4 build never builds this display pass (its 4K pictures do not fit beside FSR4): Sharpness (F4l) and
+     * Color (F4u) run inside the FSR4 block instead - said once, so the log does not read as a failure */
+    if ((rcas || color) && !g_post_tried)
+    {
+        g_post_tried = true;
+        flog("/data/ps5-framegen-logs/ps5-worker.txt",
+             "post: FSR4 build - Sharpness and Color run inside the FSR4 block (ps5-fsr4-f4.txt: F4l, F4u), not here\n");
+    }
+    (void)post_rcas_init; /* kept (it refuses an FSR4 build itself), not called */
+#else
     if ((rcas || color) && !g_post_tried && g_post_dev != VK_NULL_HANDLE)
     {
         g_post_tried = true;
@@ -445,6 +456,7 @@ static void post_rcas_poll(void)
         post_rcas_init(g_post_dev, g_post_alloc);
         lsfg_heap_scope(-1);
     }
+#endif
 #if G6_FSR3
     /* FSR3's resolve sets over the pictures: once both are built, whichever came first (3-picture mode only) */
     static bool fsr3_tried = false;
@@ -476,7 +488,10 @@ static void post_rcas_poll(void)
         g_post_rcas = rcas;
         g_post_color = color;
         flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: post RCAS %s, color %s%s\n",
-             kRcasNames[rcas], kColorNames[color], g_post_ready ? "" : " (post_rcas unavailable)");
+             kRcasNames[rcas], kColorNames[color],
+             g_post_ready ? ""
+                          : G6_FSR4_F4 ? " (FSR4 build: in the FSR4 block while an FSR4 upscaler is live)"
+                                       : " (post_rcas unavailable)");
     }
 }
 

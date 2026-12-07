@@ -198,6 +198,8 @@ int main(int argc, char **argv)
 #if G6_FSR4_F4
     check("sharpness fsr4", 0, MD_RCAS_F4_HELP); /* F4l */
     check("sharpness greyed", 0, MD_RCAS_F4_OFF_HELP);
+    check("color fsr4", 0, MD_COLOR_F4_HELP); /* F4u */
+    check("color greyed", 0, MD_COLOR_F4_OFF_HELP);
     for (int i = 0; i < F4S_MS_COUNT; i++) /* F4s step 4: the Generator row beside FSR4 */
         check("generator fsr3 f4", i, MD_GEN_F4_FSR3_HELP[i]);
     check("generator motion f4", 0, MD_GEN_F4_MOTION_HELP);

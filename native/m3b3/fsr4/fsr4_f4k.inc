@@ -48,7 +48,7 @@
 #define F4K_FG_DELAY_FRAMES 90u /* the frame gen set: time to start moving the camera */
 #define F4K_FG_TIMEOUT_S 30ull
 #define F4K_SWITCH_TIMEOUT_4K_S 40ull /* s8.84: at Output 4K */
-#define F4K_BUILD "s8.85"
+#define F4K_BUILD "s8.101" /* F4u: + the Color sweep (color= on every image line) */
 #define F4R_KIT_GO "/data/ps5-fg-f4r-kit-go" /* s8.85: the render-switch set, as the menu row */
 #define F4R_RESET_TIMEOUT_S 40ull           /* s8.85: a same-size reset asked and run */
 
@@ -76,6 +76,11 @@ static struct
      * sharp_lv[step] = 1..3 on them (0: Sharpness OFF), sweep_base_img = the OFF shot they are set against */
     int again_step, sharp_step, again_img, sharp_user;
     int sharp_lv[F4K_MAX_STEPS], sweep_base_img;
+    /* F4u: the Color sweep - right after the Sharpness sweep, three more shots of the same pick at SUBTLE, VIVID,
+     * CINEMA (Sharpness OFF), set against the same OFF shot: color_step = the first of them (-1: none),
+     * color_lv[step] = 1..3 on them (0: Color OFF); color_user = the player's Color level at the press */
+    int color_step, color_user;
+    int color_lv[F4K_MAX_STEPS];
     /* s8.83: the multi-render set - rsz[step] the render (MD_RENDER_VALS' index; -1: the single-render set, the render
      * left alone); saved_rsz the player's g_render_size at the press, saved_eff the render it runs at (never above the
      * launch render, ltop); bad_rsz a render whose switch failed (its group is dropped); want_* the step's render size,
@@ -288,7 +293,16 @@ static void f4k_add(int u, int r, int lv)
     g_f4k.picks[g_f4k.npicks] = u;
     g_f4k.rsz[g_f4k.npicks] = r;
     g_f4k.sharp_lv[g_f4k.npicks] = lv;
+    g_f4k.color_lv[g_f4k.npicks] = 0;
     g_f4k.npicks++;
+}
+/* F4u: a shot of the Color sweep (Sharpness OFF) */
+static void f4k_add_color(int u, int r, int clv)
+{
+    if (g_f4k.npicks >= F4K_MAX_STEPS)
+        return;
+    f4k_add(u, r, 0);
+    g_f4k.color_lv[g_f4k.npicks - 1] = clv;
 }
 /* s8.85 (F4r): a step of the render-switch set - the motion factor it is shot at, a same-size reset before it */
 static void f4k_add_rs(int u, int r, int mvk, bool rs)
@@ -307,6 +321,13 @@ static void f4k_add_shot(int u, int r, int sweep_u, int sweep_r)
         g_f4k.sharp_step = g_f4k.npicks;
         for (int lv = 1; lv <= 3; lv++)
             f4k_add(u, r, lv);
+        /* F4u: then the Color sweep of the same pick (the same kernel: only with the Sharpness sweep) */
+        if (g_f4k.color_step < 0 && g_f4k.npicks + 4 <= F4K_MAX_STEPS)
+        {
+            g_f4k.color_step = g_f4k.npicks;
+            for (int clv = 1; clv <= 3; clv++)
+                f4k_add_color(u, r, clv);
+        }
     }
 }
 static bool f4k_stage_alloc(void)
@@ -403,7 +424,7 @@ static bool f4k_open_set(bool fg)
     f4k_mf("f4k=1 build=%s stamp=%s set=%s hdr=%d w=%u h=%u alloc_h=%u bytes=%llu tile=64KB_R_X settle=%u%s",
            F4K_BUILD, g_f4k.stamp, fg ? "fg" : "upscalers", __atomic_load_n(&g_fg_hdr, __ATOMIC_ACQUIRE) ? 1 : 0,
            std4k ? 3840u : 0u, std4k ? 2160u : 0u, std4k ? 2176u : 0u, (unsigned long long)g_buf_bytes,
-           F4K_CHECK_FRAMES * F4K_SETTLE_CHECKS, fg ? "" : " sharp_forced=1");
+           F4K_CHECK_FRAMES * F4K_SETTLE_CHECKS, fg ? "" : " sharp_forced=1 color_forced=1");
     return true;
 }
 static void f4k_refuse(int which, const char *why)
@@ -476,6 +497,7 @@ static void f4k_fg_release(void)
 static void f4k_finish(const char *how)
 {
     __atomic_store_n(&g_f4_sharp_force, -1, __ATOMIC_RELEASE); /* F4l: the player's Sharpness again */
+    __atomic_store_n(&g_f4_color_force, -1, __ATOMIC_RELEASE); /* F4u: the player's Color again */
     __atomic_store_n(&g_f4r_mvk_force, F4R_MVK_NONE, __ATOMIC_RELEASE); /* s8.85: the motion factor as before */
     f4k_fg_release();
     const unsigned long long s = (unsigned long long)(TSC_NS(g_f4k.t0, tsc()) / 1000000000ull);
@@ -509,6 +531,7 @@ static void f4k_next_step(void)
         const int pick = g_f4k.picks[g_f4k.step];
         const bool again = g_f4k.step == g_f4k.again_step;
         const int lvl = g_f4k.sharp_lv[g_f4k.step];
+        const int clv = g_f4k.color_lv[g_f4k.step];
         const int r = g_f4k.rsz[g_f4k.step];
         if (r >= 0 && !again && r == g_f4k.bad_rsz)
         {
@@ -546,10 +569,29 @@ static void f4k_next_step(void)
                 continue;
             }
             __atomic_store_n(&g_f4_sharp_force, lvl, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_f4_color_force, 0, __ATOMIC_RELEASE);
             F4L("F4k: Sharpness %s for one more shot of %s (sweep %d/3)\n", k_f4_sharp_name[lvl], f4k_ups_key(pick), lvl);
         }
+        else if (clv > 0)
+        {
+            /* F4u: the Color sweep - the same pick at SUBTLE / VIVID / CINEMA, Sharpness OFF (only the UBO's byte 100
+             * and the block's last dispatch change), set against the same OFF shot as the Sharpness sweep */
+            if (g_f4k.sweep_base_img < 0)
+            {
+                F4L("F4k: %s at Color %s skipped - its shot at Color OFF is missing\n", f4k_ups_key(pick),
+                    k_f4_color_name[clv]);
+                continue;
+            }
+            __atomic_store_n(&g_f4_sharp_force, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_f4_color_force, clv, __ATOMIC_RELEASE);
+            F4L("F4k: Color %s for one more shot of %s (colour sweep %d/3)\n", k_f4_color_name[clv], f4k_ups_key(pick),
+                clv);
+        }
         else
+        {
             __atomic_store_n(&g_f4_sharp_force, 0, __ATOMIC_RELEASE); /* the upscaler shots: OFF, as F4l */
+            __atomic_store_n(&g_f4_color_force, 0, __ATOMIC_RELEASE); /* F4u: and Color OFF (GAME TAA has none) */
+        }
         /* a chain for the pair running now (known only while a live pick runs: OFF at a post = render launch is
          * below the post chain FSR4 needs - the GAME TAA step before raises it); s8.83: for the step's render */
         if (pick == UPS_FSR4 || pick == UPS_FSR4FULL)
@@ -669,10 +711,13 @@ static void f4k_arm(bool rswitch)
      * whole set, and the player's pick comes back) */
     g_f4k.sharp_user = __atomic_load_n(&g_f4_sharp, __ATOMIC_ACQUIRE) & 3;
     g_f4k.sharp_step = -1;
+    g_f4k.color_user = __atomic_load_n(&g_f4_color, __ATOMIC_ACQUIRE) & 3;
+    g_f4k.color_step = -1;
     g_f4k.again_img = -1;
     g_f4k.sweep_base_img = -1;
     for (int i = 0; i < F4K_MAX_STEPS; i++)
-        g_f4k.sharp_lv[i] = 0, g_f4k.rsz[i] = -1, g_f4k.mvk[i] = F4R_MVK_NONE, g_f4k.rs_before[i] = false;
+        g_f4k.sharp_lv[i] = 0, g_f4k.color_lv[i] = 0, g_f4k.rsz[i] = -1, g_f4k.mvk[i] = F4R_MVK_NONE,
+        g_f4k.rs_before[i] = false;
     const int sweep = !g_f4.rcas_ok ? -1 : (saved == UPS_FSR4 || saved == UPS_FSR4FULL) ? saved : UPS_FSR4;
     static const int k_order[3] = {UPS_TAA, UPS_FSR4, UPS_FSR4FULL};
     /* s8.83: the multi-render set needs the Render row (a 1440p or 1080p launch) and Output 1440P (720 -> 2160 is
@@ -786,9 +831,13 @@ static void f4k_arm(bool rswitch)
            !g_f4k.multi ? "-" : nl ? native : "none", cl ? nochain : "-", f4k_ups_key(saved), sz[1],
            g_f4k.fg_held ? "held" : "off", g_f4k.stage_kind == 1 ? "blocks" : "new");
     __atomic_store_n(&g_f4_sharp_force, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_f4_color_force, 0, __ATOMIC_RELEASE);
     F4L("F4k: Sharpness forced OFF for the upscaler shots (yours: %s)%s%s\n", k_f4_sharp_name[g_f4k.sharp_user],
         g_f4k.sharp_step >= 0 ? "; then LOW, MED, HIGH of " : "; no Sharpness sweep (RCAS not ready)",
         g_f4k.sharp_step >= 0 ? f4k_ups_key(sweep) : "");
+    F4L("F4k: Color forced OFF for the upscaler shots (yours: %s)%s%s\n", k_f4_color_name[g_f4k.color_user],
+        g_f4k.color_step >= 0 ? "; then SUBTLE, VIVID, CINEMA of " : "; no Color sweep (RCAS not ready or no room)",
+        g_f4k.color_step >= 0 ? f4k_ups_key(sweep) : "");
     g_f4k.step = -1;
     g_f4k.nimg = 0;
     g_f4k.nfail = 0;
@@ -813,9 +862,13 @@ static void f4k_arm(bool rswitch)
             const size_t l = strlen(rt);
             snprintf(rt + l, sizeof(rt) - l, "@k%d", g_f4k.mvk[i]);
         }
-        f4_cat(list, sizeof(list), &ln, "%s%s%s%s%s", i ? ", " : "", g_f4k.rs_before[i] ? "reset+" : "",
+        f4_cat(list, sizeof(list), &ln, "%s%s%s%s%s%s", i ? ", " : "", g_f4k.rs_before[i] ? "reset+" : "",
                f4k_ups_key(g_f4k.picks[i]), rt,
-               g_f4k.sharp_lv[i] == 1 ? "@low" : g_f4k.sharp_lv[i] == 2 ? "@med" : g_f4k.sharp_lv[i] == 3 ? "@high" : "");
+               g_f4k.sharp_lv[i] == 1 ? "@low" : g_f4k.sharp_lv[i] == 2 ? "@med" : g_f4k.sharp_lv[i] == 3 ? "@high" : "",
+               g_f4k.color_lv[i] == 1   ? "@subtle"
+               : g_f4k.color_lv[i] == 2 ? "@vivid"
+               : g_f4k.color_lv[i] == 3 ? "@cinema"
+                                        : "");
     }
     F4L("F4k: armed - picks to shoot: %s (the first and the last are yours); render %ux%u -> %ux%u; staging %llu "
         "bytes; folder %s; %s\n",
@@ -1094,11 +1147,15 @@ static void f4k_tick(void)
         const int lv = __atomic_load_n(&g_f4_live_var, __ATOMIC_ACQUIRE);
         const bool again = g_f4k.step == g_f4k.again_step;
         const int slv = g_f4k.sharp_lv[g_f4k.step];
-        const bool sharp = slv > 0;
+        const int clv = g_f4k.color_lv[g_f4k.step];
+        const bool sharp = slv > 0, colour = clv > 0;
         const char *const sfx = again      ? "-again"
                                 : slv == 1 ? "-sharp-low"
                                 : slv == 2 ? "-sharp-med"
                                 : slv == 3 ? "-sharp-high"
+                                : clv == 1 ? "-color-subtle"
+                                : clv == 2 ? "-color-vivid"
+                                : clv == 3 ? "-color-cinema"
                                            : "";
         const int img = g_f4k.nimg;
         /* s8.83: NN-<ups>-<rh>[-sharp-<lv>|-again].raw in the multi-render set (OFF: the launch render) */
@@ -1117,11 +1174,13 @@ static void f4k_tick(void)
                 snprintf(rht + rl, sizeof(rht) - rl, "-rs%d", g_f4k.rs_done);
         }
         snprintf(g_f4k.file, sizeof(g_f4k.file), "%s/%02d-%s%s%s.raw", g_f4k.dir, img, f4k_ups_key(pick), rht, sfx);
-        char again_of[192] = "";
+        char again_of[288] = "";
         if (again && g_f4k.first_img >= 0)
             snprintf(again_of, sizeof(again_of), " again_of=%02d", g_f4k.first_img);
         else if (sharp && g_f4k.sweep_base_img >= 0)
             snprintf(again_of, sizeof(again_of), " sharp_of=%02d", g_f4k.sweep_base_img);
+        else if (colour && g_f4k.sweep_base_img >= 0)
+            snprintf(again_of, sizeof(again_of), " color_of=%02d", g_f4k.sweep_base_img);
         /* F4l: the Sharpness this shot was taken at (only FSR4 picks have it), the player's, RCAS's GPU time */
         const int shn = (pick == UPS_FSR4 || pick == UPS_FSR4FULL) && g_f4.rcas_ok ? f4_sharp_now() : 0;
         const size_t aol = strlen(again_of);
@@ -1129,6 +1188,14 @@ static void f4k_tick(void)
                  shn == 0 ? "off" : shn == 1 ? "low" : shn == 2 ? "med" : "high", (double)k_f4_sharp_s[shn],
                  g_f4k.sharp_user == 0 ? "off" : g_f4k.sharp_user == 1 ? "low" : g_f4k.sharp_user == 2 ? "med" : "high",
                  shn ? rms : -1.0);
+        {
+            /* F4u: the Color this shot was taken at (only FSR4 picks have it) and the player's */
+            static const char *const cn[4] = {"off", "subtle", "vivid", "cinema"};
+            const int con = (pick == UPS_FSR4 || pick == UPS_FSR4FULL) && g_f4.rcas_ok ? f4_color_now() : 0;
+            const size_t lc = strlen(again_of);
+            snprintf(again_of + lc, sizeof(again_of) - lc, " color=%s color_user=%s grade=0x%08x", cn[con & 3],
+                     cn[g_f4k.color_user & 3], con ? f4_grade_word() : 0u);
+        }
         if (rh_shot)
         {
             const size_t l2 = strlen(again_of);
