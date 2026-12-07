@@ -2,8 +2,9 @@
   <img src="docs/social-preview.png" alt="ps5-mvfg: frame generation for PS5 and PS5 Pro, 30 → 60 and 40 → 120 fps, with an in-game menu" width="100%">
 </p>
 
-> **This fork (`fsr4`, by [windystrife](https://github.com/windystrife))** adds the FSR4 upscalers (FSR4-SOLIZ,
-> FSR4), the launch render profiles PERF 1080P / 720P and MOTION frame generation beside FSR4. It is built on
+> **This fork (`fsr4`, by [windystrife](https://github.com/windystrife))** adds **FSR4 upscaling**: **FSR4-SOLIZ LITE**,
+> a lighter FSR4 model trained by windystrife for the base PS5, and the full **FSR 4.1.2**, both fitted into what
+> ps5-mvfg already has - see [FSR4 in this fork](#fsr4-in-this-fork) below. It is built on
 > **[ps5-mvfg](https://github.com/Swordpdf/ps5-mvfg) by [Swordpdf](https://github.com/Swordpdf)** (GPL-3.0): the
 > payload, the motion-vector frame generation, the in-game menu (its F4 builds' footer reads "MENU BY WINDYSTRIFE" at
 > the owner's wish - the menu's design and code are Swordpdf's) and everything below, with its contributors' work.
@@ -34,6 +35,49 @@ under the GPL-3.0.
 | ⚙ **Game patches built in** | Frame rate and 120 Hz output, motion blur off, skip intro logos, the story-mode seasons or dynamic weather, field of view and the close-game fix, plus your own PS Patch System XML patches. No PS Patch System needed. |
 | ★ **One file, any firmware** | One ELF for PS5 and PS5 Pro. A resident auto-launcher arms every launch, and a firmware without its own row runs the generic recipe. |
 | ▤ **Stats overlay** | Real and total fps, CPU and GPU temperature, CPU use, GPU clock, fan and APU power. |
+
+## FSR4 in this fork
+
+The fork adds one thing, **FSR4 upscaling**, in place of the game's own TAA pass (the game's TAA dispatches are skipped
+while it runs). Everything else ps5-mvfg has stays, and was fitted to run with it. Measured on a **base PS5** (GTA VI
+01.002.003, HDR, render 1920x1080 → output 2560x1440 unless noted), December 2026.
+
+<p align="center"><img src="docs/readme/fsr4/fsr4-vs-taa.jpg" alt="GTA VI on a base PS5, same scene and camera: the game's own TAA 1080p to 1440p on the left, FSR4-SOLIZ LITE 1080p to 1440p on the right" width="100%"></p>
+
+| Upscaler (Upscaling > Upscaler) | What it is | Cost on the GPU (base PS5) |
+|---|---|---|
+| ✦ **FSR4-SOLIZ LITE** | A lighter FSR4 model **trained by windystrife** for the base PS5's GPU time and memory: 1080p → 1440p (Quality), 720p → 1440p (Performance), or native AA at 1440p. | ~2.1–2.5 ms a frame |
+| ✦ **FSR 4.1.2** | The full-size FSR4 model, for the sharpest picture when there is GPU time to spare. Built when picked, inside the same memory. | ~4.0–4.5 ms a frame |
+
+**Sharper than the game's TAA, foliage most of all.** Same still frame, both 1080p → 1440p, Sharpness off on every shot:
+FSR4-SOLIZ LITE keeps up to **1.31x** the edge detail of GAME TAA in the leaves, about 1.1x over the whole picture, and
+is sharper in 83–88 % of the busy tiles.
+
+<p align="center"><img src="docs/readme/fsr4/leaves-detail-1.jpg" alt="Zoomed windows of leaves against the sky, a palm, wires and a yard: GAME TAA, FSR4-SOLIZ LITE (detail x1.31, x1.18, x1.14, x1.08 vs GAME TAA) and FSR 4.1.2, all 1080p to 1440p, Sharpness off" width="100%"></p>
+
+<p align="center"><img src="docs/readme/fsr4/leaves-detail-2.jpg" alt="Zoomed windows of leaves on a roof edge, branches against the sky, a deck and a fence: GAME TAA, FSR4-SOLIZ LITE and FSR 4.1.2, all 1080p to 1440p, Sharpness off" width="100%"></p>
+
+<p align="center"><img src="docs/readme/fsr4/zoom-upscalers.jpg" alt="Zoomed crops of signs, wires and a fence: GAME TAA, FSR4-SOLIZ LITE and FSR 4.1.2, all 1080p to 1440p, Sharpness off" width="88%"></p>
+
+### Fitted into what ps5-mvfg already has
+
+- **Upscaling page:** FSR4-SOLIZ and FSR 4.1.2 sit in the Upscaler row; Output 1440P / 4K and Render 1440p / 1080p /
+  720p change live, and the launch profiles PERF 1080P / PERF 720P start the game at that render.
+- **Frame generation:** MOTION or FSR3 runs beside FSR4, one generated frame after each real one in **UNLOCK FG 120HZ**
+  or **30→60** (FSR3 block ~1.9–2.4 ms). 40 LOCK 120HZ makes no generated frames in FSR4 builds: two do not fit beside
+  FSR4 in the base PS5's memory.
+- **Sharpness and Color & contrast** run as the last step of the FSR4 pass, before the game's post and tonemap, so the
+  HUD keeps its colours: RCAS 0.30 ms, colour +0.05 ms on top.
+- **Capture rows** on the Upscaling page (*Capture comparison*, *render-switch test*, *frame gen set*) save the shown
+  pictures to `/data/ps5-fg-compare/` for comparisons like the ones on this page.
+
+Memory on a base PS5 is the hard limit: FSR4 holds one 286 MiB reservation for both models, MOTION's pool is 178 MiB, and
+the game keeps at least 80 MiB free. All of it is checked at launch; when something would not fit, the FSR4 log says why
+and that feature stays off.
+
+<p align="center"><img src="docs/readme/fsr4/menu-upscaling.jpg" alt="The in-game menu's Upscaling page over gameplay: Upscaler FSR4-SOLIZ, Output 1440P, Render resolution 1080P, Texture detail AUTO, and the three capture rows" width="88%"></p>
+
+**Coming next:** Lossless Scaling (LSFG) beside FSR4.
 
 ## How it works
 
