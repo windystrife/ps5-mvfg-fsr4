@@ -1921,12 +1921,16 @@ static void *menu_thread(void *arg)
     return nullptr;
 }
 
+/* the layers blended into the frame menu_frame_copy last copied: bit 0 the menu, bit 1 the stats overlay, bit 2 the
+ * banner (F4v's manifest: what its screenshot really holds - none on a frame whose picture was not ready yet) */
+static uint32_t g_menu_last_layers = 0;
 /* the present thread (show()): the frame into our display buffer - with the menu and / or the stats overlay
  * blended in */
 static void menu_frame_copy(void *dst, const void *src, size_t bytes, bool gpu_src)
 {
     if (bytes != MENU_FRAME_BYTES)
     {
+        g_menu_last_layers = 0;
         frame_copy(dst, src, bytes, gpu_src);
         return;
     }
@@ -1934,13 +1938,17 @@ static void menu_frame_copy(void *dst, const void *src, size_t bytes, bool gpu_s
     const bool hdr = menu_hdr_now();
     md_layer ly[3];
     int n = 0;
+    uint32_t layers = 0;
     bool menu_claimed = false, stats_claimed = false, banner_claimed = false;
     if (g_menu_open)
     {
         const int f = pic_claim(g_mpic);
         menu_claimed = true;
         if (f >= 0 && g_mpic.hdr[f] == hdr)
+        {
             ly[n++] = md_layer{MD_TX0, MD_TY0, MD_TW, MD_TH, g_mpic.col[f], g_mpic.alpha[f], hdr};
+            layers |= 1u;
+        }
     }
     const bool stats_on = menu_stats_on();
     if (stats_on)
@@ -1948,15 +1956,22 @@ static void menu_frame_copy(void *dst, const void *src, size_t bytes, bool gpu_s
         const int f = pic_claim(g_spic);
         stats_claimed = true;
         if (f >= 0 && g_spic.hdr[f] == hdr)
+        {
             ly[n++] = md_layer{MS_TX0, MS_TY0, MS_TW, MS_TH, g_spic.col[f], g_spic.alpha[f], hdr};
+            layers |= 2u;
+        }
     }
     if (menu_note_on()) /* the banner: top right (the stats overlay keeps the top left) */
     {
         const int f = pic_claim(g_bpic);
         banner_claimed = true;
         if (f >= 0 && g_bpic.hdr[f] == hdr)
+        {
             ly[n++] = md_layer{MS_BTX0, MS_TY0, MS_TW, MS_TH, g_bpic.col[f], g_bpic.alpha[f], hdr};
+            layers |= 4u;
+        }
     }
+    g_menu_last_layers = layers;
     if (!n)
         frame_copy(dst, src, bytes, gpu_src); /* nothing to blend (yet): the next frame has it */
     else

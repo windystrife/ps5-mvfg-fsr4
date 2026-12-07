@@ -3810,6 +3810,9 @@ static void f4_tick(void)
     case F4P_NONE:
         if (want < 0 || !have)
             break;
+        if (f4v_staged())
+            break; /* F4v: a screenshot's staging sits in this reservation for about a second (it is taken only while
+                    * a chain is READY, so a switch drains the old chain as always); the new chain is built after it */
         if (g_f4.base == 0)
         {
             f4_base_step();

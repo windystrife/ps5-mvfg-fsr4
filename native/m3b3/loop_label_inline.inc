@@ -121,6 +121,27 @@ static bool g_capture_flag_seen = false;
 static uint64_t g_capture_index = 0;
 #if G6_FSR4_F4
 static char g_cap_f4k_dir[80] = ""; /* F4k: set while a frame gen set writes into its folder (fsr4/fsr4_f4k.inc) */
+/* F4v (fsr4/fsr4_f4v.inc, THIET-KE-F4V-SHOT.md): the remote screenshot. show() hands the buffer it just flipped to the
+ * shot when one is armed; that buffer is pinned (take_buffer skips it, the ring is 3 buffers meanwhile) while mvview's
+ * writer thread saves it - the picture exactly as it went to the screen, with the menu, the stats overlay and the
+ * banner already blended in. The present side sets g_f4v_ctx before each show(): which frame it is. */
+static volatile int g_f4v_pin = -1; /* our display buffer pinned by a shot (0..3), -1: none */
+static uint64_t g_f4v_skips = 0;    /* take_buffer steps that skipped the pinned buffer */
+struct f4v_ctx
+{
+    uint64_t seq;
+    uint8_t kind, gidx, gens, rsrc; /* kind 0 real, 1 generated; rsrc: the real frame's source (g_f4v_rsrc) */
+};
+static f4v_ctx g_f4v_ctx = {};
+static uint8_t g_f4v_rsrc = 0;        /* 0 the ring image, 1 P (the diet store), 2 the game's buffer, 3 the post_rcas image */
+static uint64_t g_f4v_pres_max = 0;   /* the longest present_now since the worker last read it (ns) */
+static void f4v_on_show(uint32_t b);
+static bool f4v_busy(void);
+static bool f4v_staged(void);
+#include "f4v_pick.h"
+#define F4V_BUSY() f4v_busy()
+#else
+#define F4V_BUSY() false
 #endif
 static uint64_t g_gate_waits = 0, g_gate_wait_ns = 0, g_gate_timeouts = 0, g_gate_run = 0;
 /* 8 timeouts in a row turn the gate off for 2 s, then it tries again (run fg120-run1: it timed out on the
@@ -336,8 +357,13 @@ static int32_t flip_retry(int32_t handle, int32_t index, int32_t mode, int64_t a
  * older than that. A vblank at a time, up to 16 (~133 ms at 120 Hz). */
 static uint32_t take_buffer(int32_t handle)
 {
+#if G6_FSR4_F4
+    /* F4v: never the buffer a screenshot has pinned (-1: none - the same step as without F4v) */
+    const uint32_t b = f4v_next_buf(&g_rr, __atomic_load_n(&g_f4v_pin, __ATOMIC_ACQUIRE), &g_f4v_skips);
+#else
     const uint32_t b = g_rr;
     g_rr = (g_rr + 1) & 3;
+#endif
     for (int i = 0; i < 16; i++)
     {
         const int64_t p = vo_pending(handle);
@@ -626,6 +652,9 @@ static bool show(int32_t handle, uint32_t b, const void *src, bool gpu_src, int3
     g_buf_last[b] = (int64_t)g_vo_flips;
     g_vo_flips++;
     g_pace_prev = tsc();
+#if G6_FSR4_F4
+    f4v_on_show(b); /* F4v: an armed screenshot takes this buffer (pins it; nothing is copied here) */
+#endif
     return true;
 }
 
@@ -899,6 +928,8 @@ static void f4_poll(void); /* fsr4/fsr4_f4.inc (included below, after the inline
 static void f4_tick(void);
 static void f4k_poll(void); /* fsr4/fsr4_f4k.inc: the comparison capture (F4k) */
 static void f4k_tick(void);
+static void f4v_poll(void); /* fsr4/fsr4_f4v.inc: the remote screenshot (F4v) */
+static void f4v_tick(void);
 #endif
 static void poll_live_switches(void)
 {
@@ -1047,6 +1078,11 @@ static void poll_live_switches(void)
         const bool cap = sw_on("/data/ps5-fg-capture");
         if (g_cal_allocator == VK_NULL_HANDLE)
             g_capture_flag_seen = cap;
+        else if (cap && !g_capture_flag_seen && F4V_BUSY())
+        {
+            flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: capture NOT armed (a screenshot is being taken; make the flag again)\n");
+            g_capture_flag_seen = cap;
+        }
         else if (cap && !g_capture_flag_seen && !g_cap_write_req)
         {
             g_capture_index = 0;
@@ -1107,6 +1143,7 @@ static void poll_live_switches(void)
 #if G6_FSR4_F4
     f4_poll();
     f4k_poll();
+    f4v_poll();
 #endif
 }
 
@@ -1451,6 +1488,7 @@ static void inline_chain_into(void *cb, const uint32_t *label, uint64_t prev)
 #include "fsr4_f4k.inc" /* F4k: the comparison capture (one shot per upscaler, the camera still) */
 #include "fsr4_f4s.inc" /* F4s: FSR 3.1 frame generation beside FSR4 (dry) and the FG block's GPU timestamps */
 #include "fsr4_rstat.inc" /* the OnionHEN overlay's DRAWS and GPU TIME, measured in the game (stat-unit design) */
+#include "fsr4_f4v.inc" /* F4v: the remote screenshot - the display buffer just flipped, saved by mvview's writer */
 #endif
 
 static void inline_counters_append(void)
@@ -1561,6 +1599,9 @@ static void present_now(const present_job &j)
         const uint32_t b = take_buffer(h);
         /* a generated frame is worth 2 vblanks of retrying, no more; the output is GPU-written */
         g_submitted++;
+#if G6_FSR4_F4
+        g_f4v_ctx = f4v_ctx{j.seq, 1, (uint8_t)(g + 1u), (uint8_t)j.gens, 0};
+#endif
         if (show(h, b, out, true, (int32_t)j.f.mode, (int64_t)j.f.arg, 2, nullptr))
         {
             g_submit_ok++;
@@ -1584,6 +1625,9 @@ static void present_now(const present_job &j)
     {
         const uint32_t b = take_buffer(h);
         int32_t rc = 0;
+#if G6_FSR4_F4
+        g_f4v_ctx = f4v_ctx{j.seq, 0, 0, (uint8_t)j.gens, g_f4v_rsrc};
+#endif
         (void)show(h, b, j.real, j.real_gpu, (int32_t)j.f.mode, (int64_t)j.f.arg, 30, &rc);
         if (capture)
         {
@@ -1622,6 +1666,10 @@ static void present_now(const present_job &j)
     }
     menu_status(g_real_flips, g_submit_ok);
     g_present_last_ns = TSC_NS(t0, tsc());
+#if G6_FSR4_F4
+    if (g_present_last_ns > __atomic_load_n(&g_f4v_pres_max, __ATOMIC_RELAXED))
+        __atomic_store_n(&g_f4v_pres_max, g_present_last_ns, __ATOMIC_RELAXED); /* F4v: the shot's present-time check */
+#endif
     g_copyout_ns += g_present_last_ns;
     g_present_jobs++;
     if (capture && g_cap_have == CAP_COMPLETE)
@@ -1807,6 +1855,9 @@ static void present_frame_job(const frame_job &j)
             g_fg_mv_corrupt_blocks++;
     }
     const bool use_post = chain_ran && j.post_slot >= 0 && j.post_slot < 3 && g_post_mapped[j.post_slot] != nullptr;
+#if G6_FSR4_F4
+    g_f4v_rsrc = use_post ? 3 : !g_f4q_diet ? 0 : real == (const void *)j.frame ? 1 : 2; /* F4v's manifest: rsrc= */
+#endif
     present_now(present_job{j.f, j.seq, gens, j.target, use_post ? g_post_mapped[j.post_slot] : real, use_post || real_gpu});
 #else
     present_now(present_job{j.f, j.seq, gens, j.target, real, real_gpu});
@@ -1903,6 +1954,7 @@ static void direct_frame(const label_slot &f, uint64_t seq)
     __atomic_store_n(&g_present_started, seq, __ATOMIC_RELEASE);
 #if G6_FSR4_F4
     f4k_grab(src, true, seq); /* F4k: the shot, when one is asked for (the GPU wrote it: the label above) */
+    g_f4v_rsrc = 2;           /* F4v: the game's buffer */
 #endif
     present_now(present_job{f, seq, 0, 0, src, true});
 }
@@ -2254,6 +2306,10 @@ static void f4j_sample(uint64_t dt)
  * the menu and the stats overlay are drawn into our copy, and a capture reads it */
 static bool off_direct_ok(void)
 {
+#if G6_FSR4_F4
+    if (f4v_wants_copy())
+        return false; /* F4v: a screenshot is armed - the next frames go out of our copy, where show() takes one */
+#endif
     /* the status banner (menu.inc menu_note) is drawn only into our copied frames, and "FRAME GEN ON" waits for the
      * frame rates the present thread measures: copies while it shows */
     return g_off_direct && g_gens == 0 && !g_hold2 && !g_menu_open && !menu_stats_on() && !menu_note_on() &&
@@ -2597,6 +2653,7 @@ static void *frame_worker(void *arg)
 #if G6_FSR4_F4
         f4_tick(); /* fsr4/fsr4_f4.inc: one build step at the most, then the next frames' blocks */
         f4k_tick(); /* fsr4/fsr4_f4k.inc: the comparison capture's steps */
+        f4v_tick(); /* fsr4/fsr4_f4v.inc: the remote screenshot's steps */
 #endif
         const uint64_t now = tsc();
         /* build 29: the switches are polled right after a frame's work is done (below), when the worker has the most

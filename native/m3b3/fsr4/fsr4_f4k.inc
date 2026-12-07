@@ -48,7 +48,7 @@
 #define F4K_FG_DELAY_FRAMES 90u /* the frame gen set: time to start moving the camera */
 #define F4K_FG_TIMEOUT_S 30ull
 #define F4K_SWITCH_TIMEOUT_4K_S 40ull /* s8.84: at Output 4K */
-#define F4K_BUILD "s8.101" /* F4u: + the Color sweep (color= on every image line) */
+#define F4K_BUILD "s8.102" /* F4v: + the remote screenshot's sets (set=shot) */
 #define F4R_KIT_GO "/data/ps5-fg-f4r-kit-go" /* s8.85: the render-switch set, as the menu row */
 #define F4R_RESET_TIMEOUT_S 40ull           /* s8.85: a same-size reset asked and run */
 
@@ -670,6 +670,8 @@ static void f4k_arm(bool rswitch)
         return f4k_refuse(which, "the upscaler is switching");
     if (g_f4.phase == F4P_BUILDING || g_f4.phase == F4P_DRAINING)
         return f4k_refuse(which, "an FSR4 chain is being built");
+    if (f4v_busy())
+        return f4k_refuse(which, "a screenshot is being taken");
     if (__atomic_load_n(&g_capture_left, __ATOMIC_ACQUIRE) > 0 || g_cap_write_req)
         return f4k_refuse(which, "a frame capture runs");
     if (__atomic_load_n(&g_cal_state, __ATOMIC_ACQUIRE) != CAL_OFF)
@@ -889,6 +891,8 @@ static void f4k_arm_fg(void)
     }
     if (!__atomic_load_n(&g_f4fg_on, __ATOMIC_ACQUIRE))
         return f4k_refuse(1, "Frame gen is not running this session");
+    if (f4v_busy())
+        return f4k_refuse(1, "a screenshot is being taken");
     if (__atomic_load_n(&g_capture_left, __ATOMIC_ACQUIRE) > 0 || g_cap_write_req)
         return f4k_refuse(1, "a frame capture runs");
     if (__atomic_load_n(&g_cal_state, __ATOMIC_ACQUIRE) != CAL_OFF)

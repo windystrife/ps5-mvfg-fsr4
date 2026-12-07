@@ -332,6 +332,8 @@ static volatile bool g_f4k_write_req = false; /* F4k: the comparison's staged fr
 static void f4k_write_now(void);
 static volatile bool g_f4s_write_req = false; /* F4s: the freeze capture's two images to /data (fsr4/fsr4_f4s.inc) */
 static void f4s_write_now(void);
+static volatile bool g_f4v_write_req = false; /* F4v: the pinned display buffer to /data (fsr4/fsr4_f4v.inc) */
+static void f4v_write_now(void);
 #endif
 static void refresh_track(void); /* loop_label_inline.inc: keeps the limiter in step with the display */
 static void *mv_writer(void *arg)
@@ -344,6 +346,15 @@ static void *mv_writer(void *arg)
             g_counters_req = false;
             write_counters("running");
         }
+#if G6_FSR4_F4
+        /* F4v first: a display buffer stays pinned (the ring one short) until this lets it go */
+        if (__atomic_load_n(&g_f4v_write_req, __ATOMIC_ACQUIRE))
+        {
+            f4v_write_now();
+            __atomic_store_n(&g_f4v_write_req, false, __ATOMIC_RELEASE);
+            continue;
+        }
+#endif
         if (__atomic_load_n(&g_cal_state, __ATOMIC_ACQUIRE) == CAL_SAVING)
         {
             cal_save();

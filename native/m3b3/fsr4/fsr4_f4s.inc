@@ -899,6 +899,8 @@ static const char *f4s_fz_ask(void)
 {
     if (g_f4s_fz.on || g_f4s_fz.asked)
         return "a frame gen set is being saved";
+    if (f4v_busy())
+        return "a screenshot is being taken";
     if (g_f4s_ms.state == F4S_RUN || g_f4s_ms.state == F4S_FREEZE)
         return "the FSR3 measure runs (/data/ps5-fg-f4s-ms)";
     if (!g_f4q_diet)
