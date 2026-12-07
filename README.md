@@ -59,6 +59,18 @@ is sharper in 83–88 % of the busy tiles.
 
 <p align="center"><img src="docs/readme/fsr4/zoom-upscalers.jpg" alt="Zoomed crops of signs, wires and a fence: GAME TAA, FSR4-SOLIZ LITE and FSR 4.1.2, all 1080p to 1440p, Sharpness off" width="88%"></p>
 
+**Grabbed on the console while playing** (a real frame with the menu open, taken by the payload itself): FSR4-SOLIZ LITE
+1080p → 1440p with FSR3 frame generation, 37 real / 52 total fps, Sharpness MED, Color CINEMA, HDR tonemapped to SDR for
+this page.
+
+<p align="center"><img src="docs/readme/fsr4/in-game-shot.jpg" alt="GTA VI on a base PS5: an orange pickup in front of two boats on trailers under big trees, with the in-game menu's Upscaling page open on the right: Upscaler FSR4-SOLIZ, Output 1440P, Render resolution 1080P, 37 real and 15 generated frames, HDR 10-bit" width="100%"></p>
+
+**1440p and 4K output, about 30 fps, a louder fan.** FSR4 runs at both **Output 1440P** and **Output 4K**. At either
+one the game itself makes about 30 fps on a base PS5 (33–39 real fps measured; frame generation lifts that to 52–69
+shown), and the GPU works flat out. **Turn the fan up** before long sessions: with
+[OnionHEN Mod](#recommended-onionhen-mod), *Toolbox → System & Hardware → Fan control → Enable manual fan threshold*,
+then lower *Adjust fan threshold* so the fan ramps up sooner.
+
 ### Fitted into what ps5-mvfg already has
 
 - **Upscaling page:** FSR4-SOLIZ and FSR 4.1.2 sit in the Upscaler row; Output 1440P / 4K and Render 1440p / 1080p /
@@ -78,6 +90,16 @@ and that feature stays off.
 <p align="center"><img src="docs/readme/fsr4/menu-upscaling.jpg" alt="The in-game menu's Upscaling page over gameplay: Upscaler FSR4-SOLIZ, Output 1440P, Render resolution 1080P, Texture detail AUTO, and the three capture rows" width="88%"></p>
 
 **Coming next:** Lossless Scaling (LSFG) beside FSR4.
+
+### Recommended: OnionHEN Mod
+
+Run this fork with **[OnionHEN Mod](https://github.com/windystrife/onionhen-mod)**, windystrife's mod of OnionHEN (GPL-3.0,
+built on upstream v1.0.0-beta3). Its in-game overlay (*Toolbox → Monitoring & Display → Overlay style*: Compact,
+Detailed or FPS only) reads this payload's status file in GTA VI and shows **FG, UPSCALE, FRAME TOTAL / REAL / GEN,
+OUTPUT, GPU TIME and PRIMS** next to its own DRAWS, frame pacing (1 % / 0.1 % lows, P99, stutters), temperatures, fan
+duty and APU power. Its Toolbox also holds the **fan threshold** that FSR4 at 1440p / 4K wants turned down. Get it from
+the repository's latest release, or add its payload manager source:
+`https://raw.githubusercontent.com/windystrife/onionhen-mod/pldmgr/payloads.json`.
 
 ## How it works
 
