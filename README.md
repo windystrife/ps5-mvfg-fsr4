@@ -42,7 +42,7 @@ The fork adds one thing, **FSR4 upscaling**, in place of the game's own TAA pass
 while it runs). Everything else ps5-mvfg has stays, and was fitted to run with it. Measured on a **base PS5** (GTA VI
 01.002.003, HDR, render 1920x1080 → output 2560x1440 unless noted), December 2026.
 
-<p align="center"><img src="docs/readme/fsr4/fsr4-vs-taa.jpg" alt="GTA VI on a base PS5, same scene and camera: the game's own TAA 1080p to 1440p on the left, FSR4-SOLIZ LITE 1080p to 1440p on the right" width="100%"></p>
+<p align="center"><img src="docs/readme/fsr4/fsr4-vs-taa.jpg" alt="GTA VI on a base PS5, same still frame of a house among trees: the game's own TAA 1080p to 1440p on the left, FSR4-SOLIZ LITE 1080p to 1440p on the right, Sharpness off on both" width="100%"></p>
 
 | Upscaler (Upscaling > Upscaler) | What it is | Cost on the GPU (base PS5) |
 |---|---|---|
