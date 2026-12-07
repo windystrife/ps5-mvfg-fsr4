@@ -13,7 +13,7 @@
  * sample (its memory may be taken next). draws= / prims= are the medians of the last 3 samples kept, "-" after 5 s
  * without one; prims= "-" too when more than half the draws' primitives were guessed (papx > 50). Never walked while
  * the module's menu is open, within 5 s of a game reset (g_ul_resets_done), or more than once a second; 3 walks cut in
- * a row by the 4 ms budget -> once every 5 s.
+ * a row by the 8 ms budget -> once every 5 s.
  *
  * GPU TIME (rstat_gpu.h): two RELEASE_MEM timestamps (fsr4_f4.inc's k_f4_ts_packet, 8 words) in the flip's DCB, next
  * to the label the hook writes there each frame: E before the label, X after the FG block when one went in. A ring of
@@ -34,7 +34,7 @@
 #define RS_KICKS 8u
 #define RS_TS_OFF 0x1400u
 #define RS_TS_ROOM 64u
-#define RS_WALK_NS 4000000ull
+#define RS_WALK_NS 8000000ull /* F4w on the console: a whole frame 2-5 ms with PRIMS (4 ms cut 10-20 % of the walks) */
 #define RS_AGE 3u   /* GPU TIME: the frames up to 3 flips back (their timestamps are in) */
 #define RS_FRESH 4u /* DRAWS: the frame walked is at most 4 flips old */
 

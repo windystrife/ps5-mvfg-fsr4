@@ -48,7 +48,7 @@
 #define F4K_FG_DELAY_FRAMES 90u /* the frame gen set: time to start moving the camera */
 #define F4K_FG_TIMEOUT_S 30ull
 #define F4K_SWITCH_TIMEOUT_4K_S 40ull /* s8.84: at Output 4K */
-#define F4K_BUILD "s8.103" /* F4w: + DRAWS on the frame before the newest kick, PRIMS (set=shot as F4v) */
+#define F4K_BUILD "s8.104" /* F4x: DRAWS / PRIMS walk budget 8 ms (set=shot as F4v) */
 #define F4R_KIT_GO "/data/ps5-fg-f4r-kit-go" /* s8.85: the render-switch set, as the menu row */
 #define F4R_RESET_TIMEOUT_S 40ull           /* s8.85: a same-size reset asked and run */
 
