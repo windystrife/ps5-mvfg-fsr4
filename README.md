@@ -102,7 +102,12 @@ and that feature stays off.
 
 <p align="center"><img src="docs/readme/fsr4/menu-upscaling.jpg" alt="Grabbed on the console: the in-game menu's Upscaling page beside an orange Vapid pickup and a black 4x4 at sunset. Upscaler FSR4-SOLIZ, Output 1440P, Render resolution 1080P, Texture detail AUTO, the three capture rows; OnionHEN Mod's stats bar on top" width="88%"></p>
 
-**Coming next:** Lossless Scaling (LSFG) beside FSR4.
+**Coming next:**
+
+- **Multi frame generation beside FSR4:** two or three generated frames after each real one (40 LOCK 120HZ, and a
+  new 30 → 120 mode). With Output kept at 1440P, FSR4 no longer holds its 4K pairs, which leaves room for the extra
+  generated frames; the base PS5's GPU time decides which of the two modes holds a steady 120.
+- **Lossless Scaling (LSFG) beside FSR4.**
 
 ### Recommended: OnionHEN Mod
 
