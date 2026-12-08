@@ -85,6 +85,9 @@ static volatile bool g_fsr3_shmove = false;
  * vector (seams at the screen edges, objects doubled across them); (2) a sample whose own motion is not the motion used
  * is another object's - thrown out (a second exhaust, a sign pasted on the background beside it) */
 static volatile bool g_fsr3_fillfix = false;
+/* F4y Y5 (TEST 5S still_ui, Aznracer PR #145): fi_resolve bit 15 - screen-still text (subtitles) where a one-warp path drew
+ * the road is held; /data/ps5-fg-fsr3-nostilltext turns it off (live) */
+static volatile bool g_fsr3_stilltext = true;
 static uint64_t g_fsr3_last_seq = ~0ull;
 static uint64_t g_fsr3_blocks = 0, g_fsr3_gen_blocks = 0, g_fsr3_switches = 0;
 
@@ -1019,6 +1022,14 @@ static void fsr3_poll(void)
             flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: FSR3 hole fill + motion check %s (/data/ps5-fg-fsr3-fillfix)\n",
                  fillfix ? "NEW (holes from A's own vectors, other objects' samples thrown out)" : "old");
         }
+        static bool st_logged = false;
+        const bool stilltext = !sw_on("/data/ps5-fg-fsr3-nostilltext");
+        if (stilltext != g_fsr3_stilltext || !st_logged)
+            flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: fsr3 still text held %s\n",
+                 stilltext ? "on (subtitles and prompts over warped road are held: TEST 5S still_ui)"
+                           : "OFF (/data/ps5-fg-fsr3-nostilltext)");
+        g_fsr3_stilltext = stilltext;
+        st_logged = true;
         const bool shmove = sw_on("/data/ps5-fg-fsr3-shadowmove");
         if (shmove != g_fsr3_shmove)
         {
@@ -1190,10 +1201,14 @@ static bool fsr3_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
             pc.flags |= 4096u;
         if (uim && g_fg_uimask_debug)
             pc.flags |= 8192u;
+        if (uim && g_fg_uim_fallback)
+            pc.flags |= 0x80000000u; /* bit 31 (F4y Y2): a frame without its own mask borrows the newest (mask_newest) */
         if (g_fsr3_shmove)
             pc.flags |= 131072u; /* bit 17: fi_resolve's shadow_move() */
         if (g_fsr3_fillfix)
             pc.flags |= 262144u; /* bit 18: fi_resolve's fill_fix() */
+        if (g_fsr3_stilltext)
+            pc.flags |= 32768u; /* bit 15 (F4y Y5): fi_resolve's still_ui() */
 
         const uint32_t next_slot = (uint32_t)((seq + 1ull) % 3ull);
         const uint32_t curr_slot = (uint32_t)(seq % 3ull);

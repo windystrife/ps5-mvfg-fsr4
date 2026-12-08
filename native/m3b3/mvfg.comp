@@ -465,6 +465,22 @@ bool uim_at(uint frame, vec2 q)
     return uim(frame, i) || uim(frame, i + ivec2(1, 0)) || uim(frame, i + ivec2(0, 1)) || uim(frame, i + ivec2(1, 1));
 }
 bool masks_for(uint frame) { return tags.tag[UIM_TAG + slot_of(frame)] == frame; }
+/* F4y (Y2, THIET-KE-F4Y-UI.md 3; as fsr3/fi_resolve.comp): a frame whose own mask was not recorded borrows the newest
+ * mask at most 3 frames older (hud_mask bit 31; /data/ps5-fg-uimask-nofallback clears it). Unsigned differences: a
+ * slot's start tag 0xffffffff is never taken, nor a slot that does not hold its own frame. UIM_NONE: none young enough. */
+const uint UIM_NONE = 0xffffffffu, UIM_FALLBACK = 0x80000000u;
+uint mask_newest(uint f)
+{
+    const uint g0 = tags.tag[UIM_TAG], g1 = tags.tag[UIM_TAG + 1u], g2 = tags.tag[UIM_TAG + 2u];
+    uint best = UIM_NONE, age = 4u;
+    if (slot_of(g0) == 0u && f - g0 < age)
+        age = f - g0, best = g0;
+    if (slot_of(g1) == 1u && f - g1 < age)
+        age = f - g1, best = g1;
+    if (slot_of(g2) == 2u && f - g2 < age)
+        best = g2;
+    return best;
+}
 /* HDR output: the game's display buffers are then 2:10:10:10 packed words, not four bytes. The frame images stay
  * R8G8B8A8 (the same 32 bits a pixel; the driver takes no 10-bit storage image), so the shader unpacks them itself:
  * the four bytes back into the word, its three 10-bit channels, the 2-bit alpha. Colours are kept in "8-bit units"
@@ -993,7 +1009,17 @@ void main()
      * compass boxes always on, as before the check - in a console test the check missed the minimap in SDR and the
      * minimap was warped */
     /* phase 2: the exact UI masks for A and B (bit 9, and both slots hold their frames): the HUD rules are skipped */
-    const bool exact = (pc.hud_mask & 512u) != 0u && masks_for(pc.seq) && masks_for(pc.seq - 1u);
+    /* F4y (Y2): fA / fB = the frame whose mask stands for A's / B's - their own, or (bit 31) the newest one, B's then
+     * standing for A's too; exactBoth = both their own (UI motion only); the UI pixels from A only where A's own mask
+     * says so (holdA), else from B */
+    const bool ownA = masks_for(pc.seq - 1u), ownB = masks_for(pc.seq);
+    const bool fbk = (pc.hud_mask & UIM_FALLBACK) != 0u;
+    const uint fB = ownB ? pc.seq : (fbk ? mask_newest(pc.seq) : UIM_NONE);
+    const uint fA = ownA ? pc.seq - 1u : (fbk ? fB : UIM_NONE);
+    const bool tintable = fA != UIM_NONE && fB != UIM_NONE; /* bit 10's tint, with the masks on or not (as before) */
+    const bool exact = (pc.hud_mask & 512u) != 0u && tintable;
+    const bool exactBoth = exact && ownA && ownB;
+    const bool holdA = pc.t < 0.5 && ownA;
     const uint hm = exact ? (pc.hud_mask & ~(1u | 4u | 16u)) : pc.hud_mask;
     const uint hud = tags.tag[3];
     const bool always = (hm & 17u) == 17u;
@@ -1142,7 +1168,7 @@ void main()
      * visible): the nearer real frame */
     if (exact)
     {
-        const bool sA = inA && uim_at(pc.seq - 1u, qA), sB = inB && uim_at(pc.seq, qB);
+        const bool sA = inA && uim_at(fA, qA), sB = inB && uim_at(fB, qB);
         visA = visA && !sA;
         visB = visB && !sB;
         hudBoth = (sA && sB) || (sA && !visB) || (sB && !visA);
@@ -1383,9 +1409,12 @@ void main()
      * capture-20261128-183039 and calib-20261128-182035: its bar is see-through, so it covers the letters and blips. */
     if ((hm & 1u) != 0u)
     {
-        /* always on: the full rectangle, so the icons on the panel's rim stay in it (the panel's own shape cut them
-         * in half: the outside half was warped with the world) */
-        const bool minimap = always ? (p.x >= 40 && p.x < 720 && p.y >= 1720 && p.y < 2150) : on_minimap(c, 0.0);
+        /* TEST 5N (Swordpdf/ps5-mvfg d83babc, F4y Y3): always on = the panel's own rounded rectangle too, the minimap
+         * only counted as up without the check. The full 40..720 x 1720..2150 rectangle it used held a 680x430 box of
+         * the scene from the nearer real frame - the road in it moved at the game's rate beside the generated road (a
+         * tester's video at speed, 2026-12-06: "the UI peels away the faster I drive"). The icons on the rim get the
+         * strip rule below, as with the check. */
+        const bool minimap = on_minimap(c, 0.0);
         const bool compass = p.x >= 1320 && p.x < 2520 && p.y >= 30 && p.y < 170;
         if (minimap && map_up)
             o = nr;
@@ -1473,7 +1502,7 @@ void main()
      * (it moves with the element, so its samples land beside it). Still, unsure and unlisted UI is held as before. */
     bool drawn = false, gone = false;
     vec4 drawn_c = vec4(0.0);
-    if (exact && (pc.hud_mask & 4096u) != 0u && tags.tag[UIMO_TAG] == pc.seq)
+    if (exactBoth && (pc.hud_mask & 4096u) != 0u && tags.tag[UIMO_TAG] == pc.seq)
     {
         const uint D = tile_of(p);
         /* round 0: the tile the pixel lands on in B must be the one whose motion took it there; round 1 (none did): any
@@ -1586,18 +1615,18 @@ void main()
     }
     /* phase 2: the UI itself - the nearer real frame's pixels wherever its mask has UI. Sharp, at the game's own rate,
      * appearing / leaving at the midpoint; the scene behind see-through UI is that frame's too (~0.1 % of pixels). */
-    const bool held = exact && !gone && uim(pc.t < 0.5 ? pc.seq - 1u : pc.seq, p);
+    const bool held = exact && !gone && uim(holdA ? fA : fB, p);
     if (held)
-        o = pc.t < 0.5 ? a0 : b0;
+        o = holdA ? a0 : b0;
     if (drawn)
         o = drawn_c;
     /* the masks made visible (bit 10, /data/ps5-fg-uimaskdebug): the nearer real frame's UI pixels tinted magenta in the
      * generated frames - with the masks on or not, whenever both slots hold their frames; moved UI (bit 12) cyan */
     if ((pc.hud_mask & 1024u) != 0u && drawn)
         o.rgb = mix(o.rgb, hdr() ? vec3(0.0, 166.0, 166.0) : vec3(0.0, 255.0, 255.0), 0.6);
-    else if ((pc.hud_mask & 1024u) != 0u && masks_for(pc.seq) && masks_for(pc.seq - 1u) && !gone &&
-        uim(pc.t < 0.5 ? pc.seq - 1u : pc.seq, p))
-        o.rgb = mix(o.rgb, hdr() ? vec3(166.0, 0.0, 166.0) : vec3(255.0, 0.0, 255.0), 0.6); /* HDR: ~the UI's paper white, not 10000 nits */
+    else if ((pc.hud_mask & 1024u) != 0u && tintable && !gone && uim(holdA ? fA : fB, p))
+        o.rgb = mix(o.rgb, (ownA && ownB) ? (hdr() ? vec3(166.0, 0.0, 166.0) : vec3(255.0, 0.0, 255.0))
+                                          : (hdr() ? vec3(166.0, 100.0, 0.0) : vec3(255.0, 160.0, 0.0)), 0.6); /* HDR: ~the UI's paper white, not 10000 nits; orange: a borrowed mask (F4y) */
     imageStore(outImg, p, bytes(o.rgb, b0.a));
 }
 #endif

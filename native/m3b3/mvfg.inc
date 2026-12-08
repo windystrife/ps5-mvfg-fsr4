@@ -329,6 +329,17 @@ static volatile uint64_t g_fg_uim_check_blocks = 0; /* blocks the worker recorde
  * LSFG, a first / menu / cut block) is not a missing stamp (emoose's log: 'no stamp' counted the switched-off blocks) */
 static volatile uint64_t g_fg_uim_rec[64] = {};
 static uint64_t g_fg_uim_none = 0;
+/* F4y (THIET-KE-F4Y-UI.md). Y2: a frame without its own mask borrows the newest one at most 3 frames older (resolve bit
+ * 31: fi_resolve / mvfg.comp mask_newest); /data/ps5-fg-uimask-nofallback turns it off (live). Beside FSR4 in UNLOCK FG
+ * the chain is skipped about one block in five, and its masks with it: the 07/12 log had no generated block with both
+ * A's and B's own masks, so the UI was warped with the world. Y3 (TEST 5N, Swordpdf/ps5-mvfg d83babc):
+ * /data/ps5-fg-uimask-norescan keeps the chain scan to once a session (and after our resets), -oldoff the old OFF rule. */
+static volatile bool g_fg_uim_fallback = true;
+static volatile bool g_fg_uim_oldoff = false;
+/* Y1: frame f got its mask (f + 1 at f % 64: block f-1 recorded the mask pass and its chain ran), and how each
+ * generated block stood: [0] both its own, [1] B's only, [2] A's only, [3] an older one only, [4] none */
+static uint64_t g_fg_uim_have[64] = {};
+static uint64_t g_fg_uim_use[5] = {};
 /* the search for the game's UI layer (2026-12-03). The built-in layer is a base PS5's; on the owner's PS5 Pro 13.00 with
  * PSSR at 35 % the game's UI was at 0xfbe75a0000 (idarius' Pro 13.60: 0xfbdbf80000) - the image its UI compose draw
  * reads, the only one with the UI layer's descriptor in a frame's descriptor tables (dcbprobe.inc). When no check has
@@ -338,6 +349,11 @@ static uint64_t g_fg_uim_none = 0;
  * the last one there (unless /data/ps5-fg-uidesc.txt names one). */
 #define UIM_SEARCH_AFTER 120u /* ~3 s of generated blocks */
 #define UIM_SEARCHES 3
+/* TEST 5N (F4y Y3): the chain scan (dcbprobe.inc uiauto_*, ~0.3 ms on one flip: 329 us on 07/12) again every 10 s, not
+ * once a session: whatever made the game remake its images - our Upscaling rows, its own reset, a 120 Hz or HDR change -
+ * the layer in use is checked against the one its UI compose draw reads, and a move is followed. By time, not polls:
+ * a poll here can take 60 ms. */
+#define UIM_RESCAN_S 10ull
 static volatile bool g_fg_uim_search_want = false;
 static volatile bool g_fg_uim_newlayer = false; /* the worker took another layer: the present thread starts its streaks over */
 static uint32_t g_fg_uim_fail_run = 0;          /* present thread: checks in a row that did not agree */
@@ -364,16 +380,38 @@ static uint8_t uim_okmodes(uint64_t base)
             m |= g_fg_uim_okmode[i];
     return m;
 }
-/* present thread: a check that did not agree (too little UI, or disagreeing). Masks off: after UIM_SEARCH_AFTER in a
- * row, ask the worker to look for the game's UI layer. Masks on from FG_UIMASK_OK_FILE and not confirmed this session:
- * after UIM_SEARCH_AFTER in a row, back to the HUD rules until a check agrees - a remembered layer that is not the UI
- * this launch (PSSR switched, another setup) and holds no opaque UI would never disagree, and the masks would stay on
- * empty with the HUD rules off. */
+/* present thread: a check that did not agree (too little UI, or disagreeing), UIM_SEARCH_AFTER in a row.
+ * TEST 5N (Swordpdf/ps5-mvfg d83babc, F4y Y3; tester: "the UI seems to peel away the faster I drive"; upstream's owner:
+ * the UI mask breaks after a resolution or 120 Hz change until SHOW -> ON). Before, 120 checks of too little UI (the
+ * HUD hidden: a cutscene, the phone, a menu) turned the remembered masks off whatever the layer. Now:
+ *  - the layer in use is the one the game's own draws read (g_fg_uim_layer_found: the chain scan or a search named it
+ *    since the last reset): nothing - only checks that disagree (3 in a row, mvfg_after_chain) turn it off;
+ *  - not named yet: ask the worker to look (at most UIM_SEARCHES a session) - the game's draws decide first;
+ *  - not named, the searches used up, masks on from FG_UIMASK_OK_FILE and not confirmed this session: back to the HUD
+ *    rules until a check agrees, as before.
+ * /data/ps5-fg-uimask-oldoff: the rule before (below). */
 static void uim_no_agreement(void)
 {
     if (++g_fg_uim_fail_run < UIM_SEARCH_AFTER)
         return;
     g_fg_uim_fail_run = 0;
+    if (!g_fg_uim_oldoff)
+    {
+        if (g_fg_uim_layer_found)
+            return; /* the game's own layer: no UI on screen, nothing to search and nothing against it */
+        if (g_fg_uim_searches < UIM_SEARCHES)
+        {
+            g_fg_uim_search_want = true;
+            return;
+        }
+        if (!g_fg_uimask_on || g_fg_uim_confirmed)
+            return;
+        g_fg_uimask_on = false;
+        g_fg_uim_distrust = true;
+        flog("/data/ps5-framegen-logs/ps5-worker.txt", "uimask: OFF - the remembered layer gave no agreeing check in %u "
+             "and the game's draws never named it: back to the HUD rules until one agrees\n", UIM_SEARCH_AFTER);
+        return;
+    }
     if (!g_fg_uimask_on)
     {
         if (!g_fg_uim_layer_found) /* else: the layer is the game's - no UI on screen, nothing to search */
@@ -993,6 +1031,25 @@ static void mvfg_after_chain(uint64_t seq, bool ran)
              now[2] - last[2]);
         memcpy(last, now, sizeof(last));
     }
+    /* F4y (Y1): which masks block seq's generated frames could use. Its check and its mask pass are recorded together
+     * (fsr3_record / mvfg_record, a generating block): the pass wrote frame seq+1's mask when the chain ran. The
+     * resolves read frame seq's (block seq-1's pass) and seq-1's (block seq-2's) - or, with the fallback, the newest. */
+    if (g_fg_uim_rec[seq & 63u] == seq + 1)
+    {
+        const bool b = g_fg_uim_have[seq & 63u] == seq + 1, a = g_fg_uim_have[(seq - 1) & 63u] == seq;
+        const bool older = g_fg_uim_have[(seq - 2) & 63u] == seq - 1 || g_fg_uim_have[(seq - 3) & 63u] == seq - 2;
+        if (ran)
+            g_fg_uim_use[a && b ? 0 : b ? 1 : a ? 2 : older ? 3 : 4]++;
+        if (ran)
+            g_fg_uim_have[(seq + 1) & 63u] = seq + 2;
+    }
+    if ((g_fg_uim_calls % 2400) == 0 && (g_fg_uim_use[0] | g_fg_uim_use[1] | g_fg_uim_use[2] | g_fg_uim_use[3] |
+                                         g_fg_uim_use[4]) != 0)
+        flog(L, "uimask: generated blocks by their masks at block %llu: both their own %llu, B's only %llu, A's only %llu, "
+                "an older one only %llu, none %llu (fallback %s: all but none use masks; off: only both)\n",
+             (unsigned long long)seq, (unsigned long long)g_fg_uim_use[0], (unsigned long long)g_fg_uim_use[1],
+             (unsigned long long)g_fg_uim_use[2], (unsigned long long)g_fg_uim_use[3], (unsigned long long)g_fg_uim_use[4],
+             g_fg_uim_fallback ? "on" : "OFF");
     if (g_fg_uim_passes == 0)
         return; /* the mask pass never ran (LSFG, unmapped, switched off): nothing to say */
     /* switched off (menu OFF, /data/ps5-fg-nouimask) or unmapped: a check recorded before that may still arrive -
@@ -1139,6 +1196,19 @@ static void mvfg_after_chain(uint64_t seq, bool ran)
     }
 }
 
+static uint64_t g_fg_uim_scan_tsc = 0; /* F4y Y3: when the chain scan was last (re)started */
+#if G6_FSR4_F4
+static bool f4k_busy(void); /* fsr4_f4k.inc: a comparison capture is running */
+#endif
+/* F4y Y3: no rescan while FSR4 captures a comparison or F4s builds (the scan takes ~0.3 ms of one flip) */
+static bool f4y_capture_busy(void)
+{
+#if G6_FSR4_F4
+    return f4k_busy() || sw_on("/data/ps5-fg-f4s-building");
+#else
+    return false;
+#endif
+}
 static void mvfg_poll(void)
 {
     /* a game reset ran (a live output or render resolution change): look for the UI layer again, both ways */
@@ -1155,9 +1225,17 @@ static void mvfg_poll(void)
             g_fg_uim_searches = 0;
             g_fg_uimask_reset = true;
             g_fg_uim_newlayer = true;
+            /* F4y Y3: a kick from before the reset is not used again (the flip hook waits for two new ones), and the
+             * 10 s rescan counts from here */
+            if (__atomic_exchange_n(&g_uiauto_lock, 1, __ATOMIC_ACQUIRE) == 0)
+            {
+                g_uiauto_kseq = 0;
+                __atomic_store_n(&g_uiauto_lock, 0, __ATOMIC_RELEASE);
+            }
             g_uiauto_tries = 0;
             g_uiauto_flips = 0;
             __atomic_store_n(&g_uiauto_state, 0, __ATOMIC_RELEASE);
+            g_fg_uim_scan_tsc = tsc();
             g_fg_uim_search_want = true;
             flog("/data/ps5-framegen-logs/ps5-worker.txt", "uimask: the game reset (its images were remade): no masks "
                  "until its UI layer is found again\n");
@@ -1211,15 +1289,22 @@ static void mvfg_poll(void)
          * use; the checks then decide, as for the search's layer. The mapping walk below checks it before a mask pass. */
         static bool logged = false;
         static uint64_t logged_base = 0;
+        static uint64_t scan_said = ~0ull; /* TEST 5N: the last scan answer logged (the scan repeats every 10 s) */
+        static uint32_t scans = 0;
         if (__atomic_load_n(&g_uiauto_state, __ATOMIC_ACQUIRE) == 1)
         {
             const uint64_t ab = uim_base(g_uiauto_words), cur = uim_base(g_mv_ui_words);
             const bool sig = dcbp_is_ui_tsharp(g_uiauto_words);
             __atomic_store_n(&g_uiauto_state, 2, __ATOMIC_RELEASE);
-            flog("/data/ps5-framegen-logs/ps5-worker.txt", "uimask: the chain scan found UI layer %#llx (%llu us, %u links, try %u)%s\n",
-                 (unsigned long long)ab, (unsigned long long)g_uiauto_us, g_uiauto_links, g_uiauto_tries,
-                 !sig ? " - not the UI layer's whole descriptor, ignored"
-                      : ab == cur ? " - the one in use" : " - in use now, the checks decide");
+            scans++;
+            const uint64_t said = sig ? ab : 1ull;
+            if (said != scan_said || ab != cur || !g_fg_uim_layer_found)
+                flog("/data/ps5-framegen-logs/ps5-worker.txt",
+                     "uimask: the chain scan found UI layer %#llx (%llu us, %u links, try %u, scan %u)%s\n",
+                     (unsigned long long)ab, (unsigned long long)g_uiauto_us, g_uiauto_links, g_uiauto_tries, scans,
+                     !sig ? " - not the UI layer's whole descriptor, ignored"
+                          : ab == cur ? " - the one in use" : " - in use now, the checks decide");
+            scan_said = said;
             if (sig)
                 g_fg_uim_relocate = false;
             if (sig && ab == cur)
@@ -1234,6 +1319,29 @@ static void mvfg_poll(void)
                 g_fg_uim_layer_found = true;
                 g_fg_uimask_reset = true;
                 g_fg_uim_newlayer = true;
+            }
+        }
+        /* TEST 5N (F4y Y3): the scan again every UIM_RESCAN_S, from fresh kicks (kseq 0: the flip hook waits for two new
+         * ones), unless /data/ps5-fg-uidesc.txt named the layer or /data/ps5-fg-uimask-norescan; a scan still trying is
+         * left alone, one that gave up (120 tries) starts over - before, a reset whose scan gave up after the searches
+         * were used left the masks off for the session. F4: only with Frame gen built, never during a comparison
+         * capture or while F4s builds (the scan costs ~0.3 ms on one flip). */
+        {
+            const int st = __atomic_load_n(&g_uiauto_state, __ATOMIC_ACQUIRE);
+            const uint64_t now = tsc();
+            if (g_fg_uim_scan_tsc == 0)
+                g_fg_uim_scan_tsc = now;
+            if (!g_uiauto_manual && g_fg_uimask_want && (!G6_FSR4_F4 || g_f4fg_on) &&
+                now - g_fg_uim_scan_tsc >= UIM_RESCAN_S * g_tsc_hz && (st == 2 || (st == 0 && g_uiauto_tries >= 120u)) &&
+                !sw_on("/data/ps5-fg-uimask-norescan") && !f4y_capture_busy() &&
+                __atomic_exchange_n(&g_uiauto_lock, 1, __ATOMIC_ACQUIRE) == 0)
+            {
+                g_fg_uim_scan_tsc = now;
+                g_uiauto_kseq = 0;
+                g_uiauto_flips = 0;
+                g_uiauto_tries = 0;
+                __atomic_store_n(&g_uiauto_state, 0, __ATOMIC_RELEASE);
+                __atomic_store_n(&g_uiauto_lock, 0, __ATOMIC_RELEASE);
             }
         }
         const bool want = !sw_on("/data/ps5-fg-nouimask");
@@ -1279,6 +1387,22 @@ static void mvfg_poll(void)
             flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: UI mask debug view %s\n",
                  dbg ? "ON (/data/ps5-fg-uimaskdebug: masked pixels magenta in the generated frames)" : "off");
         g_fg_uimask_debug = dbg;
+        /* F4y: the fallback (Y2) and the old OFF rule (Y3), live */
+        static bool fb_logged = false, oo_logged = false;
+        const bool fb = !sw_on("/data/ps5-fg-uimask-nofallback");
+        if (fb != g_fg_uim_fallback || !fb_logged)
+            flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: UI mask fallback %s\n",
+                 fb ? "on (a frame without its own mask borrows the newest, at most 3 frames older; orange in SHOW)"
+                    : "OFF (/data/ps5-fg-uimask-nofallback: masks only when A and B both have their own)");
+        g_fg_uim_fallback = fb;
+        fb_logged = true;
+        const bool oo = sw_on("/data/ps5-fg-uimask-oldoff");
+        if (oo != g_fg_uim_oldoff || !oo_logged)
+            flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: UI masks %s\n",
+                 oo ? "turned off by 120 checks of too little UI, as before TEST 5N (/data/ps5-fg-uimask-oldoff)"
+                    : "stay on while the HUD is hidden when the game's draws named the layer (TEST 5N)");
+        g_fg_uim_oldoff = oo;
+        oo_logged = true;
         g_fg_ui_mapped = mapped;
         if (!mvfg_uimask_can() && g_fg_uimask_on)
         {
@@ -1320,7 +1444,7 @@ static void mvfg_poll(void)
         g_fg_hud_always = always;
         hud_logged = true;
         flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: mvfg HUD boxes %s\n",
-             always ? "always on, the minimap's full rectangle (/data/ps5-fg-hudalways)"
+             always ? "always on, the minimap panel's own shape (/data/ps5-fg-hudalways; TEST 5N)"
                     : "only while the minimap / compass is seen on screen (the default)");
     }
     {
@@ -2026,6 +2150,8 @@ static bool mvfg_record_body(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, u
         pc.hud_mask |= 512u; /* bit 9: the exact UI masks (the shader still checks both slots' tags) */
     if (uim && g_fg_uimask_debug)
         pc.hud_mask |= 1024u; /* bit 10: the debug tint */
+    if (uim && g_fg_uim_fallback)
+        pc.hud_mask |= 0x80000000u; /* bit 31 (F4y Y2): a frame without its own mask borrows the newest (mask_newest) */
     if (es_early(seq))
     {
         pc.stale |= 4u; /* the early snapshot copied frame seq+1's motion + depth (es_record set its slot's size): only

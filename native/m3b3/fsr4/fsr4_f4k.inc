@@ -48,7 +48,7 @@
 #define F4K_FG_DELAY_FRAMES 90u /* the frame gen set: time to start moving the camera */
 #define F4K_FG_TIMEOUT_S 30ull
 #define F4K_SWITCH_TIMEOUT_4K_S 40ull /* s8.84: at Output 4K */
-#define F4K_BUILD "s8.104" /* F4x: DRAWS / PRIMS walk budget 8 ms (set=shot as F4v) */
+#define F4K_BUILD "s8.105" /* F4y: UI masks borrowed when a frame has none, TEST 5N rescan (F4x: walk budget 8 ms) */
 #define F4R_KIT_GO "/data/ps5-fg-f4r-kit-go" /* s8.85: the render-switch set, as the menu row */
 #define F4R_RESET_TIMEOUT_S 40ull           /* s8.85: a same-size reset asked and run */
 
@@ -118,6 +118,8 @@ static struct
     uint64_t grab_seq, copy_ns;
     char file[96], line[640];   /* the image the writer writes, and its manifest line (write_ms appended) */
 } g_f4k;
+/* F4y Y3 (declared in mvfg.inc): a capture runs - the UI layer's 10 s rescan waits (it takes ~0.3 ms of one flip) */
+static bool f4k_busy(void) { return g_f4k.st != F4K_IDLE; }
 
 static const char *f4k_ups_key(int u)
 {

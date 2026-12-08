@@ -19,6 +19,7 @@ static const char *const FG_CLEANUP_NAMES[] = {
     "ps5-fg-x2",       /* one generated frame, whatever the mode */
     "ps5-fg-blend2", "ps5-fg-gate", "ps5-fg-onecmd", "ps5-fg-nobarrier", "ps5-fg-noearlysnap", "ps5-fg-noheadfix",
     "ps5-fg-nohudextra", "ps5-fg-nolivestep", "ps5-fg-nouimotion", "ps5-fg-nouiover",
+    "ps5-fg-uimask-nofallback", "ps5-fg-uimask-norescan", "ps5-fg-uimask-oldoff", "ps5-fg-fsr3-nostilltext", /* F4y */
     "ps5-fg-fsr3-dbg", /* FSR3's generated pixels tinted by the branch that made them */
     "ps5-fg-fsr3-noof", "ps5-fg-fsr3-allbarriers", "ps5-fg-fsr3-shadowmove", "ps5-fg-lsfg-rawcheck",
     "ps5-fg-uimaskdebug", /* the UI masks drawn magenta / cyan: the menu's UI mask SHOW now lasts one session */

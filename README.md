@@ -295,7 +295,7 @@ This project is built on its contributors' work. Thank you:
 - **[@JMUtechnologies](https://github.com/JMUtechnologies)** (4.50, #53), **[@Alez36](https://github.com/Alez36)**
   (base PS5 13.60 report, #56), **[@Dreh42](https://github.com/Dreh42)** (base PS5 13.60 memory findings, #5),
   **[@emrankha97](https://github.com/emrankha97)** (13.60 Pro with PSSR, #33) and
-  **[@Aznracer](https://github.com/Aznracer)** (13.60 Pro tuning and packed HDR on 13.60, #34).
+  **[@Aznracer](https://github.com/Aznracer)** (13.60 Pro tuning and packed HDR on 13.60, #34; FSR3: subtitles held over warped road, `still_ui`, #145).
 - **[@Lilpez](https://github.com/Lilpez)** ([LPZ Framegen](https://github.com/Lilpez/LPZ-Framegen), GPL-3.0): the
   motion-blur-off patch as applied there, the launch-time GPU-memory cut and its base PS5 13.60 results, the Guard
   method behind the character guard, and ideas this project adopted (launcher, crash fallback, in-game menu).
