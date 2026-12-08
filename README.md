@@ -117,7 +117,7 @@ Detailed or FPS only) reads this payload's status file in GTA VI and shows **FG,
 OUTPUT, GPU TIME and PRIMS** next to its own DRAWS, frame pacing (1 % / 0.1 % lows, P99, stutters), temperatures, fan
 duty and APU power. Its Toolbox also holds the **fan threshold** that FSR4 at 1440p / 4K wants turned down. Get it from
 the repository's latest release, or add its payload manager source:
-`https://raw.githubusercontent.com/windystrife/onionhen-mod/pldmgr/payloads.json`.
+`https://raw.githubusercontent.com/windystrife/onionhen-mod/main/pldmgr/payloads.json`.
 
 ## How it works
 
