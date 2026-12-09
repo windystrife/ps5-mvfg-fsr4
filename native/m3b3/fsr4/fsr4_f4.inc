@@ -3395,6 +3395,7 @@ static void f4m_fsr3_dry(VkDevice device, VmaAllocator allocator)
 /* module_start: the device and the allocator are left here, and (F4b) FSR4's memory is reserved; the rest is made when
  * FSR4 is first picked */
 static void *f4_status_thread(void *);
+static void gfxset_tick(const char *rkeys, unsigned real_x100); /* gfxset.inc (F4z): the game's graphics settings */
 static void rstat_start(void);                 /* fsr4_rstat.inc: the overlay's DRAWS / GPU TIME */
 static void rstat_tick(char *out, size_t cap); /* ... their keys, once a second */
 alignas(0x4000) static uint8_t g_f4_status_stack[256u * 1024u];
@@ -3996,6 +3997,28 @@ static void *f4_status_thread(void *)
             (void)!write(fd, line, (size_t)n);
             close(fd);
             (void)rename(F4_STATUS ".tmp", F4_STATUS);
+        }
+        /* F4z: the same values for the module's own stats bar (menu.inc menu_bar_f4): the two bars say the same */
+        {
+            menu_bar_f4 bar = {};
+            const bool m = meas[0] != 0;
+            bar.real_x100 = m ? (unsigned)((double)dmr * 100.0 / s + 0.5) : c100;
+            bar.total_x100 = m ? (unsigned)((double)(dmr + dmg) * 100.0 / s + 0.5) : c100 * (1u + gn);
+            bar.fg = gn != 0u;
+            bar.ups = fsr4 ? (full ? 3 : 2) : __atomic_load_n(&g_ul_on, __ATOMIC_ACQUIRE) ? 1 : 0;
+            bar.ul = menu_ups_state();
+            bar.rin_w = have ? K.lw : 0u, bar.rin_h = have ? K.lh : 0u;
+            bar.rout_w = have ? K.ow : 0u, bar.rout_h = have ? K.oh : 0u;
+            const auto key = [&](const char *k) { /* draws= / dapx= of rstat_tick's keys; "-" -> -1 */
+                const char *at = strstr(rkeys, k);
+                if (!at)
+                    return -1;
+                at += strlen(k);
+                return *at >= '0' && *at <= '9' ? (int)strtol(at, nullptr, 10) : -1;
+            };
+            bar.draws = key(" draws="), bar.dapx = key(" dapx=");
+            menu_bar_f4_put(bar);
+            gfxset_tick(rkeys, bar.real_x100); /* F4z: ps5-gfxset.txt (reads only) */
         }
         /* F4e: the jitter's phase - the render thread's notes, as they come (at most F4_JLOG_CALLS a request) */
         {

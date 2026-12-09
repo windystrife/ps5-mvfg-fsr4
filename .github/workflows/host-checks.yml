@@ -35,3 +35,12 @@ jobs:
 
       - name: Code area layout host test
         run: bash native/one/tests/run_cave_layout_test.sh
+
+      - name: Graphics settings tab host test
+        run: bash native/one/tests/run_gfxtab_test.sh
+
+      - name: Graphics settings probe host test
+        run: bash native/one/tests/run_gfxprobe_test.sh
+
+      - name: Graphics settings reader host test
+        run: bash native/m3b3/tests/run_gfxset_test.sh

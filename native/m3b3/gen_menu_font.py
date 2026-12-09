@@ -25,7 +25,7 @@ ICONS = ('⚡✦▣☰✂◉☀≋✕'  # the main page's icons
 FACES = [
     ('MF_TITLE', BOLD, 86, CAPS),
     ('MF_SUB', BOLD, 30, CAPS + '-.·&/'),  # '/': the F4 builds' subtitle, GITHUB.COM/WINDYSTRIFE
-    ('MF_STAT', BOLD, 26, CAPS + '-./°%'),
+    ('MF_STAT', BOLD, 26, CAPS + '-./°%' + 'pxz|→~()'),  # F4z: the OnionHEN-look bar (1080p, 1920x1080, MHz, |, →, ~2572, (APPLYING))
     ('MF_ROW', REG, 42, ASCII + '’'),
     ('MF_ROWB', BOLD, 42, ASCII + '’'),
     ('MF_PILL', BOLD, 30, CAPS + '%×-.°→'),

@@ -328,8 +328,14 @@ static void watch_registrations(pid_t pid, uintptr_t base, const char *when) {
 #include "locks.inc" /* the lock files, with the owner's start time (shared with the auto-launcher) */
 static int one_cave_compute(pid_t pid, uintptr_t base); /* cave.inc: where our code goes (checks.inc asks it) */
 #include "checks.inc"
+static int gt_wanted(void);                        /* gfxtab.inc: the game's Graphics settings tab (patches.inc asks) */
+static void gt_apply(pid_t pid, uintptr_t base);
+static int gpb_wanted(void);                       /* gfxprobe.inc (F4z): the graphics settings probe */
+static void gpb_apply(pid_t pid, uintptr_t base);
 #include "patches.inc" /* the game patches of patches/PPSA38500.xml, applied at launch when switched on */
 #include "cave.inc"    /* v0.6: our code's place in the text padding, around other mods already there */
+#include "gfxtab.inc"  /* F4z, from upstream V0.10 TEST 5V: the game's own Graphics settings page as one more tab of its Settings menu */
+#include "gfxprobe.inc" /* F4z: the graphics settings probe (reads only; the module writes ps5-gfxset.txt) */
 #include "profiles.inc" /* settings profiles: a named set of switches, applied at the start (on request, or on a clean console) */
 #if ONE_TESTER
 #include "cleanup.inc" /* v0.9 TEST 4: what earlier test rounds left in /data, removed at the start */

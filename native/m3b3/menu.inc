@@ -1069,6 +1069,7 @@ static void menu_read_switches(void)
     g_ival[IT_SKIPINTRO] = flag_on("patch-skipintro") ? 1 : 0;
     g_ival[IT_WEATHER] = flag_on("patch-weather") ? 1 : 0;
     g_ival[IT_WSTORY] = flag_on("patch-weather-story") ? 1 : 0;
+    g_ival[IT_GFXTAB] = flag_on("patch-gfxtab") ? 1 : 0; /* F4z: gfxtab.inc, next launch */
     g_ival[IT_FOV] = flag_on("patch-fov-140")   ? 4
                      : flag_on("patch-fov-130") ? 3
                      : flag_on("patch-fov-120") ? 2
@@ -1161,6 +1162,7 @@ static void menu_write_switches(void)
     flag_set("patch-skipintro", g_ival[IT_SKIPINTRO] == 1);
     flag_set("patch-weather", g_ival[IT_WEATHER] == 1);
     flag_set("patch-weather-story", g_ival[IT_WSTORY] == 1);
+    flag_set("patch-gfxtab", g_ival[IT_GFXTAB] == 1);
     flag_set("patch-fov-110", g_ival[IT_FOV] == 1); /* one at a time (native/one/patches.inc gp_is_fov) */
     flag_set("patch-fov-120", g_ival[IT_FOV] == 2);
     flag_set("patch-fov-130", g_ival[IT_FOV] == 3);
@@ -1500,10 +1502,11 @@ struct menu_pic
     volatile bool hdr[2];  /* the format each was converted to */
     volatile int front;    /* the picture to show (-1: none yet) */
     volatile int reading;  /* the picture the present thread is blending from */
+    volatile int kind[2];  /* F4z, the stats picture: what each was drawn as (menu_bar_kind: 0 corner, 1 / 2 the bar) */
 };
-static menu_pic g_mpic = {nullptr, {}, {}, {}, -1, -1}; /* the menu */
-static menu_pic g_spic = {nullptr, {}, {}, {}, -1, -1}; /* the stats overlay */
-static menu_pic g_bpic = {nullptr, {}, {}, {}, -1, -1}; /* the status banner (its own picture, the stats overlay's size) */
+static menu_pic g_mpic = {nullptr, {}, {}, {}, -1, -1, {}}; /* the menu */
+static menu_pic g_spic = {nullptr, {}, {}, {}, -1, -1, {}}; /* the stats overlay: F4z's bar, or the corner one */
+static menu_pic g_bpic = {nullptr, {}, {}, {}, -1, -1, {}}; /* the status banner (its own picture, the corner overlay's size) */
 static volatile int g_mstat_real = -1, g_mstat_gen = -1; /* fps for the status chips and the overlay; -1 measuring */
 static volatile uint32_t g_mstat_seq = 0;
 static uint64_t g_mstat_t = 0, g_mstat_real0 = 0, g_mstat_gen0 = 0;
@@ -1537,9 +1540,10 @@ static int pic_back(menu_pic &p)
         usleep(200);
     return back;
 }
-static void pic_publish(menu_pic &p, int i, bool hdr)
+static void pic_publish(menu_pic &p, int i, bool hdr, int kind = 0)
 {
     p.hdr[i] = hdr;
+    p.kind[i] = kind;
     __atomic_store_n(&p.front, i, __ATOMIC_SEQ_CST);
 }
 static void pic_hide(menu_pic &p)
@@ -1551,13 +1555,21 @@ static void pic_hide(menu_pic &p)
 #define MENU_CV_BYTES ((size_t)MD_W * MD_H * 8u)
 #define MENU_COL_BYTES ((size_t)MD_TILES * MD_TILE_TEXELS * 4u)
 #define MENU_ALPHA_BYTES ((size_t)MD_TILES * MD_TILE_TEXELS)
-#define STATS_CV_BYTES ((size_t)MS_W * MS_H * 8u)
-#define STATS_COL_BYTES ((size_t)MS_TW * MS_TH * MD_TILE_TEXELS * 4u)
-#define STATS_ALPHA_BYTES ((size_t)MS_TW * MS_TH * MD_TILE_TEXELS)
+/* F4z: the stats pictures hold the bar's 18 tiles (MB_W x MB_H; the corner overlay of statbar-old takes their first
+ * 6), the banner keeps the corner size. ONE canvas for all three: each picture is drawn and converted in one go on the
+ * menu thread (menu_thread), so no two need it at the same time - 24 576 KiB in all (F4y: 24 192). */
+#define STATS_COL_BYTES ((size_t)MB_TW * MD_TILE_TEXELS * 4u)
+#define STATS_ALPHA_BYTES ((size_t)MB_TW * MD_TILE_TEXELS)
+#define BANNER_COL_BYTES ((size_t)MS_TW * MS_TH * MD_TILE_TEXELS * 4u)
+#define BANNER_ALPHA_BYTES ((size_t)MS_TW * MS_TH * MD_TILE_TEXELS)
+static_assert(MENU_CV_BYTES >= (size_t)MB_W * MB_H * 8u && MENU_CV_BYTES >= (size_t)MS_W * MS_H * 8u,
+              "the shared canvas holds the bar and the corner overlay");
+static_assert(MB_TW >= MS_TW * MS_TH && MB_H == 128, "the corner overlay's tiles fit the bar's pictures");
 #define MENU_MEM_BYTES                                                                                                 \
-    (MENU_CV_BYTES + 2u * MENU_COL_BYTES + 2u * MENU_ALPHA_BYTES + STATS_CV_BYTES + 2u * STATS_COL_BYTES +             \
-     2u * STATS_ALPHA_BYTES + STATS_CV_BYTES + 2u * STATS_COL_BYTES + 2u * STATS_ALPHA_BYTES + 64u)
-/* both canvases and all four pictures out of one block (every part a multiple of 64 bytes) */
+    (MENU_CV_BYTES + 2u * MENU_COL_BYTES + 2u * MENU_ALPHA_BYTES + 2u * STATS_COL_BYTES + 2u * STATS_ALPHA_BYTES +     \
+     2u * BANNER_COL_BYTES + 2u * BANNER_ALPHA_BYTES + 64u)
+static_assert(MENU_MEM_BYTES == 25165888u, "24576 KiB (THIET-KE-F4Z 7.5)");
+/* the canvas and all six pictures out of one block (every part a multiple of 64 bytes) */
 static void menu_carve(void *mem)
 {
     uint8_t *p = (uint8_t *)(((uintptr_t)mem + 63u) & ~(uintptr_t)63u);
@@ -1566,15 +1578,14 @@ static void menu_carve(void *mem)
     g_mpic.col[1] = (uint32_t *)p, p += MENU_COL_BYTES;
     g_mpic.alpha[0] = p, p += MENU_ALPHA_BYTES;
     g_mpic.alpha[1] = p, p += MENU_ALPHA_BYTES;
-    g_spic.cv = (uint16_t *)p, p += STATS_CV_BYTES;
+    g_spic.cv = g_bpic.cv = g_mpic.cv; /* F4z: the one canvas */
     g_spic.col[0] = (uint32_t *)p, p += STATS_COL_BYTES;
     g_spic.col[1] = (uint32_t *)p, p += STATS_COL_BYTES;
     g_spic.alpha[0] = p, p += STATS_ALPHA_BYTES;
     g_spic.alpha[1] = p, p += STATS_ALPHA_BYTES;
-    g_bpic.cv = (uint16_t *)p, p += STATS_CV_BYTES;
-    g_bpic.col[0] = (uint32_t *)p, p += STATS_COL_BYTES;
-    g_bpic.col[1] = (uint32_t *)p, p += STATS_COL_BYTES;
-    g_bpic.alpha[0] = p, p += STATS_ALPHA_BYTES;
+    g_bpic.col[0] = (uint32_t *)p, p += BANNER_COL_BYTES;
+    g_bpic.col[1] = (uint32_t *)p, p += BANNER_COL_BYTES;
+    g_bpic.alpha[0] = p, p += BANNER_ALPHA_BYTES;
     g_bpic.alpha[1] = p;
     __atomic_store_n(&g_mmem_ready, true, __ATOMIC_RELEASE); /* last: the menu thread starts from it */
 }
@@ -1790,6 +1801,147 @@ static void stats_sample(md_stats_view &v)
              v.cpu_pct, v.gpu_c, v.gpu_mhz, v.fan_pct, v.power_w, why);
 }
 
+/* ---- F4z: the numbers of /data/ps5-fg-status.txt for the stats bar. F4's status thread (fsr4_f4.inc) puts the values
+ * it has just written there, once a second; the menu thread takes them while fresh (3 s, as OnionHEN Mod calls the
+ * file stale). Two slots: the writer fills the one the reader is not on. ---- */
+struct menu_bar_f4
+{
+    uint64_t t;                       /* tsc() when put */
+    unsigned real_x100, total_x100;   /* real= / total= (base= / out= while frame generation does not present) */
+    bool fg;                          /* fg=1 */
+    int ups;                          /* ups=: 0 off, 1 taa, 2 fsr4, 3 fsr4full */
+    int ul;                           /* ul=: 1 applying, 2 not applied */
+    unsigned rin_w, rin_h, rout_w, rout_h;
+    int draws, dapx;                  /* draws= / dapx= (-1: -) */
+};
+static menu_bar_f4 g_bar_f4[2];
+static volatile uint32_t g_bar_f4_seq = 0; /* the slot last written: seq & 1 (0: none yet) */
+static void menu_bar_f4_put(const menu_bar_f4 &v)
+{
+    const uint32_t s = __atomic_load_n(&g_bar_f4_seq, __ATOMIC_RELAXED) + 1u;
+    g_bar_f4[s & 1u] = v;
+    g_bar_f4[s & 1u].t = tsc();
+    __atomic_store_n(&g_bar_f4_seq, s, __ATOMIC_RELEASE);
+}
+static bool menu_bar_f4_get(menu_bar_f4 &v)
+{
+    const uint32_t s = __atomic_load_n(&g_bar_f4_seq, __ATOMIC_ACQUIRE);
+    if (!s)
+        return false;
+    v = g_bar_f4[s & 1u];
+    if (__atomic_load_n(&g_bar_f4_seq, __ATOMIC_ACQUIRE) - s > 1u) /* written over while copied (once a second: no) */
+        return false;
+    return TSC_NS(v.t, tsc()) < 3000000000ull;
+}
+static void menu_bar_fill(md_stats_view &v)
+{
+    menu_bar_f4 b;
+    if (menu_bar_f4_get(b))
+    {
+        v.f4 = true;
+        v.real_x100 = b.real_x100, v.frame_x100 = b.total_x100, v.fg_on = b.fg;
+        v.ups = b.ups, v.ul = b.ul;
+        v.rin_w = b.rin_w, v.rin_h = b.rin_h, v.rout_w = b.rout_w, v.rout_h = b.rout_h;
+        v.draws = b.draws, v.dapx = b.dapx;
+    }
+    v.hdr = menu_hdr_now() ? 1 : 0;
+}
+static bool menu_ci_eq(const char *a, const char *b)
+{
+    for (; *a && *b; a++, b++)
+        if ((*a | 0x20) != (*b | 0x20))
+            return false;
+    return *a == *b;
+}
+static char *menu_trim(char *s)
+{
+    while (*s == ' ' || *s == '\t')
+        s++;
+    size_t n = strlen(s);
+    while (n && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r'))
+        s[--n] = 0;
+    return s;
+}
+/* OnionHEN Mod's game monitor bar is on at the top: /data/OnionHEN/config.ini [overlay] enabled / edge, with its
+ * defaults (settings.hpp: enabled true, top) for keys it does not hold. The file says the setting, not that the bar
+ * shows now. */
+static bool menu_onion_bar_top(void)
+{
+    static char b[16384]; /* the menu thread's alone */
+    const int fd = open("/data/OnionHEN/config.ini", O_RDONLY);
+    if (fd < 0)
+        return false;
+    const ssize_t n = read(fd, b, sizeof(b) - 1);
+    close(fd);
+    if (n <= 0)
+        return false;
+    b[n] = 0;
+    bool in = false, enabled = true, top = true;
+    for (char *l = b; l && *l;)
+    {
+        char *e = strchr(l, '\n');
+        if (e)
+            *e = 0;
+        char *t = menu_trim(l);
+        if (*t == '[')
+            in = menu_ci_eq(t, "[overlay]");
+        else if (in && *t != '#' && *t != ';')
+        {
+            char *eq = strchr(t, '=');
+            if (eq)
+            {
+                *eq = 0;
+                const char *k = menu_trim(t), *v = menu_trim(eq + 1);
+                if (menu_ci_eq(k, "enabled"))
+                    enabled = menu_ci_eq(v, "true") || menu_ci_eq(v, "yes") || menu_ci_eq(v, "on") || !strcmp(v, "1")
+                                  ? true
+                              : menu_ci_eq(v, "false") || menu_ci_eq(v, "no") || menu_ci_eq(v, "off") || !strcmp(v, "0")
+                                  ? false
+                                  : enabled;
+                else if (menu_ci_eq(k, "edge"))
+                    top = menu_ci_eq(v, "top") ? true : menu_ci_eq(v, "bottom") ? false : top;
+            }
+        }
+        l = e ? e + 1 : nullptr;
+    }
+    return enabled && top;
+}
+/* where the stats picture goes: 0 the corner overlay (F4y's), 1 the bar at the top centre, 2 at the bottom centre;
+ * looked at every 5 s at most, said in the log when it changes */
+static int menu_bar_kind(void)
+{
+    static int kind = -1, said = -1;
+    static uint64_t t = 0;
+    const uint64_t now = tsc();
+    if (kind >= 0 && TSC_NS(t, now) < 5000000000ull)
+        return kind;
+    t = now;
+    int k, why;
+    if (flag_on("statbar-old"))
+        k = 0, why = 0;
+    else if (flag_on("statbar-top"))
+        k = 1, why = 1;
+    else if (flag_on("statbar-bottom"))
+        k = 2, why = 2;
+    else if (menu_onion_bar_top())
+        k = 2, why = 3;
+    else
+        k = 1, why = 4;
+    if (why != said)
+    {
+        static const char *const say[5] = {
+            "OFF - the corner overlay (/data/ps5-fg-statbar-old)",
+            "OnionHEN look, 2304x128, top centre (/data/ps5-fg-statbar-top)",
+            "OnionHEN look, 2304x128, bottom centre (/data/ps5-fg-statbar-bottom)",
+            "OnionHEN look, 2304x128, bottom centre (OnionHEN Mod's bar is on at the top)",
+            "OnionHEN look, 2304x128, top centre"};
+        flog("/data/ps5-framegen-logs/ps5-worker.txt", "stats bar: %s\n", say[why]);
+        said = why;
+    }
+    kind = k;
+    return k;
+}
+
 static void *menu_thread(void *arg)
 {
     (void)arg;
@@ -1874,16 +2026,27 @@ static void *menu_thread(void *arg)
             pic_publish(g_bpic, back, hdr);
             b_drawn_seq = g_note_seq, b_drawn_hdr = hdr;
         }
+        static int s_drawn_kind = -1;
+        const int kind = stats ? menu_bar_kind() : s_drawn_kind; /* F4z: the bar (1 top, 2 bottom) or the corner (0) */
         if (stats && (__atomic_load_n(&g_spic.front, __ATOMIC_SEQ_CST) < 0 || st != s_drawn_stat ||
-                      (int)hdr != s_drawn_hdr || TSC_NS(s_drawn_t, now) >= 1000000000ull))
+                      (int)hdr != s_drawn_hdr || TSC_NS(s_drawn_t, now) >= 1000000000ull || kind != s_drawn_kind))
         {
             md_stats_view sv = {};
             stats_sample(sv);
-            md_render_stats(g_spic.cv, sv);
+            uint32_t w = MS_W, h = MS_H;
+            if (kind)
+            {
+                menu_bar_fill(sv);
+                sv.bottom = kind == 2;
+                (void)md_render_bar(g_spic.cv, sv);
+                w = MB_W, h = MB_H;
+            }
+            else
+                md_render_stats(g_spic.cv, sv);
             const int back = pic_back(g_spic);
-            md_convert(g_spic.cv, g_spic.col[back], g_spic.alpha[back], hdr, MS_W, MS_H);
-            pic_publish(g_spic, back, hdr);
-            s_drawn_stat = st, s_drawn_hdr = hdr, s_drawn_t = now;
+            md_convert(g_spic.cv, g_spic.col[back], g_spic.alpha[back], hdr, w, h);
+            pic_publish(g_spic, back, hdr, kind);
+            s_drawn_stat = st, s_drawn_hdr = hdr, s_drawn_t = now, s_drawn_kind = kind;
             g_srenders++;
         }
         /* the menu: when something on it changed */
@@ -1957,7 +2120,9 @@ static void menu_frame_copy(void *dst, const void *src, size_t bytes, bool gpu_s
         stats_claimed = true;
         if (f >= 0 && g_spic.hdr[f] == hdr)
         {
-            ly[n++] = md_layer{MS_TX0, MS_TY0, MS_TW, MS_TH, g_spic.col[f], g_spic.alpha[f], hdr};
+            const int k = g_spic.kind[f]; /* F4z: the bar's one tile row (top or bottom centre), or the corner */
+            ly[n++] = k ? md_layer{MB_TX0, k == 2 ? MB_TY_BOTTOM : MB_TY_TOP, MB_TW, 1u, g_spic.col[f], g_spic.alpha[f], hdr}
+                        : md_layer{MS_TX0, MS_TY0, MS_TW, MS_TH, g_spic.col[f], g_spic.alpha[f], hdr};
             layers |= 2u;
         }
     }
@@ -2206,12 +2371,13 @@ static void menu_poll(void)
     const int pr = g_ival[IT_PRESET];
     flog("/data/ps5-framegen-logs/ps5-worker.txt",
          "menu: switches written (preset %s | mode %d generator %d sharpness %d color %d | hud %d uimask %d scenes %d "
-         "guard %d flow %d lsfghdr %d antilag %d | overlay %d noblur %d skipintro %d weather %d wstory %d fov %d resolution %d | "
+         "guard %d flow %d lsfghdr %d antilag %d | overlay %d noblur %d skipintro %d weather %d wstory %d fov %d resolution %d "
+         "gfxtab %d | "
          "upscaler %d "
          "output %d render %d | your XML patches on %d of %d)\n",
          pr >= 0 && pr < g_mp_n ? g_mp[pr].name : "CUSTOM / STOCK", g_ival[IT_MODE], g_ival[IT_GEN], g_ival[IT_RCAS],
          g_ival[IT_COLOR], g_ival[IT_HUD], g_ival[IT_UIMASK], g_ival[IT_SCENE], g_ival[IT_GUARD], g_ival[IT_FLOW],
          g_ival[IT_LSFGHDR], g_ival[IT_ANTILAG], g_ival[IT_OVERLAY], g_ival[IT_BLUR], g_ival[IT_SKIPINTRO], g_ival[IT_WEATHER],
-         g_ival[IT_WSTORY], g_ival[IT_FOV], g_ival[IT_RES],
+         g_ival[IT_WSTORY], g_ival[IT_FOV], g_ival[IT_RES], g_ival[IT_GFXTAB],
          g_ival[IT_UPSCALER], g_out_pick, g_render_size, mx_count_on(), g_mx_n);
 }

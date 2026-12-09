@@ -93,6 +93,8 @@ enum
     IT_WSTORY,   /* game patches: Story Mode Weather Fix (VI-Patch's Weather fix 3.3: the season follows the story
                   * chapter; /data/ps5-fg-patch-weather-story, next launch; one weather patch at a time with
                   * IT_WEATHER) */
+    IT_GFXTAB,   /* upscaling (F4z, from upstream V0.10 TEST 5V): the game's hidden Graphics page as the first tab of its
+                  * Settings menu, MVFG (/data/ps5-fg-patch-gfxtab, gfxtab.inc, next launch) */
     IT_COUNT
 };
 /* the rows' values (a row's last name, past the ones a press steps through, is shown only: switches set by hand that
@@ -293,6 +295,8 @@ static const md_item MD_IT[IT_COUNT] = {
      "Wider third-person view (ZiZc3’s VI-Patch FOV);\nfirst person as shipped. Applies at the next launch."},
     {"☀", "Story Mode Weather Fix", 2, {"OFF", "ON"},
      "The season follows the story chapter, not winter all\ngame (VI-Patch’s fix). Next launch; Dynamic weather off."},
+    {"☰", "Graphics menu", 2, {"OFF", "ON"},
+     "The game’s hidden Graphics page as a first tab, MVFG,\nin its Settings menu. Experimental. Applies next launch."},
 };
 /* the Render resolution row's values, the highest first: the row starts at the one the game launched with */
 static const char *const MD_RENDER_VALS[3] = {"1440P", "1080P", "720P"};
@@ -621,6 +625,7 @@ static void md_build_pages(const md_state &s)
     if (s.render_top >= 0)
         up[m++] = IT_RENDER, up[m++] = IT_LODBIAS; /* #195: texture detail, with the live render only */
     up[m++] = IT_ULKEEP;
+    up[m++] = IT_GFXTAB; /* F4z: the game's Graphics page in its Settings menu (next launch) */
     /* F4k: the comparison capture's action rows; F4r: the render-switch test. The F4c / F4e / F4f test rows (FSR4
      * jitter, FSR4 exposure, Game TAA under FSR4) left the page at the merge of v0.9 to make room for Texture detail and
      * Keep after restart: their defaults stay, and their switches (/data/ps5-fg-fsr4-jit-*, -exp-step, -skip-taa) work */
@@ -1145,6 +1150,17 @@ struct md_stats_view
     const char *note1 = nullptr, *note2 = nullptr;
     bool rows = true;
     bool right = false; /* the banner's lines against the picture's right edge (the banner alone, top right) */
+    /* F4z: the OnionHEN-look bar (md_render_bar) - the numbers F4's status thread writes to /data/ps5-fg-status.txt
+     * (menu.inc menu_bar_f4), so this bar and OnionHEN Mod's say the same */
+    bool f4 = false;                        /* the fields below are fresh (written in the last 3 s) */
+    unsigned frame_x100 = 0, real_x100 = 0; /* fps x 100 as total= / real= (base= / out= without them); 0: unknown */
+    bool fg_on = false;
+    int ups = -1;                           /* 0 off, 1 TAA, 2 FSR4-SOLIZ (the small network), 3 FSR4 (full); -1 unknown */
+    int ul = 0;                             /* 1 applying a resolution change, 2 not applied */
+    unsigned rin_w = 0, rin_h = 0, rout_w = 0, rout_h = 0;
+    int draws = -1, dapx = -1;              /* draw packets a frame; dapx: % of multi-draw packets (a floor then) */
+    int hdr = -1;                           /* OUT: 1 HDR 10-bit, 0 SDR 8-bit */
+    bool bottom = false;                    /* the rows against the screen's bottom edge */
 };
 /* white, amber when warm, red when hot */
 static md_rgb md_level_col(int v, int warn, int hot)
@@ -1223,6 +1239,273 @@ static void md_render_stats(uint16_t *cv, const md_stats_view &v)
     md_stext(cv, x0, y, "APU", LABEL);
     md_num(s, sizeof(s), v.power_w, " W");
     md_stext(cv, c1, y, s, v.power_w < 0 ? LABEL : VAL);
+}
+
+/* ---- F4z: the stats bar in OnionHEN Mod's look (owner, 2026-12-09: the same bar, coloured, "lấy code từ onionhen cho
+ * vào"). Ported from onionHEN-b3: the fields' labels, groups and cont flags from
+ * libonion_settings/include/onion/overlay_fields.hpp (kFields, kGroupColors), the packing from
+ * shellui/src/overlay_mod.cpp layout_bar(), the values as include/onion/fg_status.hpp and format_value() write them.
+ * Three differences, the module not being the shell: the module's bitmap font (MF_STAT, DejaVu Sans Bold 26 px), a band
+ * as wide as the longest row (the picture is 18 tiles, not the screen), the fields of the owner's bar in a fixed order.
+ * Drawn top centre; bottom centre while OnionHEN Mod's own bar is on at the top (menu.inc menu_bar_kind). ---- */
+#define MB_W 2304 /* 18 tiles: x 768..3071 */
+#define MB_H 128  /* one tile row: up to three rows of 42 px */
+#define MB_TW (MB_W / 128u)
+#define MB_TX0 ((MD_BUF_TPR - MB_TW) / 2u)
+#define MB_TY_TOP 0u
+#define MB_TY_BOTTOM 16u    /* y 2048..2175 of the display buffer */
+#define MB_VIS_BOTTOM 112.f /* ... whose last shown line is 2159 */
+enum
+{
+    MB_PERF,
+    MB_CPU,
+    MB_GPU,
+    MB_MEM,
+    MB_PWR
+};
+static const md_rgb k_mb_group[5] = {{255, 230, 0}, {102, 255, 102}, {179, 102, 255}, {255, 179, 77}, {51, 224, 255}};
+struct mb_field
+{
+    const char *label; /* kFields' bar_label */
+    uint8_t group;
+    bool cont; /* a second value under the label before it (CPU 66°C 26%) */
+};
+enum
+{
+    MBF_FRAME,
+    MBF_REAL,
+    MBF_GEN,
+    MBF_CPU_C,
+    MBF_CPU_PCT,
+    MBF_GPU_C,
+    MBF_GPU_MHZ,
+    MBF_FAN,
+    MBF_RENDER,
+    MBF_DRAW,
+    MBF_UPS,
+    MBF_APU,
+    MBF_OUT,
+    MBF_COUNT
+};
+static const mb_field k_mb_fields[MBF_COUNT] = {
+    {"FRAME", MB_PERF, false}, {"REAL", MB_PERF, false},  {"GEN", MB_PERF, false},    {"CPU", MB_CPU, false},
+    {"CPU", MB_CPU, true},     {"GPU", MB_GPU, false},    {"GPU", MB_GPU, true},      {"FAN", MB_PWR, false},
+    {"RENDER", MB_PERF, false}, {"DRAW", MB_GPU, false},  {"UPS", MB_PERF, false},    {"APU", MB_PWR, false},
+    {"OUT", MB_PERF, false}};
+#define MB_ARROW "\xE2\x86\x92"
+/* fg_status.hpp detail::fps_tenths / fmt_tenths / fmt_size */
+static unsigned mb_tenths(unsigned x100)
+{
+    return (x100 + 5u) / 10u;
+}
+static int mb_size(char *b, size_t n, unsigned w, unsigned h)
+{
+    const unsigned wide = h * 16u / 9u;
+    if (w + 2u >= wide && w <= wide + 2u)
+        return snprintf(b, n, "%up", h);
+    return snprintf(b, n, "%ux%u", w, h);
+}
+/* fg_status.hpp format_ups: "FSR4-SOLIZ 1080p → 1440p", "TAA 1440p", "OFF", + " (APPLYING)" / " (NOT APPLIED)" */
+static bool mb_ups(char *b, size_t n, const md_stats_view &v)
+{
+    static const char *const names[4] = {"OFF", "TAA", "FSR4-SOLIZ", "FSR4"};
+    b[0] = 0;
+    const char *name = v.ups >= 0 && v.ups < 4 ? names[v.ups] : nullptr;
+    const bool have_in = v.rin_w && v.rin_h, have_out = v.rout_w && v.rout_h;
+    if (!name && !have_in && !have_out)
+        return false;
+    const char *ul = v.ul == 1 ? " (APPLYING)" : v.ul == 2 ? " (NOT APPLIED)" : "";
+    if (v.ups == 0 && !have_in)
+    {
+        snprintf(b, n, "OFF%s", ul);
+        return true;
+    }
+    size_t len = 0;
+    auto put = [&](int k) {
+        if (k > 0)
+            len = len + (size_t)k >= n ? n - 1 : len + (size_t)k;
+    };
+    if (name)
+        put(snprintf(b, n, "%s", name));
+    char a[24] = "", c[24] = "";
+    if (have_in)
+        mb_size(a, sizeof(a), v.rin_w, v.rin_h);
+    if (have_out)
+        mb_size(c, sizeof(c), v.rout_w, v.rout_h);
+    const char *sep = len ? " " : "";
+    if (have_in && have_out && (v.rin_w != v.rout_w || v.rin_h != v.rout_h))
+        put(snprintf(b + len, n - len, "%s%s " MB_ARROW " %s", sep, a, c));
+    else if (have_out)
+        put(snprintf(b + len, n - len, "%s%s", sep, c));
+    else if (have_in)
+        put(snprintf(b + len, n - len, "%s%s", sep, a));
+    if (len > 0 && ul[0])
+        put(snprintf(b + len, n - len, "%s", ul));
+    return len > 0;
+}
+/* the rows it took (0: nothing to show) */
+static int md_render_bar(uint16_t *cv, const md_stats_view &v)
+{
+    g_md_cw = MB_W, g_md_ch = MB_H;
+    memset(cv, 0, (size_t)MB_W * MB_H * 8u);
+    /* 1. the values (a field without one is left out, as format_value returning false) */
+    const md_rgb WHITE = {255, 255, 255};
+    char val[MBF_COUNT][64];
+    md_rgb vrgb[MBF_COUNT];
+    bool have[MBF_COUNT] = {};
+    auto put = [&](int f, md_rgb k) -> char * {
+        have[f] = true, vrgb[f] = k;
+        return val[f];
+    };
+    const unsigned rt = v.real_x100 ? mb_tenths(v.real_x100) : 0u, tt = v.frame_x100 ? mb_tenths(v.frame_x100) : 0u;
+    if (tt)
+        snprintf(put(MBF_FRAME, WHITE), 64, "%u.%u", tt / 10u, tt % 10u);
+    else if (v.total_fps >= 0)
+        snprintf(put(MBF_FRAME, WHITE), 64, "%d", v.total_fps);
+    if (rt)
+        snprintf(put(MBF_REAL, WHITE), 64, "%u.%u", rt / 10u, rt % 10u);
+    else if (v.real_fps >= 0)
+        snprintf(put(MBF_REAL, WHITE), 64, "%d", v.real_fps);
+    /* GEN: FRAME - REAL as the two round (format_gen), "0.0" while frame generation is off */
+    const unsigned gt = tt > rt ? tt - rt : 0u;
+    if (v.f4 && !v.fg_on)
+        snprintf(put(MBF_GEN, WHITE), 64, "0.0");
+    else if (rt && tt)
+        snprintf(put(MBF_GEN, WHITE), 64, "%u.%u", gt / 10u, gt % 10u);
+    else if (v.total_fps >= 0 && v.real_fps >= 0)
+        snprintf(put(MBF_GEN, WHITE), 64, "%d", v.total_fps - v.real_fps);
+    if (v.cpu_c >= 0)
+        snprintf(put(MBF_CPU_C, md_level_col(v.cpu_c, 70, 85)), 64, "%d°C", v.cpu_c);
+    if (v.cpu_pct >= 0)
+        snprintf(put(MBF_CPU_PCT, WHITE), 64, "%d%%", v.cpu_pct);
+    if (v.gpu_c >= 0)
+        snprintf(put(MBF_GPU_C, md_level_col(v.gpu_c, 70, 85)), 64, "%d°C", v.gpu_c);
+    if (v.gpu_mhz > 0)
+        snprintf(put(MBF_GPU_MHZ, WHITE), 64, "%dMHz", v.gpu_mhz);
+    if (v.fan_pct >= 0)
+        snprintf(put(MBF_FAN, md_level_col(v.fan_pct, 70, 90)), 64, "%d%%", v.fan_pct);
+    if (v.rin_w && v.rin_h)
+        snprintf(put(MBF_RENDER, WHITE), 64, "%ux%u", v.rin_w, v.rin_h);
+    if (v.draws >= 0)
+        snprintf(put(MBF_DRAW, WHITE), 64, "%s%d", v.dapx >= 5 ? "~" : "", v.draws);
+    {
+        char u[64];
+        if (mb_ups(u, sizeof(u), v))
+            memcpy(put(MBF_UPS, WHITE), u, sizeof(u));
+    }
+    if (v.power_w > 0)
+        snprintf(put(MBF_APU, WHITE), 64, "%dW", v.power_w);
+    if (v.hdr == 0 || v.hdr == 1)
+        snprintf(put(MBF_OUT, WHITE), 64, "%s", v.hdr ? "HDR 10-BIT" : "SDR 8-BIT");
+
+    /* 2. layout_bar: cells by group, a cont field under the same label merged, OnionHEN's gaps x (26 px / kRefFontSize
+     * 18) */
+    const float scale = 26.f / 18.f;
+    const float pair_gap = 8.f * scale, val_gap = 10.f * scale, sep_gap = 10.f * scale, after_sep = 16.f * scale;
+    const float inset = 24.f; /* overlay_layout.hpp kEdgeInset */
+    const float max_w = (float)MB_W - 2.f * inset, row_h = 42.f, margin_top = 7.f;
+    struct piece
+    {
+        const char *text;
+        float w;
+        md_rgb k;
+    };
+    struct cell
+    {
+        piece p[8];
+        float gap[8];
+        int n;
+        float w;
+    };
+    cell cells[MBF_COUNT];
+    int nc = 0, last_group = -1;
+    const char *last_label = nullptr;
+    for (int f = 0; f < MBF_COUNT; f++)
+    {
+        if (!have[f])
+            continue;
+        const mb_field &info = k_mb_fields[f];
+        if (info.group != last_group)
+        {
+            cells[nc++] = cell{};
+            last_group = info.group;
+            last_label = nullptr;
+        }
+        cell &c = cells[nc - 1];
+        const bool merge = info.cont && last_label && strcmp(last_label, info.label) == 0;
+        if (!merge)
+        {
+            if (c.n)
+                c.gap[c.n - 1] = val_gap;
+            c.p[c.n] = piece{info.label, md_text_w(MF_STAT, info.label, 0.f), k_mb_group[info.group]};
+            c.gap[c.n++] = pair_gap;
+        }
+        else if (c.n)
+            c.gap[c.n - 1] = val_gap;
+        c.p[c.n] = piece{val[f], md_text_w(MF_STAT, val[f], 0.f), vrgb[f]};
+        c.gap[c.n++] = 0.f;
+        last_label = info.label;
+    }
+    if (!nc)
+        return 0;
+    for (int i = 0; i < nc; i++)
+    {
+        cells[i].w = 0.f;
+        for (int k = 0; k < cells[i].n; k++)
+            cells[i].w += cells[i].p[k].w + cells[i].gap[k];
+    }
+    /* 3. greedy rows */
+    const float sep_w = md_text_w(MF_STAT, "|", 0.f), sep_span = sep_gap + sep_w + after_sep;
+    int row_first[MBF_COUNT + 1], nrows = 0;
+    float row_w[MBF_COUNT];
+    for (int i = 0; i < nc; i++)
+        if (nrows == 0 || row_w[nrows - 1] + sep_span + cells[i].w > max_w) /* a new row (never an empty one) */
+            row_first[nrows] = i, row_w[nrows++] = cells[i].w;
+        else
+            row_w[nrows - 1] += sep_span + cells[i].w;
+    row_first[nrows] = nc;
+    /* 4. the band behind the rows: black at 180/255 (overlay_mod.cpp kBgAlpha), as wide as the longest row */
+    float wmax = 0.f;
+    for (int r = 0; r < nrows; r++)
+        wmax = md_max(wmax, row_w[r]);
+    float top = v.bottom ? MB_VIS_BOTTOM - (float)nrows * row_h : 0.f;
+    if (top < 0.f)
+        top = 0.f;
+    {
+        int x0 = (int)(((float)MB_W - wmax) / 2.f - inset), x1 = (int)(((float)MB_W + wmax) / 2.f + inset + 1.f);
+        int y0 = (int)top, y1 = (int)(top + (float)nrows * row_h);
+        md_box(x0, y0, x1, y1);
+        uint16_t bg[4] = {0, 0, 0, 0};
+        md_over(bg, md_rgb{0, 0, 0}, 180.f / 255.f);
+        for (int y = y0; y < y1; y++)
+            for (int x = x0; x < x1; x++)
+                memcpy(md_px(cv, x, y), bg, 8);
+    }
+    /* 5. the text: labels in their group's colour, values white (temperatures and fan amber / red as OnionHEN's
+     * level_rgb), the separators light grey (0xBFBFBF), each row centred */
+    for (int r = 0; r < nrows; r++)
+    {
+        float x = ((float)MB_W - row_w[r]) / 2.f;
+        if (x < inset)
+            x = inset;
+        const float y = top + (float)r * row_h + margin_top;
+        for (int i = row_first[r]; i < row_first[r + 1]; i++)
+        {
+            if (i > row_first[r])
+            {
+                x += sep_gap;
+                md_text(cv, MF_STAT, x, y, "|", md_rgb{191, 191, 191}, 0.f);
+                x += sep_w + after_sep;
+            }
+            const cell &c = cells[i];
+            for (int k = 0; k < c.n; k++)
+            {
+                md_text(cv, MF_STAT, x, y, c.p[k].text, c.p[k].k, 0.f);
+                x += c.p[k].w + c.gap[k];
+            }
+        }
+    }
+    return nrows;
 }
 
 /* ---- the display layout ---- */

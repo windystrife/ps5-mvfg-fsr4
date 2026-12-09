@@ -99,6 +99,15 @@ static int cl_place(const uint8_t *area, uint8_t pad, const struct cl_range *ext
     return -1;
 }
 
+/* one more piece, placed after the others and around them: their places count as taken, with the margin, so where
+ * they go never depends on it. extra[] needs room for np more entries past nextra. 1 = placed (one->va). */
+static int cl_place_one_more(const uint8_t *area, uint8_t pad, struct cl_range *extra, int nextra,
+                             const struct cl_piece *placed, int np, struct cl_piece *one) {
+    for (int k = 0; k < np; k++)
+        extra[nextra + k].va = placed[k].va, extra[nextra + k].len = placed[k].len;
+    return cl_place(area, pad, extra, nextra + np, one, 1) < 0;
+}
+
 /* the known VI-Patch pieces that are present (any non-zero byte in their range): taken whole, zeros included */
 static int cl_known_present(const uint8_t *area, uint8_t pad, struct cl_range *out, int cap, const char **who) {
     int m = 0;

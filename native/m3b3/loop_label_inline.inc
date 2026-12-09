@@ -1489,6 +1489,7 @@ static void inline_chain_into(void *cb, const uint32_t *label, uint64_t prev)
 #include "fsr4_f4s.inc" /* F4s: FSR 3.1 frame generation beside FSR4 (dry) and the FG block's GPU timestamps */
 #include "fsr4_rstat.inc" /* the OnionHEN overlay's DRAWS and GPU TIME, measured in the game (stat-unit design) */
 #include "fsr4_f4v.inc" /* F4v: the remote screenshot - the display buffer just flipped, saved by mvview's writer */
+#include "gfxset.inc" /* F4z: the game's graphics settings (the payload's probe) and an A/B record per change */
 #endif
 
 static void inline_counters_append(void)

@@ -14,6 +14,16 @@ unsigned one_threadblob_len(void); /* part_m3b3c.c */
 static int g_cl_pid = -1, g_cl_ok = 0;
 static uint8_t g_cl_pad = 0; /* the padding byte of this game process (cl_pad_byte) */
 static struct cl_piece g_cl[3];
+/* the Graphics settings tab's code (gfxtab.inc, V0.10 TEST 5V): a fourth piece, wanted only with its switch. It is
+ * placed after ours and around them, so where ours go never depends on it; no room for it = no tab (g_gt_va 0). Its
+ * usual place is clear of our pieces' usual places, of the built-in patches' code and of every VI-Patch piece.
+ * GT_LEN / GT_PREF: gfxtab_build.h (the tab's copy and the text lookup's instructions, one piece). */
+#include "gfxtab_build.h"
+static uint32_t g_gt_va;
+/* F4z: the graphics settings probe's code (gfxprobe.inc, 36 bytes): a fifth piece, placed after the tab's, around
+ * all the others; no room = no probe (g_gpb_va 0) */
+#include "gfxprobe_build.h"
+static uint32_t g_gpb_va;
 
 /* 1 = every piece has a place in this game process (computed once a pid); 0 = no room, or the code is not readable
  * yet (then not remembered: asked again at the next try) */
@@ -96,6 +106,22 @@ static int one_cave_compute(pid_t pid, uintptr_t base) {
             out("code area: %s at %#x..%#x%s\n", g_cl[k].name, g_cl[k].va, g_cl[k].va + g_cl[k].len,
                 g_cl[k].va == g_cl[k].pref ? " (its usual place)" : " (moved: its usual place is taken)");
     g_cl_ok = 1;
+    g_gt_va = 0;
+    {
+        const int n2 = ne + (psp_clear ? np : 0);
+        struct cl_piece gt = {"the Graphics settings tab", GT_PREF, GT_LEN, 0};
+        if (n2 + 3 <= CL_MAX_EXTRA && cl_place_one_more(area, pad, extra, n2, g_cl, 3, &gt))
+            g_gt_va = gt.va;
+    }
+    g_gpb_va = 0;
+    {
+        const int n2 = ne + (psp_clear ? np : 0);
+        const struct cl_piece placed[4] = {g_cl[0], g_cl[1], g_cl[2], {"the Graphics settings tab", g_gt_va, GT_LEN, g_gt_va}};
+        const int npl = g_gt_va ? 4 : 3;
+        struct cl_piece gp = {"the graphics settings probe", GPB_PREF, GPB_LEN, 0};
+        if (n2 + npl <= CL_MAX_EXTRA && cl_place_one_more(area, pad, extra, n2, placed, npl, &gp))
+            g_gpb_va = gp.va;
+    }
     return 1;
 }
 

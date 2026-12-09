@@ -237,17 +237,42 @@ int main(int argc, char **argv)
     t0 = std::chrono::steady_clock::now();
     md_convert(cv, col, alpha, v.hdr);
     const double t_convert = ms_since(t0);
-    /* the stats overlay, with sample readings */
-    uint16_t *scv = (uint16_t *)aligned_alloc(64, (size_t)MS_W * MS_H * 8u);
-    uint32_t *scol = (uint32_t *)aligned_alloc(64, (size_t)MS_TW * MS_TH * MD_TILE_TEXELS * 4u);
-    uint8_t *salpha = (uint8_t *)aligned_alloc(64, (size_t)MS_TW * MS_TH * MD_TILE_TEXELS);
-    const md_stats_view sv = {40, 120, 63, 71, 47, 2230, 38, 186};
+    /* the stats overlay, with sample readings. F4z: MD_BAR=1 / MD_BAR=2 draw the OnionHEN-look bar at the top / bottom
+     * centre instead of the corner overlay (THIET-KE-F4Z 7.2's sample; MD_BAR_WORST=1: the widest values) */
+    const int bar = getenv("MD_BAR") ? atoi(getenv("MD_BAR")) : 0;
+    uint16_t *scv = (uint16_t *)aligned_alloc(64, (size_t)MB_W * MB_H * 8u);
+    uint32_t *scol = (uint32_t *)aligned_alloc(64, (size_t)MB_TW * MD_TILE_TEXELS * 4u);
+    uint8_t *salpha = (uint8_t *)aligned_alloc(64, (size_t)MB_TW * MD_TILE_TEXELS);
+    md_stats_view sv = {40, 120, 63, 71, 47, 2230, 38, 186};
     t0 = std::chrono::steady_clock::now();
-    md_render_stats(scv, sv);
-    md_convert(scv, scol, salpha, v.hdr, MS_W, MS_H);
+    md_layer sly = {MS_TX0, MS_TY0, MS_TW, MS_TH, scol, salpha, v.hdr};
+    if (bar)
+    {
+        const bool worst = getenv("MD_BAR_WORST") != nullptr;
+        sv.real_fps = 35, sv.total_fps = 50, sv.cpu_c = 66, sv.cpu_pct = 26, sv.gpu_c = 48, sv.gpu_mhz = 2230;
+        sv.fan_pct = 55, sv.power_w = 222;
+        sv.f4 = true, sv.fg_on = true, sv.real_x100 = 3460, sv.frame_x100 = 4950;
+        sv.ups = 2, sv.ul = 0, sv.rin_w = 1920, sv.rin_h = 1080, sv.rout_w = 2560, sv.rout_h = 1440;
+        sv.draws = 2572, sv.dapx = 0, sv.hdr = v.hdr ? 1 : 0;
+        if (worst)
+        {
+            sv.cpu_c = sv.gpu_c = 100, sv.cpu_pct = sv.fan_pct = 100, sv.gpu_mhz = 2230, sv.power_w = 288;
+            sv.real_x100 = 11994, sv.frame_x100 = 23988, sv.draws = 12572, sv.dapx = 12, sv.ul = 2;
+            sv.rin_w = 1708, sv.rin_h = 1067, sv.rout_w = 3840, sv.rout_h = 2400;
+        }
+        sv.bottom = bar == 2;
+        const int rows = md_render_bar(scv, sv);
+        md_convert(scv, scol, salpha, v.hdr, MB_W, MB_H);
+        sly = md_layer{MB_TX0, bar == 2 ? MB_TY_BOTTOM : MB_TY_TOP, MB_TW, 1u, scol, salpha, v.hdr};
+        printf("stats bar: %d row(s), ", rows);
+    }
+    else
+    {
+        md_render_stats(scv, sv);
+        md_convert(scv, scol, salpha, v.hdr, MS_W, MS_H);
+    }
     printf("stats overlay: render + convert %.1f ms\n", ms_since(t0));
-    const md_layer ly[2] = {{MD_TX0, MD_TY0, MD_TW, MD_TH, col, alpha, v.hdr},
-                            {MS_TX0, MS_TY0, MS_TW, MS_TH, scol, salpha, v.hdr}};
+    const md_layer ly[2] = {{MD_TX0, MD_TY0, MD_TW, MD_TH, col, alpha, v.hdr}, sly};
     md_copy_frame(dst, src, bytes, nullptr, 0); /* warm-up: the buffers' first touch */
     double t_copy = 1e9, t_plain = 1e9;
     for (int rep = 0; rep < 5; rep++)

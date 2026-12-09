@@ -6,7 +6,8 @@ numpy):
         [the render the game launched with: 0 1440p, 1 1080p, -1 no Render resolution row]
 Writes <out-prefix>-sdr.png, -hdr.png (1920 x 1080) and -sdr-crop.png, -hdr-crop.png (the menu at full size).
 MD_DEFS (environment) adds compiler definitions, e.g. MD_DEFS='-DMD_VERSION="V0.9"' for pictures without the TEST label;
-MD_PRO=1 / MD_PRO_TAA=1 draw a PS5 Pro's Upscaling page (menu_preview.cpp)."""
+MD_PRO=1 / MD_PRO_TAA=1 draw a PS5 Pro's Upscaling page (menu_preview.cpp). MD_BAR=1 / 2 (F4z): the OnionHEN-look stats
+bar at the top / bottom centre, also cropped to -sdr-bar.png / -hdr-bar.png; MD_BAR_WORST=1 its widest values."""
 import os
 import subprocess
 import sys
@@ -84,4 +85,7 @@ for hdr in (0, 1):
     pic.resize((1920, 1080), Image.LANCZOS).save(f'{prefix}-{tag}.png')
     pic.crop((RX - 120, RY - 80, RX + RW + 120, RY + RH + 80)).save(f'{prefix}-{tag}-crop.png')
     pic.crop((0, 0, 900, 640)).save(f'{prefix}-{tag}-stats.png')  # the stats overlay, top left
+    if os.environ.get('MD_BAR'):  # F4z: the bar's tile row, top or bottom centre (menu_preview.cpp)
+        y0 = 2048 if os.environ['MD_BAR'] == '2' else 0
+        pic.crop((768, y0, 3072, min(y0 + 128, 2160))).save(f'{prefix}-{tag}-bar.png')
 print('wrote', prefix + '-{sdr,hdr}{,-crop}.png')

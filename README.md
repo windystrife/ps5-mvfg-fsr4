@@ -144,17 +144,19 @@ Every change is saved at once and kept for the next launch.
 |---|---|
 | **Main** | Preset (`AUTO` / `QUALITY` / `PERFORMANCE` / yours), Mode (`40→120`, `60→120`, `30→60`, `UNLOCKED`, `OFF`), Generator, Sharpness, Color & contrast |
 | **Tuning** | HUD, UI masks, Scene changes, Character guard, LSFG flow scale, LSFG in HDR, Anti-Lag, Save as preset |
-| **Upscaling** | Upscaler, Output (1440p / 4K), Render resolution, Texture detail, Keep after restart |
+| **Upscaling** | Upscaler, Output (1440p / 4K), Render resolution, Texture detail, Keep after restart, Graphics menu |
 | **Game patches** | Overlay, Motion blur, Skip intro logos, Dynamic weather, Story Mode Weather Fix, Field of view, Auto-launch, Your XML patches |
 
 A small banner in the top-right corner says when frame generation starts and when a resolution change is applied.
 
-<img align="right" src="docs/readme/overlay.png" alt="The stats overlay: 40 real and 120 total fps, CPU 63 °C 47 %, GPU 71 °C 2230 MHz, fan 38 %, APU 186 W" width="320">
+**Stats bar** (Game patches > Overlay > `STATS`): [OnionHEN Mod](#recommended-onionhen-mod)'s game monitor bar, in its
+colours and layout: FRAME / REAL / GEN fps, CPU temperature and use, GPU temperature and clock, fan duty, the render
+size, draws, the upscaler, APU power and the output format, centred at the top. It moves to the bottom centre while
+OnionHEN Mod's own bar is on at the top (read from its `config.ini`); `/data/ps5-fg-statbar-top` or `-bottom` pins it,
+and `/data/ps5-fg-statbar-old` brings back the small overlay in the top-left corner. A warm reading turns amber, a hot
+one red.
 
-**Stats overlay** (Game patches > Overlay > `STATS`): real and total fps, CPU temperature and use, GPU temperature and
-clock, fan duty and APU power, in the top-left corner. A warm reading turns amber, a hot one red.
-
-<br clear="right">
+<p align="center"><img src="docs/readme/stats-bar.png" alt="The stats bar, drawn by the payload's own code over a game frame with sample readings: FRAME 49.5, REAL 34.6, GEN 14.9, CPU 66 °C 26 %, GPU 48 °C 2230 MHz, FAN 55 %, RENDER 1920x1080, DRAW 2572; second row UPS FSR4-SOLIZ 1080p to 1440p, APU 222 W, OUT SDR 8-BIT" width="100%"></p>
 
 ## Getting started
 
@@ -211,6 +213,11 @@ the payload writes is checked against the game's own bytes first and skipped if 
 - **Your own XML patches:** PS Patch System XML files in `/data/ps5-fg-patches/` (and the PS Patch System's own
   file) show up on the menu's **Your XML patches** page. An entry is applied whole or not at all, and never over the
   mod's own code.
+- **Game graphics settings:** Upscaling > **Graphics menu** `ON` (next launch) adds the game's own hidden Graphics page
+  as the first tab, `MVFG`, of its Settings menu. With `/data/ps5-fg-patch-gfxprobe` (next launch) the payload notes
+  the settings as the game runs them in `/data/ps5-framegen-logs/ps5-gfxset.txt`, and each change you make there gets
+  a before / after record: real fps, GPU time, draws (`/data/ps5-fg-gfxset-shots`: a screenshot after each). It only
+  reads; stand still while changing a row and wait about 10 s.
 - **Something wrong?** Close the game and send `/data/ps5-fg/report.zip` with your console, firmware and mode. It holds
   the session's logs and your settings, nothing else.
 
@@ -225,6 +232,8 @@ the payload writes is checked against the game's own bytes first and skipped if 
 | Story Mode Weather Fix | The season follows the story chapter (winter, spring, summer, autumn) instead of winter all game; one weather patch at a time | ZiZc3, TaPiOn-, idarius |
 | Field of view | A 10-40 % wider third-person view; first person as shipped | ZiZc3, Kemerd |
 | Close game fix | No hang (CE-108255-1) closing the game after a save; on by default | Eizovoid |
+| Lighter shadows | Simpler shadows and fog (volumetrics): GPU time for frame generation. Off by default in this fork (`/data/ps5-fg-patch-lightgfx`); next launch | Lilpez (LPZ Framegen), Roospi22 |
+| Graphics menu | The game's own hidden Graphics page as the first tab, `MVFG`, of its Settings menu: its video, advanced graphics and graphics settings, named. Off by default, experimental; next launch | OverkillLabs3 (the settings' names), ZiZc3 |
 | GPU memory -1 GiB | Room for frame generation on a base PS5, or beside PSSR on a Pro (automatic) | Lilpez (the approach), artjsalina5 |
 | PSSR at 35 % | PSSR's own settings tuned for frame generation on a Pro | bsk193 |
 
@@ -297,11 +306,17 @@ This project is built on its contributors' work. Thank you:
   **[@emrankha97](https://github.com/emrankha97)** (13.60 Pro with PSSR, #33) and
   **[@Aznracer](https://github.com/Aznracer)** (13.60 Pro tuning and packed HDR on 13.60, #34; FSR3: subtitles held over warped road, `still_ui`, #145).
 - **[@Lilpez](https://github.com/Lilpez)** ([LPZ Framegen](https://github.com/Lilpez/LPZ-Framegen), GPL-3.0): the
-  motion-blur-off patch as applied there, the launch-time GPU-memory cut and its base PS5 13.60 results, the Guard
+  motion-blur-off patch as applied there, the "Lighter shadows" patch sites (its GFX_FIX), the launch-time GPU-memory cut and its base PS5 13.60 results, the Guard
   method behind the character guard, and ideas this project adopted (launcher, crash fallback, in-game menu).
 - **[@ZiZc3](https://github.com/ZiZc3)** ([VI-Patch](https://github.com/ZiZc3/VI-Patch), GPL-3.0): the "Skip intro
   logos" patch, the "Field of view" code (VI-Patch's view cave) and the "Story Mode Weather Fix" (VI-Patch's Weather
   fix 3.3 with TaPiOn-'s chapter findings and idarius), their bytes as VI-Patch publishes them.
+- **[@Roospi22](https://github.com/Roospi22)**: the "Lighter shadows and volumetrics" game patch (ps5-mvfg #170, from
+  LPZ Framegen's GFX_FIX).
+- **OverkillLabs3** (issue 20 of HSgod's unlocker): the names, offsets and defaults of the game's 108 graphics
+  settings and of its video settings, which the "Graphics menu" rows and the settings log are named from. The Graphics
+  menu itself is ps5-mvfg's (Swordpdf/ps5-mvfg, TEST 5V), ported here; VI-Patch's "Unlock hidden settings" showed which
+  function gives the game its text and where the Settings tabs are added (no code included).
 - **[@Kemerd](https://github.com/Kemerd)** ([Broadside-RT](https://github.com/Kemerd/Broadside-RT), GPL-3.0): the
   projection filter and widen rule the "Field of view" code is built on.
 - **[@HSgod](https://github.com/HSgod)** (GPL-3.0): the "Dynamic weather" patch sites (its weather fix and 181-cycle
@@ -311,6 +326,8 @@ This project is built on its contributors' work. Thank you:
   included).
 - **[@X1NONs](https://github.com/X1NONs)** ([PrefBar](https://github.com/X1NONs/PrefBar), GPL-3.0): how the stats
   overlay reads the console's sensors (no code included).
+- **[OnionHEN Mod](https://github.com/windystrife/onionhen-mod)** (GPL-3.0): the stats bar's fields, group colours,
+  value formats and row packing, ported from its game monitor bar.
 - **Tombons** (Discord): the base PS5 L3 + R3 findings behind the automatic fix there.
 - Everyone testing in the Discord: your logs and captures made every release better.
 
