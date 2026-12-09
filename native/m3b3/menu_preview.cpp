@@ -253,11 +253,12 @@ int main(int argc, char **argv)
         sv.fan_pct = 55, sv.power_w = 222;
         sv.f4 = true, sv.fg_on = true, sv.real_x100 = 3460, sv.frame_x100 = 4950;
         sv.ups = 2, sv.ul = 0, sv.rin_w = 1920, sv.rin_h = 1080, sv.rout_w = 2560, sv.rout_h = 1440;
-        sv.draws = 2572, sv.dapx = 0, sv.hdr = v.hdr ? 1 : 0;
+        sv.draws = 2572, sv.dapx = 0, sv.prims = 1143000, sv.papx = 0, sv.hdr = v.hdr ? 1 : 0;
         if (worst)
         {
             sv.cpu_c = sv.gpu_c = 100, sv.cpu_pct = sv.fan_pct = 100, sv.gpu_mhz = 2230, sv.power_w = 288;
             sv.real_x100 = 11994, sv.frame_x100 = 23988, sv.draws = 12572, sv.dapx = 12, sv.ul = 2;
+            sv.prims = 3999995000ll, sv.papx = 12; /* "~4000.00M": rstat_pm4.h RS_PRIMS_CAP */
             sv.rin_w = 1708, sv.rin_h = 1067, sv.rout_w = 3840, sv.rout_h = 2400;
         }
         sv.bottom = bar == 2;

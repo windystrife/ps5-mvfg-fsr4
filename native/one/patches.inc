@@ -4,7 +4,11 @@
  *   fps-unlock | fps-40 | fps-full (one of the three), noblur, pssr-off, fpscounter, weather | weather-story (one of
  *   the two: the story fix wins), gpumem (base PS5),
  *   fov-110 | fov-120 | fov-130 | fov-140 (one of the four: the menu's Field of view); closefix is on unless
- *   /data/ps5-fg-patch-closefix-off (v0.7: no menu row).
+ *   /data/ps5-fg-patch-closefix-off (v0.7: no menu row); lightgfx is on by itself on a base PS5 unless
+ *   /data/ps5-fg-patch-lightgfx-off, on a Pro (or a console not known) only with /data/ps5-fg-patch-lightgfx (F4z:
+ *   ported from Swordpdf/ps5-mvfg 17acf86 - no menu row in the FSR4 fork, its Game patches page has no room);
+ *   noblur, novignette, nodarkedges, nodof, nolensflare are on unless /data/ps5-fg-patch-<id>-off (upstream's TEST 5X,
+ *   4b66bf7 / 50e9470, ported in F4z; the menu's Motion blur ON writes patch-noblur-off).
  * Then the players' own XML patches (user_patches.inc), in the same stop.
  * m2inj calls one_patch_game (M2INJ_PATCH) once for a new game process, before anything else - before the game check,
  * which then sees "PSSR off" as the 13.00 backport has it (as native/patch/pssroff.elf does).
@@ -134,6 +138,27 @@ static int gp_is_fps(const char *id) {
 }
 /* the Field of view presets: the same code and hooks, each with its own value word - one at a time */
 static int gp_is_fov(const char *id) { return strncmp(id, "fov-", 4) == 0; }
+/* built in since upstream's TEST 5X (Swordpdf/ps5-mvfg 4b66bf7 / 50e9470, ported in F4z): on unless
+ * /data/ps5-fg-patch-<id>-off. The blur smears what frame generation interpolates; the vignette and the dark edges
+ * darken the screen's corners and edges, which frame generation warps with the world; depth of field and lens flares
+ * cost GPU time on a base PS5 (a tester 12-09: Sword's build held 30 -> 60 there, F4x without these did not) */
+static int gp_is_builtin(const char *id) {
+    return strcmp(id, "noblur") == 0 || strcmp(id, "novignette") == 0 || strcmp(id, "nodarkedges") == 0 ||
+           strcmp(id, "nodof") == 0 || strcmp(id, "nolensflare") == 0;
+}
+/* another tool's form of a built-in patch with the same effect, counted as in place and not written over: VI-Patch's
+ * payload switches the vignette with one byte a site (jne -> jno, the same target; OF is clear after "test" and after
+ * "cmp" of a 0/1 flag with 1) */
+struct gp_alt { uint32_t addr, len; const uint8_t *bytes; };
+static const uint8_t gp_alt_vig0[] = {0x0f, 0x81, 0xa3, 0x00, 0x00, 0x00};
+static const uint8_t gp_alt_vig1[] = {0x0f, 0x81, 0x30, 0x01, 0x00, 0x00};
+static const struct gp_alt GP_ALTS[] = {{0x00e722afu, 6, gp_alt_vig0}, {0x00e724cdu, 6, gp_alt_vig1}};
+static int gp_alt_in_place(const struct gp_line *ln, const uint8_t *cur) {
+    for (size_t k = 0; k < sizeof(GP_ALTS) / sizeof(GP_ALTS[0]); k++)
+        if (GP_ALTS[k].addr == ln->addr && GP_ALTS[k].len == ln->len && memcmp(cur, GP_ALTS[k].bytes, ln->len) == 0)
+            return 1;
+    return 0;
+}
 
 /* the players' presets for the in-game menu (m3b3/menu.inc): the module cannot list a folder, so the .txt files of
  * /data/ps5-fg-presets/ (the first 10 by name) go to /data/ps5-fg-preset-list.txt here, a name a line, at launch */
@@ -473,6 +498,36 @@ int one_patch_game(int pid) {
                     model != GP_MODEL_PRO ? "this is not a PS5 Pro" : "PSSR is still live");
             want[i] = 0;
         }
+        /* lighter shadows and volumetrics (LPZ Framegen's GFX_FIX; upstream #170 / 17acf86): GPU time back for frame
+         * generation on a base PS5 - on there by itself, unless /data/ps5-fg-patch-lightgfx-off. A Pro, or a console
+         * not known, keeps the game's graphics unless /data/ps5-fg-patch-lightgfx. The -off switch wins. While it is on,
+         * the Graphics tab's sun shadow and volumetrics rows change nothing (the renderer reads the constants) */
+        if (strcmp(id, "lightgfx") == 0) {
+            if (gp_on("lightgfx-off")) {
+                if (!said)
+                    out("game patches: \"%s\" off (/data/ps5-fg-patch-lightgfx-off)\n", GP_PATCHES[i].name);
+                want[i] = 0;
+            } else if (!want[i] && model == GP_MODEL_BASE) {
+                want[i] = 1;
+                if (!said)
+                    out("game patches: base PS5: \"%s\" on by default - GPU time for frame generation "
+                        "(/data/ps5-fg-patch-lightgfx-off turns it off)\n", GP_PATCHES[i].name);
+            }
+        }
+        if (gp_is_builtin(id)) {
+            char off[32];
+            snprintf(off, sizeof(off), "%s-off", id);
+            if (gp_on(off)) {
+                if (!said)
+                    out("game patches: \"%s\" off (/data/ps5-fg-patch-%s)\n", GP_PATCHES[i].name, off);
+                want[i] = 0;
+            } else if (!want[i]) {
+                want[i] = 1;
+                if (!said)
+                    out("game patches: \"%s\" on by default (/data/ps5-fg-patch-%s turns it off)\n",
+                        GP_PATCHES[i].name, off);
+            }
+        }
         /* the close game fix: on unless /data/ps5-fg-patch-closefix-off (no menu row since v0.7 - it only fixes
          * the hang / CE-108255-1 when the game is closed from the PS menu after loading a save) */
         if (strcmp(id, "closefix") == 0 && !want[i] && !gp_on("closefix-off")) {
@@ -560,7 +615,7 @@ int one_patch_game(int pid) {
             if (rd((pid_t)pid, base + ln->addr - GP_BASE, cur, ln->len) != 0)
                 break;
             orig += memcmp(cur, ln->orig, ln->len) == 0;
-            already += memcmp(cur, ln->patch, ln->len) == 0;
+            already += memcmp(cur, ln->patch, ln->len) == 0 || gp_alt_in_place(ln, cur);
         }
         const char *what;
         if (already == p->nlines)
@@ -578,8 +633,9 @@ int one_patch_game(int pid) {
             for (uint32_t l = 0; l < p->nlines && !failed; l++) {
                 const struct gp_line *ln = &p->lines[l];
                 const uintptr_t at = base + ln->addr - GP_BASE;
-                if (rd((pid_t)pid, at, cur, ln->len) == 0 && memcmp(cur, ln->patch, ln->len) == 0)
-                    continue; /* already these bytes */
+                if (rd((pid_t)pid, at, cur, ln->len) == 0 &&
+                    (memcmp(cur, ln->patch, ln->len) == 0 || gp_alt_in_place(ln, cur)))
+                    continue; /* already these bytes (or another tool's form of them) */
                 wrote[nw++] = l;
                 if (up_write((pid_t)pid, at, ln->patch, ln->len) != 0)
                     failed = l + 1;

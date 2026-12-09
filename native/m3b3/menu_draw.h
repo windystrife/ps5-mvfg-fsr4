@@ -245,7 +245,7 @@ static const md_item MD_IT[IT_COUNT] = {
     {"✚", "Save as preset", 0, {}, ""}, /* help from md_state */
     {"▤", "Overlay", 4, {"OFF", "STATS", "GAME FPS", "BOTH"},
      "STATS: fps, temperatures, clocks, fan, APU watts (at once).\nGAME FPS: the game’s own counter (next launch)."},
-    {"≈", "Motion blur", 2, {"ON", "OFF"}, "OFF: no blur smearing the generated frames.\nApplies at the next launch."},
+    {"≈", "Motion blur", 2, {"ON", "OFF"}, "OFF (default): no blur smearing the generated frames.\nApplies at the next launch."},
     {"⇥", "Skip intro logos", 2, {"OFF", "ON"},
      "Skips the logo movie at startup (ZiZc3’s patch).\nApplies at the next launch."},
     {"☀", "Dynamic weather", 2, {"OFF", "ON"},
@@ -1159,6 +1159,8 @@ struct md_stats_view
     int ul = 0;                             /* 1 applying a resolution change, 2 not applied */
     unsigned rin_w = 0, rin_h = 0, rout_w = 0, rout_h = 0;
     int draws = -1, dapx = -1;              /* draw packets a frame; dapx: % of multi-draw packets (a floor then) */
+    long long prims = -1;                   /* primitives sent a frame (prims=, before culling); -1: unknown */
+    int papx = -1;                          /* % of the draws whose primitives were guessed (papx=) */
     int hdr = -1;                           /* OUT: 1 HDR 10-bit, 0 SDR 8-bit */
     bool bottom = false;                    /* the rows against the screen's bottom edge */
 };
@@ -1282,6 +1284,7 @@ enum
     MBF_FAN,
     MBF_RENDER,
     MBF_DRAW,
+    MBF_PRIM,
     MBF_UPS,
     MBF_APU,
     MBF_OUT,
@@ -1290,8 +1293,8 @@ enum
 static const mb_field k_mb_fields[MBF_COUNT] = {
     {"FRAME", MB_PERF, false}, {"REAL", MB_PERF, false},  {"GEN", MB_PERF, false},    {"CPU", MB_CPU, false},
     {"CPU", MB_CPU, true},     {"GPU", MB_GPU, false},    {"GPU", MB_GPU, true},      {"FAN", MB_PWR, false},
-    {"RENDER", MB_PERF, false}, {"DRAW", MB_GPU, false},  {"UPS", MB_PERF, false},    {"APU", MB_PWR, false},
-    {"OUT", MB_PERF, false}};
+    {"RENDER", MB_PERF, false}, {"DRAW", MB_GPU, false},  {"PRIM", MB_GPU, false},    {"UPS", MB_PERF, false},
+    {"APU", MB_PWR, false},    {"OUT", MB_PERF, false}};
 #define MB_ARROW "\xE2\x86\x92"
 /* fg_status.hpp detail::fps_tenths / fmt_tenths / fmt_size */
 static unsigned mb_tenths(unsigned x100)
@@ -1388,6 +1391,20 @@ static int md_render_bar(uint16_t *cv, const md_stats_view &v)
         snprintf(put(MBF_RENDER, WHITE), 64, "%ux%u", v.rin_w, v.rin_h);
     if (v.draws >= 0)
         snprintf(put(MBF_DRAW, WHITE), 64, "%s%d", v.dapx >= 5 ? "~" : "", v.draws);
+    if (v.prims > 0) /* fg_status.hpp format_prims: "845", "845K", "2.35M"; ~ when 5 % or more were guessed */
+    {
+        const char *apx = v.papx >= 5 ? "~" : "";
+        const unsigned long long p = (unsigned long long)v.prims;
+        if (p < 1000u)
+            snprintf(put(MBF_PRIM, WHITE), 64, "%s%llu", apx, p);
+        else if (p < 999500u)
+            snprintf(put(MBF_PRIM, WHITE), 64, "%s%lluK", apx, (p + 500u) / 1000u);
+        else
+        {
+            const unsigned long long h = (p + 5000u) / 10000u; /* hundredths of a million */
+            snprintf(put(MBF_PRIM, WHITE), 64, "%s%llu.%02lluM", apx, h / 100u, h % 100u);
+        }
+    }
     {
         char u[64];
         if (mb_ups(u, sizeof(u), v))

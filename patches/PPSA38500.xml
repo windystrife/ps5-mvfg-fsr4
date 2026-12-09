@@ -50,10 +50,12 @@
       <Line Type="bytes" Address="0x01b51e92" Value="e8e975810790909090909090909090909090" />
     </PatchList>
   </Metadata>
-  <Metadata Title="the game" Name="Motion blur off (cleaner generated frames)" Note="Turns the game's motion blur off at both places it is read: the blur smears what frame generation interpolates (fewer smeared edges around the player and cars). Sites from leomars32012-cyber's FPS unlocker, as used by LPZ Framegen (Lilpez). Can be combined with the other patches." Author="leomars32012-cyber / LPZ Framegen" PatchVer="1.0" AppVer="01.002.001" AppElf="eboot.bin">
+  <Metadata Title="the game" Name="Motion blur off (cleaner generated frames)" Note="Turns the game's motion blur fully off: both places the setting is read, and the blur's strength set to 0 (the setting alone only lowers it). The blur smears what frame generation interpolates (fewer smeared edges around the player and cars). Sites from leomars32012-cyber's FPS unlocker, as used by LPZ Framegen (Lilpez), and ZiZc3's No Motion Blur (VI-Patch). Can be combined with the other patches." Author="leomars32012-cyber / LPZ Framegen, ZiZc3 (VI-Patch)" PatchVer="1.0" AppVer="01.002.001" AppElf="eboot.bin">
     <PatchList>
       <Line Type="bytes" Address="0x04467792" Value="30c090909090" />
       <Line Type="bytes" Address="0x068bbf36" Value="30c090909090" />
+      <Line Type="bytes" Address="0x03cec0ef" Value="c5f857c090" />
+      <Line Type="bytes" Address="0x03cec232" Value="c5f857c090" />
     </PatchList>
   </Metadata>
   <Metadata Title="the game" Name="Locked 40 FPS (120 Hz)" Note="Untested. Flip rate 2 with 120 HZ forced: every 3rd vblank = even 40 fps. Enable only one the game patch." Author="Criminal + flip-rate edit" PatchVer="1.0" AppVer="01.002.001" AppElf="eboot.bin">
@@ -231,11 +233,38 @@
       <Line Type="bytes" Address="0x0a2c9f08" Value="8c000000" />
     </PatchList>
   </Metadata>
-  <Metadata Title="the game" Name="Lighter shadows and volumetrics (base PS5 headroom)" Note="Shadow map at tier 1 (1280, as LPZ Framegen names it) and the volumetrics (raymarch and light) at tier 0: GPU time back for frame generation on a base PS5. In the FSR4 fork it is off by default: /data/ps5-fg-patch-lightgfx (next launch) - measured A/B first. Sites and values from LPZ Framegen (Lilpez). Can be combined with the other patches." Author="LPZ Framegen (Lilpez)" PatchVer="1.0" AppVer="01.002.001" AppElf="eboot.bin">
+  <Metadata Title="the game" Name="Lighter shadows and volumetrics (base PS5 headroom)" Note="Shadow map at tier 1 (1280, as LPZ Framegen names it) and the volumetrics (raymarch and light) at tier 0: GPU time back for frame generation on a base PS5. The frame generation payload puts it on by itself on a base PS5 (/data/ps5-fg-patch-lightgfx-off leaves it out, /data/ps5-fg-patch-lightgfx puts it on a Pro). Sites and values from LPZ Framegen (Lilpez). Can be combined with the other patches." Author="LPZ Framegen (Lilpez)" PatchVer="1.0" AppVer="01.002.001" AppElf="eboot.bin">
     <PatchList>
       <Line Type="bytes" Address="0x04374417" Value="b80100000090" />
       <Line Type="bytes" Address="0x043741b9" Value="31c090909090" />
       <Line Type="bytes" Address="0x043741c5" Value="31c090909090" />
+    </PatchList>
+  </Metadata>
+  <Metadata Title="the game" Name="No vignette" Note="Removes the dark corners the game draws when driving fast or aiming: frame generation warps that screen-fixed darkening with the world (a dark band at the bottom corners at speed). ZiZc3's No Vignette (VI-Patch)." Author="ZiZc3 (VI-Patch)" PatchVer="1.0" AppVer="01.002.001" AppElf="eboot.bin">
+    <PatchList>
+      <Line Type="bytes" Address="0x00e722af" Value="e9a400000090" />
+      <Line Type="bytes" Address="0x00e724cd" Value="e93101000090" />
+    </PatchList>
+  </Metadata>
+  <Metadata Title="the game" Name="No dark edges" Note="Removes the dark shading at the top, bottom and sides of the screen (not the vignette, so both can be on). OverkillLabs3's research and patch, as VI-Patch publishes it." Author="OverkillLabs3 (VI-Patch)" PatchVer="1.0" AppVer="01.002.001" AppElf="eboot.bin">
+    <PatchList>
+      <Line Type="bytes" Address="0x068b7466" Value="c5f81005e2767c03" />
+      <Line Type="bytes" Address="0x068b7481" Value="c5fa100557f77d03" />
+      <Line Type="bytes" Address="0x068b748f" Value="c5f8c60548f77d034c" />
+      <Line Type="bytes" Address="0x068b754b" Value="c5fa10058df67d03" />
+      <Line Type="bytes" Address="0x068b7559" Value="c5f8c6057ef67d034c" />
+    </PatchList>
+  </Metadata>
+  <Metadata Title="the game" Name="No depth of field" Note="Turns off the depth of field blur, so the background stays sharp. ZiZc3's No depth of field (VI-Patch)." Author="ZiZc3 (VI-Patch)" PatchVer="1.0" AppVer="01.002.001" AppElf="eboot.bin">
+    <PatchList>
+      <Line Type="bytes" Address="0x044252bb" Value="00" />
+    </PatchList>
+  </Metadata>
+  <Metadata Title="the game" Name="No lens flare" Note="Removes lens flares from the sun and lights. ZiZc3's No lens flare (VI-Patch); VI-Patch's No Bloom uses the same places, enable only one of the two." Author="ZiZc3 (VI-Patch)" PatchVer="1.0" AppVer="01.002.001" AppElf="eboot.bin">
+    <PatchList>
+      <Line Type="bytes" Address="0x00e7300e" Value="94ade917" />
+      <Line Type="bytes" Address="0x00e72ff4" Value="94ade917" />
+      <Line Type="bytes" Address="0x00e727e9" Value="c5fa100577a34509e9f607000090909090909090909090" />
     </PatchList>
   </Metadata>
 </Patch>

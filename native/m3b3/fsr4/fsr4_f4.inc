@@ -4016,7 +4016,12 @@ static void *f4_status_thread(void *)
                 at += strlen(k);
                 return *at >= '0' && *at <= '9' ? (int)strtol(at, nullptr, 10) : -1;
             };
-            bar.draws = key(" draws="), bar.dapx = key(" dapx=");
+            bar.draws = key(" draws="), bar.dapx = key(" dapx="), bar.papx = key(" papx=");
+            {
+                const char *at = strstr(rkeys, " prims="); /* up to 4e9: not an int */
+                at = at ? at + 7 : nullptr;
+                bar.prims = at && *at >= '0' && *at <= '9' ? strtoll(at, nullptr, 10) : -1;
+            }
             menu_bar_f4_put(bar);
             gfxset_tick(rkeys, bar.real_x100); /* F4z: ps5-gfxset.txt (reads only) */
         }

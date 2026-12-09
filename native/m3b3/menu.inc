@@ -406,7 +406,7 @@ static void mp_builtins(void)
 static void mp_stock(mp_preset &p)
 {
     memset(p.v, -1, sizeof(p.v));
-    p.v[IT_MODE] = MODE_30_60, p.v[IT_GEN] = GEN_MOTION, p.v[IT_RCAS] = 0, p.v[IT_COLOR] = 0, p.v[IT_BLUR] = BLUR_ON;
+    p.v[IT_MODE] = MODE_30_60, p.v[IT_GEN] = GEN_MOTION, p.v[IT_RCAS] = 0, p.v[IT_COLOR] = 0, p.v[IT_BLUR] = BLUR_OFF;
     p.v[IT_HUD] = HUD_DETECT, p.v[IT_UIMASK] = UIM_ON, p.v[IT_SCENE] = SCENE_REAL, p.v[IT_GUARD] = GUARD_ON;
     p.v[IT_FLOW] = 0, p.v[IT_ANTILAG] = 0;
 }
@@ -1065,7 +1065,8 @@ static void menu_read_switches(void)
     g_ival[IT_ANTILAG] = flag_on("antilag") ? 1 : 0;
     g_ival[IT_ULKEEP] = flag_on("upscale-keep") ? 1 : 0;
     g_ival[IT_OVERLAY] = (flag_on("stats") ? OVL_STATS : 0) | (flag_on("patch-fpscounter") ? OVL_GAME : 0);
-    g_ival[IT_BLUR] = flag_on("patch-noblur") ? BLUR_OFF : BLUR_ON;
+    /* blur: off by default since F4z (upstream's TEST 5X, native/one/patches.inc); ON = /data/ps5-fg-patch-noblur-off */
+    g_ival[IT_BLUR] = flag_on("patch-noblur-off") ? BLUR_ON : BLUR_OFF;
     g_ival[IT_SKIPINTRO] = flag_on("patch-skipintro") ? 1 : 0;
     g_ival[IT_WEATHER] = flag_on("patch-weather") ? 1 : 0;
     g_ival[IT_WSTORY] = flag_on("patch-weather-story") ? 1 : 0;
@@ -1158,7 +1159,8 @@ static void menu_write_switches(void)
      * close game fix are no menu rows any more: GPU memory goes on by itself where it is needed, the close fix is on
      * unless /data/ps5-fg-patch-closefix-off - the menu leaves both switches alone, and PSSR's */
     flag_set("patch-fpscounter", (g_ival[IT_OVERLAY] & OVL_GAME) != 0);
-    flag_set("patch-noblur", g_ival[IT_BLUR] == BLUR_OFF);
+    flag_set("patch-noblur-off", g_ival[IT_BLUR] == BLUR_ON);
+    flag_set("patch-noblur", g_ival[IT_BLUR] == BLUR_OFF); /* what builds before F4z read */
     flag_set("patch-skipintro", g_ival[IT_SKIPINTRO] == 1);
     flag_set("patch-weather", g_ival[IT_WEATHER] == 1);
     flag_set("patch-weather-story", g_ival[IT_WSTORY] == 1);
@@ -1813,6 +1815,8 @@ struct menu_bar_f4
     int ul;                           /* ul=: 1 applying, 2 not applied */
     unsigned rin_w, rin_h, rout_w, rout_h;
     int draws, dapx;                  /* draws= / dapx= (-1: -) */
+    long long prims;                  /* prims= (-1: -) */
+    int papx;                         /* papx= (-1: -) */
 };
 static menu_bar_f4 g_bar_f4[2];
 static volatile uint32_t g_bar_f4_seq = 0; /* the slot last written: seq & 1 (0: none yet) */
@@ -1843,6 +1847,7 @@ static void menu_bar_fill(md_stats_view &v)
         v.ups = b.ups, v.ul = b.ul;
         v.rin_w = b.rin_w, v.rin_h = b.rin_h, v.rout_w = b.rout_w, v.rout_h = b.rout_h;
         v.draws = b.draws, v.dapx = b.dapx;
+        v.prims = b.prims, v.papx = b.papx;
     }
     v.hdr = menu_hdr_now() ? 1 : 0;
 }
