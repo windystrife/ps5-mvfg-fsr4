@@ -32,6 +32,11 @@ struct xp_entry {
     size_t body, body_end; /* the entry's text between <Metadata ...> and </Metadata> (empty when self-closed) */
     uint32_t id;           /* FNV-1a of the name and every line: an edited patch is a new one (switched off again) */
     uint32_t imagebase;    /* its ImageBase attribute, XP_BASE when there is none */
+    /* the PS Patch System's own key for the entry (its !_settings.xml says "enabled" by it): its string id
+     * (xp_sid) of Title ^ Name ^ AppElf, whole and decoded as its XML reader does, and of the AppVer list item it
+     * would match (XP_PSP_APPVER or "mask"; psp_ver_ok 0 = none, so it never writes the entry) */
+    uint32_t psp_sid, psp_ver_sid;
+    int psp_ver_ok;
     int nlines, unsupported, bad;
     char why[XP_WHY_MAX]; /* the first problem, in words ("" = none) */
 };
@@ -172,6 +177,123 @@ static void xp_attr_text(const char *tag, const char *tag_end, const char *name,
     while (vs < ve && xp_unescape(vs, ve, out, cap) == (size_t)-1)
         ve--; /* too long: keep what fits */
 }
+
+/* ---- the PS Patch System's entry key (ps-patch-system: shared/stringid.h, patch-server/patch_web_xml.cpp) ----
+ * Its string id: 32-bit FNV-1a over a char that is signed on the console (a byte past 0x7f sign-extends). An entry
+ * is switched on there when its !_settings.xml has <Patch hash="%08x of the id of subdir ^ file ^ Name ^ Title ^
+ * AppElf ^ the matched AppVer" enabled="true">. Attribute text is taken as its XML reader (pugixml, default flags)
+ * gives it: the five named entities and &#N; / &#xH; (as UTF-8) decoded, CR LF / CR / LF / tab as one space. */
+#define XP_SID_BASE 0x811c9dc5u
+static uint32_t xp_sid_byte(uint32_t h, unsigned char c) {
+    return 0x01000193u * (h ^ (uint32_t)(int32_t)(signed char)c);
+}
+static uint32_t xp_sid_str(const char *s) {
+    uint32_t h = XP_SID_BASE;
+    while (*s)
+        h = xp_sid_byte(h, (unsigned char)*s++);
+    return h;
+}
+static uint32_t xp_sid_utf8(uint32_t h, unsigned long cp) {
+    if (cp < 0x80)
+        return xp_sid_byte(h, (unsigned char)cp);
+    if (cp < 0x800)
+        return xp_sid_byte(xp_sid_byte(h, (unsigned char)(0xc0 | (cp >> 6))), (unsigned char)(0x80 | (cp & 0x3f)));
+    if (cp < 0x10000) {
+        h = xp_sid_byte(h, (unsigned char)(0xe0 | (cp >> 12)));
+        h = xp_sid_byte(h, (unsigned char)(0x80 | ((cp >> 6) & 0x3f)));
+        return xp_sid_byte(h, (unsigned char)(0x80 | (cp & 0x3f)));
+    }
+    h = xp_sid_byte(h, (unsigned char)(0xf0 | (cp >> 18)));
+    h = xp_sid_byte(h, (unsigned char)(0x80 | ((cp >> 12) & 0x3f)));
+    h = xp_sid_byte(h, (unsigned char)(0x80 | ((cp >> 6) & 0x3f)));
+    return xp_sid_byte(h, (unsigned char)(0x80 | (cp & 0x3f)));
+}
+/* the id of [s, e) decoded, fed on from h; a NUL ends it (as it ends the reader's string) */
+static uint32_t xp_sid_text(uint32_t h, const char *s, const char *e) {
+    while (s < e && *s) {
+        const char c = *s++;
+        if (c == '\r') {
+            if (s < e && *s == '\n')
+                s++;
+            h = xp_sid_byte(h, ' ');
+            continue;
+        }
+        if (c == '\n' || c == '\t') {
+            h = xp_sid_byte(h, ' ');
+            continue;
+        }
+        if (c == '&') {
+            const char *semi = s;
+            while (semi < e && semi - s < 12 && *semi != ';')
+                semi++;
+            if (semi < e && *semi == ';') {
+                const size_t k = (size_t)(semi - s);
+                long cp = -1;
+                if (k == 3 && memcmp(s, "amp", 3) == 0)
+                    cp = '&';
+                else if (k == 2 && memcmp(s, "lt", 2) == 0)
+                    cp = '<';
+                else if (k == 2 && memcmp(s, "gt", 2) == 0)
+                    cp = '>';
+                else if (k == 4 && memcmp(s, "quot", 4) == 0)
+                    cp = '"';
+                else if (k == 4 && memcmp(s, "apos", 4) == 0)
+                    cp = '\'';
+                else if (k >= 2 && s[0] == '#') {
+                    char num[12];
+                    memcpy(num, s + 1, k - 1);
+                    num[k - 1] = 0;
+                    char *ep = NULL;
+                    const int hex = num[0] == 'x';
+                    cp = (hex ? num[1] : num[0]) ? strtol(num + hex, &ep, hex ? 16 : 10) : -1;
+                    if (!ep || *ep || cp < 0 || cp > 0x10ffff)
+                        cp = -1;
+                }
+                if (cp >= 0) {
+                    h = xp_sid_utf8(h, (unsigned long)cp);
+                    s = semi + 1;
+                    continue;
+                }
+            }
+        }
+        h = xp_sid_byte(h, (unsigned char)c);
+    }
+    return h;
+}
+/* the id of an attribute's decoded text ("" when it is not there, as the reader gives a missing one) */
+static uint32_t xp_sid_attr(const char *tag, const char *tag_end, const char *name) {
+    const char *vs, *ve;
+    return xp_attr_raw(tag, tag_end, name, &vs, &ve) ? xp_sid_text(XP_SID_BASE, vs, ve) : XP_SID_BASE;
+}
+#ifdef XP_PSP_APPVER
+/* the AppVer list item the PS Patch System matches (split at ',', spaces and tabs trimmed): XP_PSP_APPVER or "mask",
+ * the first that is either */
+static void xp_psp_ver(const char *tag, const char *tag_end, struct xp_entry *e) {
+    const char *vs, *ve;
+    if (!xp_attr_raw(tag, tag_end, "AppVer", &vs, &ve))
+        return;
+    char list[256];
+    if (xp_unescape(vs, ve, list, sizeof(list)) == (size_t)-1)
+        return;
+    for (char *p = list; *p;) {
+        char *q = strchr(p, ',');
+        char *next = q ? q + 1 : p + strlen(p);
+        if (q)
+            *q = 0;
+        while (*p == ' ' || *p == '\t')
+            p++;
+        size_t n = strlen(p);
+        while (n && (p[n - 1] == ' ' || p[n - 1] == '\t'))
+            p[--n] = 0;
+        if (strcmp(p, XP_PSP_APPVER) == 0 || strcmp(p, "mask") == 0) {
+            e->psp_ver_sid = xp_sid_str(p);
+            e->psp_ver_ok = 1;
+            return;
+        }
+        p = next;
+    }
+}
+#endif
 
 /* ---- the file ---- */
 /* 1: the file's <TitleID> list names tid; 0: it lists only other titles; -1: it has no <TitleID> list */
@@ -388,6 +510,10 @@ static int xp_next_entry(const char *buf, size_t len, size_t *pos, struct xp_ent
     xp_attr_text(t, te, "Note", e->note, sizeof(e->note));
     xp_attr_text(t, te, "AppVer", e->appver, sizeof(e->appver));
     xp_attr_text(t, te, "AppElf", e->appelf, sizeof(e->appelf));
+    e->psp_sid = xp_sid_attr(t, te, "Title") ^ xp_sid_attr(t, te, "Name") ^ xp_sid_attr(t, te, "AppElf");
+#ifdef XP_PSP_APPVER
+    xp_psp_ver(t, te, e);
+#endif
     if (!e->name[0])
         snprintf(e->name, sizeof(e->name), "(no name)");
     e->imagebase = XP_BASE;

@@ -36,6 +36,9 @@ jobs:
       - name: Code area layout host test
         run: bash native/one/tests/run_cave_layout_test.sh
 
+      - name: Code area vs the PS Patch System's switched-on entries host test
+        run: bash native/one/tests/run_cave_psp_test.sh
+
       - name: Graphics settings tab host test
         run: bash native/one/tests/run_gfxtab_test.sh
 

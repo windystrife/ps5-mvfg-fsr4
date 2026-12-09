@@ -59,9 +59,11 @@ static int wr(pid_t pid, uintptr_t addr, const void *src, size_t n) {
 
 #define UP_HOST_TEST 1
 static char g_dir[256], g_psp[300], g_ours[300], g_list[300], g_flag[300], g_allow[300], g_allow_res[300];
+static char g_pspset[300] = "/nonexistent/!_settings.xml";
 #define UP_ALLOW_WEATHER g_allow
 #define UP_ALLOW_RES g_allow_res
 #define UP_PSP_XML g_psp
+#define UP_PSP_SETTINGS g_pspset
 #define UP_DIR g_ours
 #define UP_LIST g_list
 #define UP_FLAG_PREFIX g_flag
@@ -549,21 +551,69 @@ static void test_psp_padding(void) {
                PE("Other elf", " AppElf=\"libfoo.prx\"", "0x0936b200", "cc")
                "<Metadata Name=\"Old version\" AppVer=\"01.000.000\"><PatchList>"
                "<Line Type=\"bytes\" Address=\"0x0936b300\" Value=\"cc\"/></PatchList></Metadata>\n"
+               /* the key's decoding: &#233; as UTF-8, &amp;, a raw tab as a space, the AppVer list's "mask" */
+               "<Metadata Title=\"GTA\tVI\" Name=\"Caf&#233; &amp; view\" AppVer=\" mask , 01.000.000\"><PatchList>"
+               "<Line Type=\"bytes\" Address=\"0x0936b500\" Value=\"cc\"/></PatchList></Metadata>\n"
                "</Patch>\n");
     char p[400];
     snprintf(p, sizeof(p), "%s/ours.xml", g_ours);
     put(p, "<Patch><TitleID><ID>PPSA38500</ID></TitleID>\n" PE("Ours in the padding", "", "0x0936b400", "cc") "</Patch>\n");
 #undef PE
+    /* no settings file: the PS Patch System writes none of its entries */
+    snprintf(g_pspset, sizeof(g_pspset), "%s/!_settings.xml", g_dir);
     up_load();
-    CHECK(up_nfiles == 2 && up_n == 7, "files %d entries %d (2 and 7 expected)", up_nfiles, up_n);
+    CHECK(up_nfiles == 2 && up_n == 8, "files %d entries %d (2 and 8 expected)", up_nfiles, up_n);
+    CHECK(up_psp_set == -1, "no settings file: up_psp_set %d (-1 expected)", up_psp_set);
     uint32_t va[16], len[16];
-    const int n = up_psp_padding_ranges(va, len, 16, 0x8f69300u, 0x8f6c000u);
-    CHECK(n == 3, "padding lines %d (3 expected)", n);
-    const uint32_t want_va[3] = {0x8f6a400u, 0x8f692f0u, 0x8f6b100u}, want_len[3] = {7, 20, 1};
-    for (int i = 0; i < 3 && i < n; i++)
+    const int n = up_psp_padding_ranges(va, len, 16, 0x8f69300u, 0x8f6c000u, 0);
+    CHECK(n == 4, "padding lines %d (4 expected)", n);
+    const uint32_t want_va[4] = {0x8f6a400u, 0x8f692f0u, 0x8f6b100u, 0x8f6b500u}, want_len[4] = {7, 20, 1, 1};
+    for (int i = 0; i < 4 && i < n; i++)
         CHECK(va[i] == want_va[i] && len[i] == want_len[i], "padding line %d: %#x+%u (%#x+%u expected)", i, va[i],
               len[i], want_va[i], want_len[i]);
-    CHECK(up_psp_padding_ranges(va, len, 1, 0x8f69300u, 0x8f6c000u) == 1, "at most cap lines");
+    CHECK(up_psp_padding_ranges(va, len, 1, 0x8f69300u, 0x8f6c000u, 0) == 1, "at most cap lines");
+    CHECK(up_psp_padding_ranges(va, len, 16, 0x8f69300u, 0x8f6c000u, 1) == 0, "no settings file: none switched on");
+    CHECK(strstr(g_out, "has no settings file") != NULL, "the log says there is no settings file");
+
+    /* its settings: keys from tests/psp_key.py (the PS Patch System's stringid_l and
+     * calc_hash re-done in Python): Weather eae596d9 on, Straddles 57989dd8 off, Base zero 80cf54c0 "1", the decoded
+     * one 95570c3f "yes"; another game's key on; an upper-case key (it compares the text) does not count */
+    put(g_pspset, "<?xml version=\"1.0\"?>\n<Settings apply_120hz=\"true\">\n"
+                  "  <Patch hash=\"eae596d9\" enabled=\"true\"/>\n"
+                  "  <Patch hash=\"57989dd8\" enabled=\"false\"/>\n"
+                  "  <Patch hash=\"80cf54c0\" enabled=\"1\"/>\n"
+                  "  <Patch hash=\"95570c3f\" enabled=\"yes\"/>\n"
+                  "  <Patch hash=\"deadbeef\" enabled=\"true\"/>\n"
+                  "  <Patch hash=\"EAE596D9\" enabled=\"true\"/>\n"
+                  "</Settings>\n");
+    g_out[0] = 0;
+    up_load();
+    CHECK(up_psp_set == 4, "settings: up_psp_set %d (4 expected)", up_psp_set);
+    for (int k = 0; k < up_n; k++)
+        if (strcmp(up_ents[k].e.name, "Weather") == 0)
+            CHECK(up_psp_key(&up_ents[k].e) == 0xeae596d9u, "Weather's key %08x (eae596d9 expected)",
+                  up_psp_key(&up_ents[k].e));
+        else if (strncmp(up_ents[k].e.name, "Caf", 3) == 0)
+            CHECK(up_psp_key(&up_ents[k].e) == 0x95570c3fu, "the decoded entry's key %08x (95570c3f expected)",
+                  up_psp_key(&up_ents[k].e));
+    const int non = up_psp_padding_ranges(va, len, 16, 0x8f69300u, 0x8f6c000u, 1);
+    const uint32_t on_va[3] = {0x8f6a400u, 0x8f6b100u, 0x8f6b500u};
+    CHECK(non == 3, "switched-on padding lines %d (3 expected)", non);
+    for (int i = 0; i < 3 && i < non; i++)
+        CHECK(va[i] == on_va[i], "switched-on line %d at %#x (%#x expected)", i, va[i], on_va[i]);
+    char names[256];
+    up_psp_on_names(names, sizeof(names), 0x8f69300u, 0x8f6c000u);
+    CHECK(strcmp(names, "\"Weather\", \"Base zero\", \"Caf? & view\"") == 0, "names: %s", names);
+    CHECK(strstr(g_out, "writes 3 of its file's entries itself at launch") != NULL, "the log counts 3 switched on");
+
+    /* a settings path it cannot read (a directory): every entry counts as switched on */
+    unlink(g_pspset);
+    mkdir(g_pspset, 0777);
+    up_load();
+    CHECK(up_psp_set == -2, "unreadable settings: up_psp_set %d (-2 expected)", up_psp_set);
+    CHECK(up_psp_padding_ranges(va, len, 16, 0x8f69300u, 0x8f6c000u, 1) == 4, "unreadable settings: all 4 count");
+    rmdir(g_pspset);
+    snprintf(g_pspset, sizeof(g_pspset), "/nonexistent/!_settings.xml");
     char cmd[400];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_dir);
     if (system(cmd) != 0)

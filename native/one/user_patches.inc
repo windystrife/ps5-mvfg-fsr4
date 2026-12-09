@@ -17,9 +17,10 @@
  *            - every line is logged with the bytes it replaced. */
 #include <dirent.h>
 
+#define UP_APPVER "01.002.001" /* the build every address here is for (game_patches.h, fingerprint.h) */
+#define XP_PSP_APPVER UP_APPVER /* xml_patches.h: the AppVer item the PS Patch System matches on this build */
 #include "xml_patches.h"
 
-#define UP_APPVER "01.002.001" /* the build every address here is for (game_patches.h, fingerprint.h) */
 /* the paths: overridable for the host test (tests/user_patches_test.c) */
 #ifndef UP_PSP_XML
 #define UP_PSP_XML "/data/user/patches/xml_prospero/" TITLE_ID ".xml"
@@ -33,6 +34,13 @@
 #ifndef UP_FLAG_PREFIX
 #define UP_FLAG_PREFIX "/data/ps5-fg-xml-" /* + the entry's id: switched on (the menu writes it) */
 #endif
+/* which of its file's entries the PS Patch System itself writes at launch: its settings, by entry key (xml_patches.h,
+ * xp_sid). Its server reads this file at every launch and writes nothing when it is not there. */
+#ifndef UP_PSP_SETTINGS
+#define UP_PSP_SETTINGS "/data/user/patches/xml_prospero/!_settings.xml"
+#endif
+#define UP_PSP_SUBDIR "xml_prospero"
+#define UP_PSP_FILE TITLE_ID ".xml"
 #define UP_MAX_FILES 16
 #define UP_MAX_BYTES (1u << 20) /* one file */
 #define UP_MAX 64               /* entries kept */
@@ -51,6 +59,90 @@ static struct {
 } up_files[UP_MAX_FILES];
 static int up_nfiles, up_n, up_want;
 static struct up_ent up_ents[UP_MAX];
+#define UP_PSP_SHOWN "xml_prospero/" TITLE_ID ".xml" /* the PS Patch System's own file, as up_load names it */
+static int up_is_psp_file(int f) {
+    return strcmp(up_files[f].name, UP_PSP_SHOWN) == 0;
+}
+
+/* the PS Patch System's settings (UP_PSP_SETTINGS), read once a launch by up_load:
+ *   up_psp_set -1: no such file - its server then writes none of its file's entries;
+ *              -2: there but unreadable, too big or too many entries switched on to keep - every entry of its file
+ *                  counts as switched on (the safe guess);
+ *            >= 0: how many entries (of every game) it has switched on; their keys are in up_psp_on[]. */
+#define UP_PSP_ON_MAX 1024
+static int up_psp_set = -1;
+static uint32_t up_psp_on[UP_PSP_ON_MAX];
+static void up_psp_settings_load(void) {
+    up_psp_set = -1;
+    const int fd = open(UP_PSP_SETTINGS, O_RDONLY);
+    if (fd < 0)
+        return;
+    up_psp_set = -2;
+    const off_t size = lseek(fd, 0, SEEK_END);
+    char *b = size > 0 && (uint64_t)size <= UP_MAX_BYTES && lseek(fd, 0, SEEK_SET) == 0
+                  ? (char *)malloc((size_t)size + 1)
+                  : NULL;
+    size_t got = 0;
+    while (b && got < (size_t)size) {
+        const ssize_t r = read(fd, b + got, (size_t)size - got);
+        if (r <= 0)
+            break;
+        got += (size_t)r;
+    }
+    close(fd);
+    if (!b || got != (size_t)size) {
+        free(b);
+        return;
+    }
+    b[got] = 0;
+    const char *s = b, *end = b + got;
+    int n = 0;
+    while ((s = xp_find_tag(s, end, "<Patch")) != NULL) {
+        const char *te = xp_tag_end(s, end);
+        if (!te)
+            break;
+        const char *hs, *he, *es, *ee;
+        /* its key as it writes it ("%08x"; it compares the text) and enabled as its reader's as_bool: 1 t T y Y */
+        if (xp_attr_raw(s, te, "hash", &hs, &he) && he - hs == 8 && xp_attr_raw(s, te, "enabled", &es, &ee) &&
+            es < ee && strchr("1tTyY", *es)) {
+            uint32_t v = 0;
+            int ok = 1;
+            for (const char *c = hs; c < he && ok; c++)
+                if (*c >= '0' && *c <= '9')
+                    v = v * 16u + (uint32_t)(*c - '0');
+                else if (*c >= 'a' && *c <= 'f')
+                    v = v * 16u + (uint32_t)(*c - 'a' + 10);
+                else
+                    ok = 0;
+            if (ok) {
+                if (n >= UP_PSP_ON_MAX) {
+                    free(b);
+                    return; /* -2: more than we keep */
+                }
+                up_psp_on[n++] = v;
+            }
+        }
+        s = te;
+    }
+    free(b);
+    up_psp_set = n;
+}
+/* the entry's key in the PS Patch System's settings (its patch_hash_str) */
+static uint32_t up_psp_key(const struct xp_entry *e) {
+    return xp_sid_str(UP_PSP_SUBDIR) ^ xp_sid_str(UP_PSP_FILE) ^ e->psp_sid ^ e->psp_ver_sid;
+}
+/* 1 = the PS Patch System writes this entry of its own file at launch (switched on there, for this build) */
+static int up_psp_writes(const struct xp_entry *e) {
+    if (e->bad || !e->psp_ver_ok || (e->appelf[0] && strcasecmp(e->appelf, "eboot.bin") != 0))
+        return 0;
+    if (up_psp_set == -2)
+        return 1;
+    const uint32_t k = up_psp_key(e);
+    for (int i = 0; i < up_psp_set; i++)
+        if (up_psp_on[i] == k)
+            return 1;
+    return 0;
+}
 
 /* frame generation's own sites in the game (VA): an XML line may not change them */
 static const struct {
@@ -257,7 +349,26 @@ static void up_load(void) {
     for (int f = 0; f < up_nfiles; f++)
         free(up_files[f].buf);
     up_nfiles = up_n = up_want = 0;
-    up_load_file(UP_PSP_XML, "xml_prospero/" TITLE_ID ".xml");
+    up_load_file(UP_PSP_XML, UP_PSP_SHOWN);
+    up_psp_settings_load();
+    if (up_nfiles) { /* the PS Patch System's file was read: which of its entries it writes itself at this launch */
+        char names[320] = "";
+        int on = 0;
+        for (int k = 0; k < up_n; k++)
+            if (up_is_psp_file(up_ents[k].file) && up_psp_writes(&up_ents[k].e)) {
+                on++;
+                const size_t l = strlen(names);
+                if (l + 8 < sizeof(names))
+                    snprintf(names + l, sizeof(names) - l, "%s\"%s\"", l ? ", " : "", up_ents[k].e.name);
+            }
+        if (up_psp_set == -1)
+            out("your patches: the PS Patch System has no settings file (%s), so it writes none of its file's "
+                "entries\n", UP_PSP_SETTINGS);
+        else
+            out("your patches: the PS Patch System writes %d of its file's entries itself at launch%s%s%s\n", on,
+                up_psp_set == -2 ? " (its settings file could not be read: all of them count)" : "", on ? ": " : "",
+                names);
+    }
     static char names[UP_MAX_FILES][64];
     int nn = 0;
     DIR *d = opendir(UP_DIR);
@@ -359,17 +470,21 @@ static int up_written_ranges(uint32_t *va, uint32_t *len, int cap, uint32_t lo, 
  * the padding yet when cave.inc looks and up_written_ranges does not know them. The VI-Patch file has had the Weather
  * fix at 0x8f6a400..0x8f6a5b8 (on the launch hook's usual place); its newer one puts the Weather fix, First person, No
  * clothing and a character swap in 0x8f692e0..0x8f69fe7, up against it. Written over our code, the game crashes.
- * cave.inc keeps clear of these when there is room. Returns how many were filled. */
+ * cave.inc keeps clear of these when there is room. Returns how many were filled.
+ * only_on (issue #2, base PS5 13.42: 17 such lines left no room, our code went under them and the game crashed at its
+ * display registration): only the entries the PS Patch System writes itself at this launch (up_psp_writes) that this
+ * payload has not already written - cave.inc must keep clear of these, or refuse. */
 __attribute__((unused)) /* the host tests include this file without cave.inc */
-static int up_psp_padding_ranges(uint32_t *va, uint32_t *len, int cap, uint32_t lo, uint32_t hi) {
+static int up_psp_padding_ranges(uint32_t *va, uint32_t *len, int cap, uint32_t lo, uint32_t hi, int only_on) {
     static struct xp_line l;
     int m = 0;
     for (int k = 0; k < up_n && m < cap; k++) {
         const struct up_ent *u = &up_ents[k];
-        if (strcmp(up_files[u->file].name, "xml_prospero/" TITLE_ID ".xml") != 0 || u->e.bad ||
-            (u->e.appver[0] && strcmp(u->e.appver, UP_APPVER) != 0) ||
+        if (!up_is_psp_file(u->file) || u->e.bad || !u->e.psp_ver_ok ||
             (u->e.appelf[0] && strcasecmp(u->e.appelf, "eboot.bin") != 0))
             continue; /* not written to this build's eboot by the PS Patch System either */
+        if (only_on && (!up_psp_writes(&u->e) || u->state == UP_APPLIED || u->state == UP_ALREADY))
+            continue;
         size_t pos = u->e.body;
         char lwhy[XP_WHY_MAX];
         int r;
@@ -381,6 +496,26 @@ static int up_psp_padding_ranges(uint32_t *va, uint32_t *len, int cap, uint32_t 
             }
     }
     return m;
+}
+/* the names of the entries up_psp_padding_ranges(.., only_on 1) takes its lines from, quoted, ", " between (cave.inc
+ * names them when they leave no room) */
+__attribute__((unused)) static void up_psp_on_names(char *outs, size_t cap, uint32_t lo, uint32_t hi) {
+    static struct xp_line l;
+    outs[0] = 0;
+    for (int k = 0; k < up_n; k++) {
+        const struct up_ent *u = &up_ents[k];
+        if (!up_is_psp_file(u->file) || u->e.bad || !u->e.psp_ver_ok || !up_psp_writes(&u->e) ||
+            u->state == UP_APPLIED || u->state == UP_ALREADY)
+            continue;
+        size_t pos = u->e.body;
+        char lwhy[XP_WHY_MAX];
+        int r, in = 0;
+        while (!in && (r = xp_entry_line(&u->e, up_files[u->file].buf, &pos, &l, lwhy, sizeof(lwhy))) != XP_LINE_NONE)
+            in = r == XP_LINE_OK && l.addr >= GP_BASE && l.addr - GP_BASE < hi && l.addr - GP_BASE + l.len > lo;
+        const size_t n = strlen(outs);
+        if (in && n + 8 < cap)
+            snprintf(outs + n, cap - n, "%s\"%s\"", n ? ", " : "", u->e.name);
+    }
 }
 
 static void up_apply(pid_t pid, uintptr_t base, const int *gp_want) {

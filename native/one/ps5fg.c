@@ -740,6 +740,19 @@ int main(void) {
     if (m2 == 2) {
         out("The game check refused it (the \"game check\" and \"code area\" lines above say why): nothing was written.\n"
             "Close the game and send this again after a fresh launch.\nps5-fg: done\n");
+        /* on screen too: since issue #2 this is also the PS Patch System's switched-on entries leaving no room */
+        notify("Frame generation is off at this launch: the game check refused it.\nSee "
+               "/data/ps5-framegen-logs/ps5-fg-loader.txt");
+        return 1;
+    }
+    if (m2 == 4) { /* m2inj: something wrote over the launch hook before the game's first call; the game's own call is
+                    * back (issue #2) */
+        out("Something wrote over frame generation's launch hook in the game's code (the m2inj lines say where): the "
+            "game runs without frame generation at this launch. If the PS Patch System has entries of this game "
+            "switched on, switch off the ones with code in the game's padding (the \"code area\" lines name them) and "
+            "launch again.\nps5-fg: done\n");
+        notify("Frame generation is off at this launch: another patch wrote over its code.\nSee "
+               "/data/ps5-framegen-logs/ps5-fg-loader.txt");
         return 1;
     }
     if (m2 != 0) {

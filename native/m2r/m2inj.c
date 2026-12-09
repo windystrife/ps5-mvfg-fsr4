@@ -269,6 +269,12 @@ int M2INJ_PATCH(int pid);
 /* Try to install the hook on `pid`. Returns 1 if installed (or already ours), 0 if the process is not ready yet,
  * -1 (M2INJ_VERIFY builds only) if the game is not the build these addresses are for - nothing written. */
 static const char *g_why = ""; /* why the last try_install said "not ready yet" (the wait loop reports it) */
+/* what try_install wrote, for the wait loop's watch (issue #2): the hook's bytes at g_hook_at, the GOT slot and the
+ * game's own RegisterBuffers2 it held */
+static const uint8_t *g_hook_bytes;
+static uintptr_t g_hook_at, g_hook_base, g_hook_got;
+static uint64_t g_hook_orig;
+static unsigned g_hook_len;
 static int try_install(pid_t pid, uintptr_t *data_out) {
     const uintptr_t base = (uintptr_t)kernel_dynlib_mapbase_addr(pid, 0);
     if (!base) {
@@ -406,6 +412,8 @@ static int try_install(pid_t pid, uintptr_t *data_out) {
         g_why = "pointing RegisterBuffers2 at the hook failed";
         return 0;
     }
+    g_hook_bytes = blob, g_hook_at = cave, g_hook_base = base, g_hook_got = got, g_hook_orig = cur;
+    g_hook_len = reghook_blob_len;
     out("hooked pid %d (installed before/at startup)\n", pid);
     return 1;
 }
@@ -491,6 +499,7 @@ int main(void) {
     out("waiting for the game's startup registration (up to %d s)...\n", WAIT_REG_S);
     struct reg_shared s;
     const int riters = WAIT_REG_S * 1000 / POLL_MS;
+    static uint8_t now[VA_CAVE_END - VA_CAVE];
     for (int i = 0; i < riters; i++) {
         if (!proc_alive(hooked)) {
             out("the game process ended before registering\nm2inj: done\n");
@@ -499,6 +508,31 @@ int main(void) {
         rd(hooked, data, &s, sizeof(s));
         if (s.seen_calls > 0)
             break;
+        /* issue #2: another patcher (the PS Patch System writes the entries switched on in its settings after us) can
+         * write into the game's code padding over the hook. Until the game's first call, a changed hook is caught
+         * here and the game's own RegisterBuffers2 put back, so the game starts without frame generation instead of
+         * crashing in half-overwritten code. Compared only on a good read (rd zero-fills a failed one). */
+        if (g_hook_len && g_hook_len <= sizeof(now) && rd(hooked, g_hook_at, now, g_hook_len) == 0 &&
+            memcmp(now, g_hook_bytes, g_hook_len) != 0) {
+            unsigned a = 0, b = g_hook_len;
+            while (a < b && now[a] == g_hook_bytes[a])
+                a++;
+            while (b > a && now[b - 1] == g_hook_bytes[b - 1])
+                b--;
+            const int back = set_got(hooked, g_hook_got, g_hook_orig) == 0;
+            rd(hooked, data, &s, sizeof(s));
+            out("the launch hook's code was written over after it went in: game code %#lx..%#lx (of the hook's "
+                "%#lx..%#lx) changed - another patcher writes into the game's code padding (the PS Patch System "
+                "writes the entries switched on in its settings after frame generation's code goes in)\n",
+                (unsigned long)(g_hook_at - g_hook_base + a), (unsigned long)(g_hook_at - g_hook_base + b),
+                (unsigned long)(g_hook_at - g_hook_base), (unsigned long)(g_hook_at - g_hook_base + g_hook_len));
+            out("%s (seen_calls %lu)\nm2inj: done\n",
+                back ? "the game's own RegisterBuffers2 is back in its slot: the game runs without frame generation at "
+                       "this launch"
+                     : "putting the game's own RegisterBuffers2 back FAILED: close the game",
+                (unsigned long)s.seen_calls);
+            return 4;
+        }
         sleep_ms(POLL_MS);
         if (i % (8000 / POLL_MS) == (8000 / POLL_MS) - 1)
             out("...hooked pid %d, waiting for its registration (%ds)\n", hooked, (i + 1) * POLL_MS / 1000);

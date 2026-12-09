@@ -213,6 +213,12 @@ the payload writes is checked against the game's own bytes first and skipped if 
 - **Your own XML patches:** PS Patch System XML files in `/data/ps5-fg-patches/` (and the PS Patch System's own
   file) show up on the menu's **Your XML patches** page. An entry is applied whole or not at all, and never over the
   mod's own code.
+- **With the PS Patch System running:** it writes the entries switched on in its own settings after frame
+  generation's code goes into the game's code padding. The payload reads those settings
+  (`/data/user/patches/xml_prospero/!_settings.xml`) and keeps its code clear of them. When they leave no room, it
+  writes nothing at that launch, so the game plays without frame generation, and the loader log names the entries to
+  switch off. If something still writes over the launch hook before the game uses it, the game's own function is put
+  back and the game starts without frame generation instead of crashing (issue #2).
 - **Game graphics settings:** Upscaling > **Graphics menu** `ON` (next launch) adds the game's own hidden Graphics page
   as the first tab, `MVFG`, of its Settings menu. With `/data/ps5-fg-patch-gfxprobe` (next launch) the payload notes
   the settings as the game runs them in `/data/ps5-framegen-logs/ps5-gfxset.txt`, and each change you make there gets

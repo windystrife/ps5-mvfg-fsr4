@@ -47,7 +47,7 @@ static uint32_t gx_place(pid_t pid, uintptr_t base, uint32_t need) {
         return 0;
     }
     int nt = up_written_ranges(va, len, CL_MAX_EXTRA, GX_LO, GX_HI);
-    nt += up_psp_padding_ranges(va + nt, len + nt, CL_MAX_EXTRA, GX_LO, GX_HI);
+    nt += up_psp_padding_ranges(va + nt, len + nt, CL_MAX_EXTRA, GX_LO, GX_HI, 0); /* every line: no room = no names */
     for (int i = 0; i < nt; i++) { /* with the margin */
         const uint32_t a = va[i] > GX_LO + GX_MARGIN ? va[i] - GX_MARGIN : GX_LO;
         len[i] = va[i] + len[i] + GX_MARGIN - a, va[i] = a;

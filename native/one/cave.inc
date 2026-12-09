@@ -69,29 +69,53 @@ static int one_cave_compute(pid_t pid, uintptr_t base) {
     }
     /* what the PS Patch System may still write into the padding: it writes the entries switched on in its own settings
      * after this, so they are not in the area yet (user_patches.inc, up_psp_padding_ranges). Last in extra[], so that
-     * when they leave no room the pieces are placed as before without them. */
-    int np = 0;
-    {
-        static uint32_t va[CL_MAX_EXTRA], len[CL_MAX_EXTRA];
-        np = up_psp_padding_ranges(va, len, CL_MAX_EXTRA - ne, CL_LO, CL_HI);
-        for (int i = 0; i < np; i++)
-            extra[ne + i].va = va[i], extra[ne + i].len = len[i];
-    }
+     * when they leave no room the pieces can be placed again around fewer of them.
+     * np: every such line; non: the lines of the entries it really writes at this launch (switched on in its
+     * settings, up_psp_writes) - those must stay clear, or nothing is written: issue #2 (base PS5 13.42) had 17 lines
+     * and no room around them, our code went under them and the game crashed at its display registration. */
+    static uint32_t pva[CL_MAX_EXTRA], plen[CL_MAX_EXTRA], ova[CL_MAX_EXTRA], olen[CL_MAX_EXTRA];
+    const int np = up_psp_padding_ranges(pva, plen, CL_MAX_EXTRA - ne, CL_LO, CL_HI, 0);
+    const int non = up_psp_padding_ranges(ova, olen, CL_MAX_EXTRA - ne, CL_LO, CL_HI, 1);
+    for (int i = 0; i < np; i++)
+        extra[ne + i].va = pva[i], extra[ne + i].len = plen[i];
     if (ne + np >= CL_MAX_EXTRA)
         out("code area: the list of ranges to keep clear is full (%d) - any more are not "
             "(only bytes already there count)\n",
             CL_MAX_EXTRA);
     int bad = cl_place(area, pad, extra, ne + np, g_cl, 3);
-    int psp_clear = np > 0;
+    int psp_clear = np > 0; /* 1: clear of every line; 0 and non: clear of the switched-on ones */
     if (bad >= 0 && np) {
-        bad = cl_place(area, pad, extra, ne, g_cl, 3);
         psp_clear = 0;
-        if (bad < 0)
-            out("code area: no room around the %d code line(s) of the PS Patch System's file in the padding - placed "
-                "without keeping clear of them (an entry of it switched on there can crash the game)\n", np);
+        for (int i = 0; i < non; i++)
+            extra[ne + i].va = ova[i], extra[ne + i].len = olen[i];
+        bad = cl_place(area, pad, extra, ne + non, g_cl, 3);
+        if (bad >= 0 && non && cl_place(area, pad, extra, ne, g_cl, 3) < 0) {
+            /* only the switched-on entries are in the way: refuse - nothing is written, the game plays without frame
+             * generation (before #2's fix our code went under them) */
+            static char names[512];
+            up_psp_on_names(names, sizeof(names), CL_LO, CL_HI);
+            out("code area: NO ROOM for frame generation's code beside the PS Patch System's entries switched on with "
+                "code in the game's padding (%d line(s)): %s. It writes them after frame generation's code goes in, "
+                "over it, and the game would crash at its display registration. Switch them off in the PS Patch "
+                "System and launch again: Field of view and the Story Mode Weather Fix are on the menu's Game "
+                "patches page, and any other entry can go on its Your XML patches page instead (written before "
+                "frame generation's code, which then goes around it).\n",
+                non, names[0] ? names : "(names not read)");
+            g_cl_ok = 0;
+            return 0;
+        }
+        if (bad < 0 && non)
+            out("code area: no room around all %d code line(s) of the PS Patch System's file in the padding: kept "
+                "clear of the %d of the entries it writes at this launch (the others are switched off there)\n",
+                np, non);
+        else if (bad < 0)
+            out("code area: no room around the %d code line(s) of the PS Patch System's file in the padding: it "
+                "writes none of them at this launch (switched off in its settings), so frame generation's code may "
+                "go there. Checked again at every launch.\n",
+                np);
     }
-    if (bad < 0 && psp_clear)
-        for (int i = 0; i < np; i++)
+    if (bad < 0 && (psp_clear || non))
+        for (int i = 0; i < (psp_clear ? np : non); i++)
             out("code area: kept clear for the PS Patch System's file: %#x..%#x\n", extra[ne + i].va,
                 extra[ne + i].va + extra[ne + i].len);
     if (bad >= 0) {
@@ -108,14 +132,14 @@ static int one_cave_compute(pid_t pid, uintptr_t base) {
     g_cl_ok = 1;
     g_gt_va = 0;
     {
-        const int n2 = ne + (psp_clear ? np : 0);
+        const int n2 = ne + (psp_clear ? np : non); /* the switched-on lines stay clear for these too (#2) */
         struct cl_piece gt = {"the Graphics settings tab", GT_PREF, GT_LEN, 0};
         if (n2 + 3 <= CL_MAX_EXTRA && cl_place_one_more(area, pad, extra, n2, g_cl, 3, &gt))
             g_gt_va = gt.va;
     }
     g_gpb_va = 0;
     {
-        const int n2 = ne + (psp_clear ? np : 0);
+        const int n2 = ne + (psp_clear ? np : non); /* the switched-on lines stay clear for these too (#2) */
         const struct cl_piece placed[4] = {g_cl[0], g_cl[1], g_cl[2], {"the Graphics settings tab", g_gt_va, GT_LEN, g_gt_va}};
         const int npl = g_gt_va ? 4 : 3;
         struct cl_piece gp = {"the graphics settings probe", GPB_PREF, GPB_LEN, 0};
