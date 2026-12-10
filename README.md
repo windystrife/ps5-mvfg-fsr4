@@ -224,6 +224,14 @@ the payload writes is checked against the game's own bytes first and skipped if 
   the settings as the game runs them in `/data/ps5-framegen-logs/ps5-gfxset.txt`, and each change you make there gets
   a before / after record: real fps, GPU time, draws (`/data/ps5-fg-gfxset-shots`: a screenshot after each). It only
   reads; stand still while changing a row and wait about 10 s.
+- **Game graphics (base PS5):** Upscaling > **Game graphics** `ON` (next launch) opens its own pages: a **Graphics
+  preset** (`GAME`, `SERIES X`, `SERIES S`, `SERIES S LOW`: the game's own values for those consoles wherever this
+  console's are higher) and a value per setting, saved in `/data/ps5-fg-game-graphics.txt` with the same keys as
+  kittygasm's `settings.ini`. Every row only goes cheaper than the game’s own value. `SERIES X` also raises two rows
+  (tinted shadows, grass distance) once one launch has noted the free memory, and stops raising them by itself
+  after two early ends in a row or when memory runs short (`/data/ps5-fg-gfx-up-tripped.txt`; picking `SERIES X` again
+  clears it).
+  `/data/ps5-fg-patch-gamegfx-full` adds the full list: 99 settings, with the Textures and Post and more pages.
 - **Something wrong?** Close the game and send `/data/ps5-fg/report.zip` with your console, firmware and mode. It holds
   the session's logs and your settings, nothing else.
 

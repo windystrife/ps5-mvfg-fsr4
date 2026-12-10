@@ -3396,6 +3396,7 @@ static void f4m_fsr3_dry(VkDevice device, VmaAllocator allocator)
  * FSR4 is first picked */
 static void *f4_status_thread(void *);
 static void gfxset_tick(const char *rkeys, unsigned real_x100); /* gfxset.inc (F4z): the game's graphics settings */
+static void gs_up_start(uint64_t k0); /* gfxset.inc (F4z3): the gfx-up fuse's memory check at module start */
 static void rstat_start(void);                 /* fsr4_rstat.inc: the overlay's DRAWS / GPU TIME */
 static void rstat_tick(char *out, size_t cap); /* ... their keys, once a second */
 alignas(0x4000) static uint8_t g_f4_status_stack[256u * 1024u];
@@ -3426,6 +3427,13 @@ static void f4_defer(VkDevice device, VmaAllocator allocator, uint32_t qf)
         F4L("F4i: Frame gen OFF at launch (the menu's Frame gen row, then restart the game): real frames only\n");
 #endif
     f4_mem_report("module start, before FSR4's reservation", 0, true);
+#if G6_FSR4_FG
+    {
+        uint64_t big = 0, sum = 0; /* F4z3 (THIET-KE-F4Z3 4.3): K0 for the gfx-up fuse - f4fg_free, never f4q_kfree */
+        f4fg_free(&big, &sum);
+        gs_up_start(sum); /* without Frame gen in the build: no baseline, the fuse stays off */
+    }
+#endif
     /* F4b: FSR4's memory NOW, while the kernel still has it (on the console every chain failed for memory when it was
      * asked for at the first pick, after the game's resets): one block for the largest chain - both its output-size
      * images, the recurrent state, the scratch buffer - plus the weights, the UBOs, the shared small images and a

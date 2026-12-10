@@ -1,7 +1,7 @@
 /* Host test of the in-game menu's Game graphics pages (native/m3b3/menu_draw.h md_build_gg_pages, F4z2 part B;
  * ps5-fsr4-lite THIET-KE-F4Z2-SERIES-S.md v2 B5 and section 6, critique 2 M1, M5, M6, n8-n12). Built like
  * menu_preview.cpp (the console's own drawing code on a PC), under ASan + UBSan:
- *   - MD_PAGES 10, every page at most 10 rows; page 5's rows, the four pages' members in seriess_rows.h's order, the
+ *   - MD_PAGES 12 (F4z3: pages 10 / 11, the full list), every page at most 10 rows; page 5's rows, the four pages' members in seriess_rows.h's order, the
  *     water reflection pair on none; the Upscaling page's Game graphics row right after the Graphics menu row;
  *   - Circle's way back (md_gg_back) and the page rows (md_gg_action);
  *   - each page state (OFF, Game graphics OFF, Pro, over 32 KiB, not installed at this launch, ON from the next launch,
@@ -20,6 +20,32 @@
 
 static int g_fail = 0;
 static long g_checks = 0;
+/* F4z3: the own choices and the piece's bits are 128 (ss_bits) */
+static ss_bits B1(int bit)
+{
+    ss_bits b = {};
+    ss_bit_set(&b, (unsigned)bit);
+    return b;
+}
+static ss_bits B2(int a, int c)
+{
+    ss_bits b = B1(a);
+    ss_bit_set(&b, (unsigned)c);
+    return b;
+}
+static ss_bits ALL_V2(void) /* every bit of the 45 rows */
+{
+    ss_bits b = {};
+    for (int i = 0; i < SS_NROWS; i++)
+        ss_bit_set(&b, (unsigned)i);
+    return b;
+}
+static ss_bits ALL128(void)
+{
+    ss_bits b;
+    b.w[0] = b.w[1] = ~0ull;
+    return b;
+}
 #define CHECK(c, ...)                                                                                                  \
     do                                                                                                                 \
     {                                                                                                                  \
@@ -42,7 +68,7 @@ static char g_help_max_s[248] = "";
 
 static int bit_of(const char *name)
 {
-    for (int i = 0; i < SS_NROWS; i++)
+    for (int i = 0; i < SS3_NROWS; i++)
         if (strcmp(k_ss_rows[i].name, name) == 0)
             return k_ss_rows[i].bit;
     return -1;
@@ -151,7 +177,7 @@ static md_gg normal(void)
     {
         const ss_row *r = &k_ss_rows[i];
         g.live.game[r->bit] = g.live.now[r->bit] = base_val(r);
-        g.live.game_known |= 1ull << r->bit, g.live.now_known |= 1ull << r->bit;
+        ss_bit_set(&g.live.game_known, r->bit), ss_bit_set(&g.live.now_known, r->bit);
         g.live.tab_kind[r->bit] = (uint8_t)(SS_OP_NOTE * 2 + (r->kind & 1u));
     }
     g.live.game[bit_of("WaterQuality")] = 4; /* the parent at the Series S value: no "not proven" */
@@ -177,7 +203,7 @@ static void build(const md_gg &g)
 
 static void test_structure(void)
 {
-    CHECK(MD_PAGES == 10, "MD_PAGES %d", MD_PAGES);
+    CHECK(MD_PAGES == 12, "MD_PAGES %d", MD_PAGES);
     md_gg g = normal();
     build(g);
     for (int p = 0; p < MD_PAGES; p++)
@@ -192,9 +218,11 @@ static void test_structure(void)
               g_md_rowid[MD_GG][6] == MD_GG_ID_RESET,
           "page 5's rows");
     CHECK(strcmp(g_md_rows[MD_GG][1].label, "Graphics preset") == 0, "n9: Graphics preset, not Preset");
-    CHECK(g_md_rows[MD_GG][1].nvals == 3 && strcmp(g_md_rows[MD_GG][1].vals[0], "GAME") == 0 &&
-              strcmp(g_md_rows[MD_GG][1].vals[2], "SERIES S LOW") == 0,
-          "the preset's values");
+    CHECK(g_md_rows[MD_GG][1].nvals == 4 && strcmp(g_md_rows[MD_GG][1].vals[0], "GAME") == 0 &&
+              strcmp(g_md_rows[MD_GG][1].vals[1], "SERIES X") == 0 && strcmp(g_md_rows[MD_GG][1].vals[2], "SERIES S") == 0 &&
+              strcmp(g_md_rows[MD_GG][1].vals[3], "SERIES S LOW") == 0,
+          "the preset's values (F4z3: GAME / SERIES X / SERIES S / SERIES S LOW)");
+    CHECK(g_md_rcount[MD_GG + 5] == 0 && g_md_rcount[MD_GG + 6] == 0, "full list off: pages 10 / 11 empty");
     /* the members, in the table's order, every one of its page and none else */
     for (int k = 0; k < 4; k++)
     {
@@ -217,7 +245,7 @@ static void test_structure(void)
           g_md_rcount[4]);
     check_help(MD_IT[IT_GAMEGFX].help, "IT_GAMEGFX");
     /* the titles in the header (the sparkle at MD_W - MD_INSET - 150) */
-    for (int k = 0; k < 5; k++)
+    for (int k = 0; k < MD_GG_NPAGES; k++)
     {
         const float w = md_text_w(MF_SUB, MD_GG_TITLES[k], 7.f);
         CHECK(MD_L + 2 + w <= MD_W - MD_INSET - 150 - 20, "title %s %.1f px", MD_GG_TITLES[k], w);
@@ -228,7 +256,7 @@ static void test_labels(void)
 {
     md_gg g = normal();
     build(g);
-    for (int p = MD_GG; p < MD_GG + 5; p++)
+    for (int p = MD_GG; p < MD_GG + MD_GG_NPAGES; p++)
         for (int i = 0; i < g_md_rcount[p]; i++)
         {
             char caps[128];
@@ -259,12 +287,12 @@ static void test_back_and_actions(void)
     int to = -1;
     CHECK(md_gg_action(g, MD_GG, 6, true, &to) == 0, "Reset greyed does nothing");
     const int d = bit_of("DecalQuality"), p2 = bit_of("pOMQuality");
-    g.pick_set = (1ull << d) | (1ull << p2), g.pick[d] = 0, g.pick[p2] = 1;
+    g.pick_set = B2(d, p2), g.pick[d] = 0, g.pick[p2] = 1;
     build(g);
     CHECK(!g_md_rows[MD_GG][6].greyed && strstr(g_md_rows[MD_GG][6].help, "Takes the 2 own choices"), "Reset: %s",
           g_md_rows[MD_GG][6].help);
     CHECK(md_gg_action(g, MD_GG, 6, false, &to) == 0, "Reset needs Cross");
-    CHECK(md_gg_action(g, MD_GG, 6, true, &to) == 2 && g.pick_set == 0, "Reset clears");
+    CHECK(md_gg_action(g, MD_GG, 6, true, &to) == 2 && !ss_bit_any(&g.pick_set), "Reset clears");
     check_help(g_md_rows[MD_GG][6].help, "Reset");
 }
 
@@ -274,7 +302,7 @@ static void test_page_states(void)
     md_gg g = normal();
     g.live.off = true;
     build(g);
-    for (int p = MD_GG; p < MD_GG + 5; p++)
+    for (int p = MD_GG; p < MD_GG + MD_GG_NPAGES; p++)
         for (int i = 0; i < g_md_rcount[p]; i++)
             if (g_md_rows[p][i].nvals)
                 CHECK(g_md_rows[p][i].greyed, "-off: page %d row %d greyed", p, i);
@@ -311,7 +339,7 @@ static void test_page_states(void)
 
     /* M6.3: not in at this launch although a switch was on as it started / turned on in this session */
     g = normal();
-    g.live.installed = false, g.live.runs = 0, g.live.game_known = 0, g.live.now_known = 0, g.live.tab_ok = false;
+    g.live.installed = false, g.live.runs = 0, g.live.game_known = ss_bits{}, g.live.now_known = ss_bits{}, g.live.tab_ok = false;
     build(g);
     const md_item &sk = item_of(bit_of("LodScale"));
     CHECK(!sk.greyed && strcmp(line2(sk.help), "Not installed at this launch: see ps5-fg-loader.txt") == 0 &&
@@ -327,7 +355,7 @@ static void test_page_states(void)
 
     /* in, no pass */
     g = normal();
-    g.live.runs = 0, g.live.game_known = 0;
+    g.live.runs = 0, g.live.game_known = ss_bits{};
     build(g);
     CHECK(strstr(item_of(bit_of("LodScale")).help, "did not pass the hook") && !item_of(bit_of("LodScale")).greyed,
           "no pass: %s", item_of(bit_of("LodScale")).help);
@@ -339,7 +367,7 @@ static void test_row_states(void)
     /* (1) this launch's row differs from the next launch's: an own choice made now */
     md_gg g = normal();
     launch_as(g);
-    g.pick_set |= 1ull << decal, g.pick[decal] = 0;
+    ss_bit_set(&g.pick_set, decal), g.pick[decal] = 0;
     build(g);
     CHECK(strcmp(line2(item_of(decal).help), "Applies at the next launch.") == 0, "(1) %s", item_of(decal).help);
     CHECK(val_of(decal) >= 1 && strcmp(item_of(decal).vals[val_of(decal)], "LOW") == 0, "the pick shown: %d",
@@ -355,7 +383,7 @@ static void test_row_states(void)
     /* (2) the same row, not written: a choice above the game's own (pasted) */
     g = normal();
     g.live.game[decal] = g.live.now[decal] = 1; /* MEDIUM */
-    g.pick_set |= 1ull << decal, g.pick[decal] = 3; /* ULTRA, from another file */
+    ss_bit_set(&g.pick_set, decal), g.pick[decal] = 3; /* ULTRA, from another file */
     launch_as(g);
     build(g);
     const md_item &kd = item_of(decal);
@@ -365,9 +393,9 @@ static void test_row_states(void)
 
     /* (3) the same row, written, still in effect: what a change does */
     g = normal();
-    g.pick_set |= 1ull << decal, g.pick[decal] = 0;
+    ss_bit_set(&g.pick_set, decal), g.pick[decal] = 0;
     launch_as(g);
-    g.live.mask |= 1ull << decal, g.live.now[decal] = 0;
+    ss_bit_set(&g.live.mask, decal), g.live.now[decal] = 0;
     build(g);
     CHECK(strcmp(line2(item_of(decal).help), "Applies at the next launch.") == 0 &&
               line1_has(item_of(decal).help, "Game: HIGH. Now: LOW."),
@@ -379,9 +407,9 @@ static void test_row_states(void)
           item_of(decal).help);
     /* the sun shadow's set: in effect only at exactly MEDIUM */
     g = normal();
-    g.pick_set |= 1ull << sun, g.pick[sun] = 1;
+    ss_bit_set(&g.pick_set, sun), g.pick[sun] = 1;
     launch_as(g);
-    g.live.mask |= 1ull << sun, g.live.now[sun] = 1;
+    ss_bit_set(&g.live.mask, sun), g.live.now[sun] = 1;
     build(g);
     CHECK(strcmp(line2(item_of(sun).help), "MEDIUM is the cheapest (1280); LOW is 1536.") == 0, "sun set: %s",
           item_of(sun).help);
@@ -400,7 +428,7 @@ static void test_row_states(void)
           "L11 sun: %s", hs.help);
     CHECK(hv.greyed && line1_has(hv.help, "Held at LOW by Lighter shadows."), "L11 volumetrics: %s", hv.help);
     int held = 0;
-    for (int p = MD_GG + 1; p < MD_GG + 5; p++)
+    for (int p = MD_GG + 1; p < MD_GG + MD_GG_NPAGES; p++)
         for (int i = 0; i < g_md_rcount[p]; i++)
             held += strstr(g_md_rows[p][i].help, "Lighter shadows") != nullptr;
     CHECK(held == 2, "exactly two rows held (%d)", held);
@@ -455,7 +483,7 @@ static void test_lower_only(void)
     for (int i = 0; i < SS_NROWS; i++)
     {
         const ss_row *r = &k_ss_rows[i];
-        if (!r->page)
+        if (!r->page || r->page > MD_GG_NSUB_V2) /* the full list's pages: test_full */
             continue;
         uint32_t games[SS_MAX_CHOICES + 4];
         int ng = 0;
@@ -500,21 +528,21 @@ static void test_pick(void)
     build(g);
     const int p = page_of(decal), r = row_at(p, decal);
     CHECK(item_of(decal).nvals == 4, "HIGH: 4 choices (%d)", item_of(decal).nvals);
-    CHECK(md_gg_pick(g, p, r, 1) == 2 && ((g.pick_set >> decal) & 1u) && g.pick[decal] == 2, "-> GAME (an own line)");
+    CHECK(md_gg_pick(g, p, r, 1) == 2 && ss_bit_get(&g.pick_set, decal) && g.pick[decal] == 2, "-> GAME (an own line)");
     build(g);
     CHECK(val_of(decal) == 1, "GAME shown");
     CHECK(md_gg_pick(g, p, r, 1) == 2 && g.pick[decal] == 0, "-> LOW");
     build(g);
     CHECK(md_gg_pick(g, p, r, 1) == 2 && g.pick[decal] == 1, "-> MEDIUM");
     build(g);
-    CHECK(md_gg_pick(g, p, r, 1) == 2 && !((g.pick_set >> decal) & 1u), "-> PRESET (no own line)");
+    CHECK(md_gg_pick(g, p, r, 1) == 2 && !ss_bit_get(&g.pick_set, decal), "-> PRESET (no own line)");
     build(g);
     CHECK(md_gg_pick(g, p, r, -1) == 2 && g.pick[decal] == 1, "left from PRESET: the last");
     /* from a value shown only: an end */
     g.pick[decal] = 3;
     build(g);
     CHECK(val_of(decal) == item_of(decal).nvals, "ULTRA shown only");
-    CHECK(md_gg_pick(g, p, r, 1) == 2 && !((g.pick_set >> decal) & 1u), "right from shown-only: PRESET");
+    CHECK(md_gg_pick(g, p, r, 1) == 2 && !ss_bit_get(&g.pick_set, decal), "right from shown-only: PRESET");
     /* greyed: nothing */
     g.live.game[decal] = 0;
     build(g);
@@ -522,9 +550,11 @@ static void test_pick(void)
     /* the preset row cycles */
     g = normal();
     build(g);
-    CHECK(md_gg_pick(g, MD_GG, 1, 1) == 1 && g.preset == 1, "-> SERIES S");
+    CHECK(md_gg_pick(g, MD_GG, 1, 1) == 1 && g.preset == 1, "-> SERIES X");
     build(g);
-    CHECK(md_gg_pick(g, MD_GG, 1, 1) == 1 && g.preset == 2, "-> SERIES S LOW");
+    CHECK(md_gg_pick(g, MD_GG, 1, 1) == 1 && g.preset == 2, "-> SERIES S");
+    build(g);
+    CHECK(md_gg_pick(g, MD_GG, 1, 1) == 1 && g.preset == 3, "-> SERIES S LOW");
     build(g);
     CHECK(md_gg_pick(g, MD_GG, 1, 1) == 1 && g.preset == 0, "-> GAME");
 }
@@ -550,16 +580,16 @@ static void test_widths(void)
             case 4: g.live.installed = false; break;
             case 5: g.live.installed = false, g.any_start = false; break;
             case 6: g.live.runs = 0; break;
-            case 7: g.live.game_known = 0; break; /* M1: in, but not known */
-            default: g.live.now_known = 0; g.pick_set = ~0ull >> (64 - SS_NROWS); break;
+            case 7: g.live.game_known = ss_bits{}; break; /* M1: in, but not known */
+            default: g.live.now_known = ss_bits{}; g.pick_set = ALL_V2(); break;
             }
             for (int b = 0; b < SS_NROWS; b++)
                 g.pick[b] = row_of(b)->nchoices ? row_of(b)->choice_val[0] : 0;
             launch_as(g);
-            g.live.mask = o & 4u ? ~0ull : 0;
+            g.live.mask = o & 4u ? ALL128() : ss_bits{};
             build(g);
             char where[64];
-            for (int p = MD_GG; p < MD_GG + 5; p++)
+            for (int p = MD_GG; p < MD_GG + MD_GG_NPAGES; p++)
                 for (int i = 0; i < g_md_rcount[p]; i++)
                 {
                     snprintf(where, sizeof(where), "state %d odd %u page %d row %d", st, o, p, i);
@@ -571,11 +601,11 @@ static void test_widths(void)
         }
     /* page 5's rows with every count */
     md_gg g = normal();
-    g.pick_set = ~0ull >> (64 - SS_NROWS);
+    g.pick_set = ALL_V2();
     for (int b = 0; b < SS_NROWS; b++)
         g.pick[b] = row_of(b)->nchoices ? row_of(b)->choice_val[0] : 0;
-    g.live.mask = ~0ull;
-    for (int pr = 0; pr < 3; pr++)
+    g.live.mask = ALL128();
+    for (int pr = 0; pr < MD_GG_NPRESETS; pr++)
     {
         g.preset = pr;
         build(g);
@@ -584,15 +614,132 @@ static void test_widths(void)
     }
 }
 
+
+/* ---- F4z3 (THIET-KE-F4Z3 7): the full list's pages, the dir-up row, SERIES X, Reset by tier ---- */
+static md_gg full_normal(bool untested)
+{
+    md_gg g = normal();
+    g.full = true, g.untested = untested, g.up_ok = true;
+    g.live.ver = 3;
+    for (int i = SS_NROWS; i < SS3_NROWS; i++)
+    {
+        const ss_row *r = &k_ss_rows[i];
+        g.live.game[r->bit] = g.live.now[r->bit] = base_val(r);
+        ss_bit_set(&g.live.game_known, r->bit), ss_bit_set(&g.live.now_known, r->bit);
+        g.live.tab_kind[r->bit] = (uint8_t)(SS_OP_NOTE * 2 + (r->kind & 1u));
+    }
+    return g;
+}
+static void test_full(void)
+{
+    for (int u = 0; u < 2; u++)
+    {
+        md_gg g = full_normal(u != 0);
+        build(g);
+        CHECK(g_md_rcount[MD_GG] == 9, "full: page 5 has 9 rows (%d)", g_md_rcount[MD_GG]);
+        CHECK(g_md_rowid[MD_GG][6] == MD_GG_ID_SUB + 4 && g_md_rowid[MD_GG][7] == MD_GG_ID_SUB + 5 &&
+                  g_md_rowid[MD_GG][8] == MD_GG_ID_RESET && MD_GG_ID_RESET == 1008,
+              "full: Textures, Post and more, then Reset (1008)");
+        CHECK(strcmp(g_md_rows[MD_GG][6].label, "Textures") == 0 && strcmp(g_md_rows[MD_GG][7].label, "Post and more") == 0,
+              "full: the two rows' labels");
+        CHECK(g_md_rcount[MD_GG + 5] == (u ? 9 : 6) && g_md_rcount[MD_GG + 6] == (u ? 6 : 4),
+              "full%s: pages 10 / 11 have %d / %d rows", u ? " + untested" : "", g_md_rcount[MD_GG + 5],
+              g_md_rcount[MD_GG + 6]);
+        CHECK(page_of(bit_of("MaxTexUpgradesPerFrame")) == MD_GG + 5 && page_of(bit_of("MotionBlurLimit")) == MD_GG + 6 &&
+                  page_of(bit_of("ShadowAlphaTintedShadows")) == MD_GG + 6,
+              "the full list's rows on their pages");
+        CHECK((row_at(MD_GG + 5, bit_of("TextureQuality")) >= 0) == (u != 0), "TEXTURE QUALITY (tier B) only untested");
+        for (int p = MD_GG; p < MD_GG + MD_GG_NPAGES; p++)
+            for (int i = 0; i < g_md_rcount[p]; i++)
+            {
+                char where[64], caps[128];
+                snprintf(where, sizeof(where), "full%s page %d row %d", u ? "+untested" : "", p, i);
+                check_help(g_md_rows[p][i].help, where);
+                const char *l = md_caps(g_md_rows[p][i].label, caps, sizeof(caps));
+                CHECK(md_text_w(MF_ROW, l, 0.f) <= 520.f, "%s: label \"%s\" over 520 px", where, l);
+            }
+        int row = -9, to = -1;
+        CHECK(md_gg_back(MD_GG + 5, &row) == MD_GG && row == 6 && md_gg_back(MD_GG + 6, &row) == MD_GG && row == 7,
+              "Circle on 10 / 11 -> their rows");
+        CHECK(md_gg_action(g, MD_GG, 6, true, &to) == 3 && to == MD_GG + 5, "Cross on Textures opens 10, not Reset (%d)", to);
+        CHECK(md_gg_action(g, MD_GG, 7, false, &to) == 3 && to == MD_GG + 6, "Post and more opens 11");
+    }
+    /* the dir-up row: LENS FLARE RES offers the values above the game's */
+    md_gg g = full_normal(false);
+    const int lens = bit_of("LensFlaresScreenResDivExponent");
+    g.live.game[lens] = g.live.now[lens] = 1;
+    build(g);
+    {
+        const md_gg_row &gr = ggr_of(lens);
+        bool above = gr.nopt == 5; /* PRESET, GAME, 2, 3, 4 */
+        for (int j = 2; j < gr.nopt; j++)
+            above = above && gr.opt[j] > 1u;
+        CHECK(above, "dir up: lens flare at 1 offers 2, 3, 4 (%d choices)", gr.nopt);
+        CHECK(strcmp(line2(item_of(lens).help), "A higher number is a smaller lens flare buffer.") == 0, "lens: %s",
+              item_of(lens).help);
+    }
+    g.live.game[lens] = g.live.now[lens] = 4;
+    build(g);
+    CHECK(item_of(lens).greyed && strcmp(line2(item_of(lens).help), "The game’s own value is already the cheapest.") == 0,
+          "dir up at 4: the cheapest: %s", item_of(lens).help);
+    /* pick a tier A row: bit 89 is set, bit 25 is not (no folding) */
+    g = full_normal(false);
+    const int hd = bit_of("VehicleHDCount");
+    g.live.game[hd] = g.live.now[hd] = 8;
+    build(g);
+    {
+        const int p = page_of(hd), r = row_at(p, hd);
+        CHECK(md_gg_pick(g, p, r, 1) == 2 && md_gg_pick(g, p, r, 1) == 2 && ss_bit_get(&g.pick_set, (unsigned)hd) &&
+                  !ss_bit_get(&g.pick_set, (unsigned)(hd & 63)),
+              "a tier A pick sets bit %d only", hd);
+        /* Reset with the full list off keeps it (its page is not shown); with it on, it goes */
+        md_gg off = g;
+        off.full = false;
+        build(off);
+        int to = -1;
+        ss_bit_set(&off.pick_set, (unsigned)bit_of("DecalQuality"));
+        build(off);
+        CHECK(md_gg_action(off, MD_GG, 6, true, &to) == 2 && ss_bit_get(&off.pick_set, (unsigned)hd) &&
+                  !ss_bit_get(&off.pick_set, (unsigned)bit_of("DecalQuality")),
+              "Reset, full list off: the tier A choice stays");
+        build(g);
+        CHECK(md_gg_action(g, MD_GG, 8, true, &to) == 2 && !ss_bit_any(&g.pick_set), "Reset, full list on: cleared");
+    }
+    /* SERIES X: the plan sets GrassLod 1.0 with the fuse's leave, notes it without */
+    g = full_normal(false);
+    g.preset = 1;
+    uint32_t v = 0;
+    const ss_row *grass = row_of(bit_of("GrassLod"));
+    CHECK(md_gg_plan(g, grass, &v) == SS_OP_SET * 2 && v == 0x3f800000u, "SERIES X with leave: GrassLod set 1.0");
+    g.up_ok = false;
+    CHECK((md_gg_plan(g, grass, &v) >> 1) <= SS_OP_NOTE, "SERIES X without leave: GrassLod only noted");
+    build(g);
+    CHECK(strstr(g_md_rows[MD_GG][1].help, "raised rows are off") != nullptr, "the preset's help says the fuse: %s",
+          g_md_rows[MD_GG][1].help);
+    check_help(g_md_rows[MD_GG][1].help, "SERIES X without leave");
+    /* the 45-row piece runs: the full list's rows greyed until the next launch */
+    g = full_normal(false);
+    g.live.ver = 2;
+    build(g);
+    CHECK(g_md_rows[MD_GG][6].greyed && item_of(bit_of("MaxTexUpgradesPerFrame")).greyed &&
+              strcmp(line2(item_of(bit_of("MaxTexUpgradesPerFrame")).help), "The full list starts at the next launch.") == 0,
+          "v2 piece: greyed: %s", item_of(bit_of("MaxTexUpgradesPerFrame")).help);
+    /* Motion blur off (its patch): the blur rows greyed */
+    g = full_normal(false);
+    g.noblur = true;
+    build(g);
+    CHECK(item_of(bit_of("MotionBlurLimit")).greyed && item_of(bit_of("MotionBlurScale")).greyed, "noblur: blur rows greyed");
+}
+
 /* md_render of every page, every row selected */
 static uint16_t g_cv[(size_t)MD_W * MD_H * 4u];
 static void test_render(void)
 {
     md_gg g = normal();
-    g.pick_set = (1ull << bit_of("DecalQuality")) | (1ull << bit_of("LodScale"));
+    g.pick_set = B2(bit_of("DecalQuality"), bit_of("LodScale"));
     g.pick[bit_of("DecalQuality")] = 3, g.pick[bit_of("LodScale")] = 0x3e800000u;
     build(g);
-    for (int p = MD_GG; p < MD_GG + 5; p++)
+    for (int p = MD_GG; p < MD_GG + MD_GG_NPAGES; p++)
         for (int s = 0; s < g_md_rcount[p]; s++)
         {
             md_view v = {};
@@ -612,6 +759,7 @@ int main(void)
     test_page_states();
     test_row_states();
     test_lower_only();
+    test_full();
     test_pick();
     test_widths();
     test_render();

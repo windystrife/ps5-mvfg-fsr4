@@ -6,6 +6,7 @@
 
 #include "../cave_layout.h"
 #include "../seriess_build.h" /* SS_PREF, SS_LEN */
+#include "../ssk_build.h"     /* F4z3: SSK_PREF, SSK_LEN */
 
 static int g_fail;
 #define CHECK(c, ...)                                                                                                   \
@@ -239,6 +240,22 @@ int main(void) {
             printf("seriess on the base's layout: %#x..%#x\n", ss.va, ss.va + ss.len);
             /* F4z2 critique 2 M3: (b) tab + probe on -> 0x8f6a2c0, 190 bytes of room for 181 */
             CHECK(ss.va == 0x8f6a2c0u, "seriess with the tab and the probe on: %#x (want 0x8f6a2c0)", ss.va);
+            /* F4z3 T7: the Series X key's net (SSK_LEN 51) after the Series S piece, around every piece */
+            {
+                struct cl_piece placed4[6] = {p[0], p[1], p[2], gt1, gp1, ss};
+                struct cl_piece kp = {"ssk", SSK_PREF, SSK_LEN, 0};
+                const int okk = cl_place_one_more(area, 0, extra, nb, placed4, 6, &kp);
+                printf("the Series X key's net on the base's layout (tab, probe, Series S on): %s %#x\n",
+                       okk ? "at" : "no room", kp.va);
+                CHECK(okk, "ssk placed on the base's layout");
+                for (int i = 0; okk && i < nb; i++)
+                    CHECK(!overlaps(kp.va, kp.len, base27[i].va - CL_MARGIN, base27[i].len + 2 * CL_MARGIN),
+                          "ssk at %#x clear of %#x", kp.va, base27[i].va);
+                for (int k = 0; okk && k < 6; k++)
+                    CHECK(!overlaps(kp.va, kp.len, placed4[k].va - CL_MARGIN, placed4[k].len + 2 * CL_MARGIN),
+                          "ssk at %#x clear of %s", kp.va, placed4[k].name);
+                CHECK(!okk || (kp.va >= CL_LO && kp.va + kp.len <= CL_HI), "ssk inside the padding");
+            }
             /* (a) tab + probe off: their places do not count */
             ss.va = 0;
             CHECK(cl_place_one_more(area, 0, extra, nb, p, 3, &ss) && ss.va == 0x8f69440u,

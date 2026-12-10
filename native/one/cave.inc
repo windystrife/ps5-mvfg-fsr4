@@ -30,6 +30,10 @@ static uint32_t g_gpb_va;
  * file, tried again clear of only the ones it writes at this launch; no room = no Series S settings (g_ss_va 0) */
 #include "seriess_build.h"
 static uint32_t g_ss_va;
+/* F4z3: the Series X key's net (seriess.inc, 51 bytes, ssk_build.h): placed after the Series S piece, around all the
+ * others, only when /data/ps5-fg-test-preset-key-x is wanted at this launch; no room = no key swap (g_ssk_va 0) */
+#include "ssk_build.h"
+static uint32_t g_ssk_va;
 
 /* 1 = every piece has a place in this game process (computed once a pid); 0 = no room, or the code is not readable
  * yet (then not remembered: asked again at the next try) */
@@ -173,6 +177,31 @@ static int one_cave_compute(pid_t pid, uintptr_t base) {
                 g_ss_va = sp.va;
                 out("code area: the Series S settings at %#x, over a line of the PS Patch System's file that it does "
                     "not write at this launch (switched off there)\n", sp.va);
+            }
+        }
+    }
+    g_ssk_va = 0;
+    {
+        int64_t mib = 0;
+        if (g_ss_va && ss_keyx_wanted(gp_model(&mib))) {
+            struct cl_piece placed[6] = {g_cl[0], g_cl[1], g_cl[2]};
+            int npl = 3;
+            if (g_gt_va && gt_wanted())
+                placed[npl++] = (struct cl_piece){"the Graphics settings tab", g_gt_va, GT_LEN, g_gt_va};
+            if (g_gpb_va && gpb_wanted())
+                placed[npl++] = (struct cl_piece){"the graphics settings probe", g_gpb_va, GPB_LEN, g_gpb_va};
+            placed[npl++] = (struct cl_piece){"the Series S settings", g_ss_va, SS_LEN, g_ss_va};
+            struct cl_piece kp = {"the Series X key's net", SSK_PREF, SSK_LEN, 0};
+            /* clear of every line of the PS Patch System's file, else of the ones it writes at this launch */
+            for (int pass = 0; pass < 2 && !g_ssk_va; pass++) {
+                const int nl = pass ? non : np;
+                if (pass && non >= np)
+                    break;
+                for (int i = 0; i < nl; i++)
+                    extra[ne + i].va = pass ? ova[i] : pva[i], extra[ne + i].len = pass ? olen[i] : plen[i];
+                kp.va = 0;
+                if (ne + nl + npl <= CL_MAX_EXTRA && cl_place_one_more(area, pad, extra, ne + nl, placed, npl, &kp))
+                    g_ssk_va = kp.va;
             }
         }
     }

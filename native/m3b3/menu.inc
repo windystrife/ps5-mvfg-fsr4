@@ -738,11 +738,11 @@ static uint64_t mgg_qword(uint32_t va)
     return *(const volatile uint64_t *)(uintptr_t)(GAME_BASE + va);
 }
 /* /data/ps5-fg-seriess-skip.txt as seriess.inc reads it: one member name a line (the next launch's plan uses it) */
-static uint64_t mgg_skip_read(void)
+static ss_bits mgg_skip_read(void)
 {
     static char buf[4096];
     const ssize_t n = menu_read_file(MGG_SKIP_FILE, buf, sizeof(buf));
-    uint64_t skip = 0;
+    ss_bits skip = {};
     size_t pos = 0;
     const char *b, *e;
     while (n > 0 && gg_next_line(buf, (size_t)n, &pos, &b, &e))
@@ -751,9 +751,9 @@ static uint64_t mgg_skip_read(void)
             b++;
         while (e > b && gg_space(e[-1]))
             e--;
-        for (int i = 0; b < e && *b != '#' && *b != ';' && i < SS_NROWS; i++)
+        for (int i = 0; b < e && *b != '#' && *b != ';' && i < SS3_NROWS; i++)
             if (gg_eq(b, (size_t)(e - b), k_ss_rows[i].name))
-                skip |= 1ull << k_ss_rows[i].bit;
+                ss_bit_set(&skip, k_ss_rows[i].bit);
     }
     return skip;
 }
@@ -762,23 +762,31 @@ static void mgg_file_read(void)
 {
     static char buf[GG_MAX_BYTES + 2];
     const ssize_t n = menu_read_file(MGG_FILE, buf, sizeof(buf)); /* GG_MAX_BYTES + 1: over the limit */
-    g_gg.pick_set = 0, g_gg.file_big = false;
+    g_gg.pick_set = ss_bits{}, g_gg.file_big = false;
     if (n < 0)
         return;
-    ss_own own[SS_NROWS];
-    char rep[768] = "";
-    const int k = gg_parse(buf, (size_t)n, own, SS_NROWS, rep, sizeof(rep));
+    ss_own own[SS3_NROWS];
+    static char rep[GG_REPORT_FULL];
+    rep[0] = 0;
+    const unsigned gf = md_gg_flags(g_gg) & (GG_FULL | GG_UNTESTED); /* F4z3: the full list's keys with its switch */
+    const int k = gg_parse_ex(buf, (size_t)n, own, SS3_NROWS, rep, gf ? sizeof(rep) : (size_t)GG_REPORT_V2, gf);
     g_gg.file_big = k < 0;
     for (int i = 0; i < k; i++)
-        g_gg.pick_set |= 1ull << own[i].bit, g_gg.pick[own[i].bit] = own[i].value;
+        ss_bit_set(&g_gg.pick_set, own[i].bit), g_gg.pick[own[i].bit] = own[i].value;
     flog("/data/ps5-framegen-logs/ps5-worker.txt", "menu: game graphics: " MGG_FILE ": %s\n", rep);
 }
 /* the module's start (menu_install, before the menu writes anything): what this launch was started with (M6.3) */
 static void mgg_start(void)
 {
     g_gg.on_start = flag_on("patch-gamegfx");
-    g_gg.any_start =
-        !flag_on("patch-seriess-off") && (g_gg.on_start || flag_on("patch-seriess") || flag_on("patch-seriess-low"));
+    g_gg.any_start = !flag_on("patch-seriess-off") && (g_gg.on_start || flag_on("patch-seriess") ||
+                                                       flag_on("patch-seriess-low") || flag_on("patch-seriesx"));
+    /* F4z3: the full list and its tier B rows (files only, D9a), the fuse's leave, the patches that make rows idle */
+    g_gg.full = g_gg.on_start && flag_on("patch-gamegfx-full");
+    g_gg.untested = g_gg.full && flag_on("test-gamegfx-untested");
+    g_gg.up_ok = !flag_on("gfx-up-tripped.txt") && flag_on("gfx-kbase.txt");
+    g_gg.noblur = !flag_on("patch-noblur-off"); /* native/one/patches.inc: noblur is on unless -off */
+    g_gg.nolensflare = !flag_on("patch-nolensflare-off");
     /* Lighter shadows, by native/one/patches.inc's rule (its sites are in the execute-only code: not readable here) */
     g_gg.lightgfx = !flag_on("patch-lightgfx-off") && (flag_on("patch-lightgfx") || g_menu_model == 1);
     g_gg.gfxtab = flag_on("patch-gfxtab");
@@ -793,38 +801,44 @@ static void mgg_read_live(md_gg_live &l)
     memset(&l, 0, sizeof(l));
     l.off = flag_on("patch-seriess-off");
     l.allow = g_menu_model == 1 || flag_on("patch-seriess-pro");
-    if (mgg_word(SS_SLOT_ROWS) != SS_ROWS_MAGIC)
+    const uint32_t magic = mgg_word(SS_SLOT_ROWS);
+    if (magic != SS_ROWS_MAGIC && magic != SS3_ROWS_MAGIC)
         return;
     l.installed = true;
+    l.ver = magic == SS3_ROWS_MAGIC ? 3 : 2;
+    const uint32_t nrows = l.ver == 3 ? SS3_NROWS : SS_NROWS, tlen = l.ver == 3 ? SS3_TAB_LEN : SS_TAB_LEN;
     l.runs = mgg_word(SS_SLOT_RUNS);
-    l.mask = mgg_qword(SS_SLOT_MASK);
+    if (l.ver == 3)
+        l.mask.w[0] = mgg_qword(SS3_MASK), l.mask.w[1] = mgg_qword(SS3_MASK + 8u);
+    else
+        l.mask = ss_bits_from_u64(mgg_qword(SS_SLOT_MASK));
     const uint32_t tva = mgg_word(SS_SLOT_TAB);
-    if (tva >= SS_TAB_LO && (uint64_t)tva + SS_TAB_LEN <= SS_TAB_HI && mgg_readable(GAME_BASE + tva, SS_TAB_LEN))
+    if (tva >= SS_TAB_LO && (uint64_t)tva + tlen <= SS_TAB_HI && mgg_readable(GAME_BASE + tva, tlen))
     {
         l.tab_ok = true;
-        for (uint32_t i = 0; i < SS_NROWS; i++)
+        for (uint32_t i = 0; i < nrows; i++)
         {
             const volatile uint8_t *p = (const volatile uint8_t *)(uintptr_t)(GAME_BASE + tva + i * SS_ROW_LEN);
             const uint8_t bit = p[3];
-            if (bit < SS_NROWS)
+            if (bit < nrows)
                 l.tab_kind[bit] = p[2],
                 l.tab_val[bit] = (uint32_t)p[4] | (uint32_t)p[5] << 8 | (uint32_t)p[6] << 16 | (uint32_t)p[7] << 24;
         }
     }
-    for (int i = 0; i < SS_NROWS; i++)
+    for (uint32_t i = 0; i < nrows; i++)
     {
         uint32_t v;
         if (ss_game(k_ss_rows[i].bit, &v))
-            l.game_known |= 1ull << k_ss_rows[i].bit, l.game[k_ss_rows[i].bit] = v;
+            ss_bit_set(&l.game_known, k_ss_rows[i].bit), l.game[k_ss_rows[i].bit] = v;
     }
     const uint64_t mgr = mgg_qword(SS_SLOT_MGR);
     if (mgr && mgg_readable(mgr + 0x808u + SS_OFF_LO, SS_OFF_HI + 1u - SS_OFF_LO))
-        for (int i = 0; i < SS_NROWS; i++)
+        for (int i = 0; i < SS3_NROWS; i++) /* every member: the current values need no table */
         {
             const ss_row *r = &k_ss_rows[i];
             l.now[r->bit] = r->type == SS_T_BOOL ? *(const volatile uint8_t *)(uintptr_t)(mgr + r->gfx_off)
                                                  : *(const volatile uint32_t *)(uintptr_t)(mgr + r->gfx_off);
-            l.now_known |= 1ull << r->bit;
+            ss_bit_set(&l.now_known, r->bit);
         }
 }
 static void menu_refresh(void);
@@ -853,30 +867,32 @@ static void mgg_write_pending(void)
         return;
     if (__atomic_exchange_n(&g_gg_writing, 1, __ATOMIC_ACQUIRE))
         return;
-    ss_own own[SS_NROWS];
+    ss_own own[SS3_NROWS];
     int n = 0;
     mpad_lock();
-    for (int b = 0; b < SS_NROWS; b++)
-        if ((g_gg.pick_set >> b) & 1u)
+    const unsigned gf = md_gg_flags(g_gg) & (GG_FULL | GG_UNTESTED);
+    for (int b = 0; b < SS3_NROWS; b++)
+        if (ss_bit_get(&g_gg.pick_set, (unsigned)b))
             own[n].bit = (uint8_t)b, own[n].value = g_gg.pick[b], n++;
     const bool big = g_gg.file_big;
     mpad_unlock();
     static char old[GG_MAX_BYTES + 2], text[GG_MAX_BYTES + 2048];
     const ssize_t on = menu_read_file(MGG_FILE, old, sizeof(old));
-    char rep[768] = "";
+    static char rep[GG_REPORT_FULL];
+    rep[0] = 0;
     if (big || on > (ssize_t)GG_MAX_BYTES)
         flog("/data/ps5-framegen-logs/ps5-worker.txt",
              "menu: game graphics: " MGG_FILE " is over %u KiB - not written (your %d own choices are not saved)\n",
              GG_MAX_BYTES >> 10, n);
     else
     {
-        long len = gg_write_text(own, n, on > 0 ? old : nullptr, on > 0 ? (size_t)on : 0, text, sizeof(text));
+        long len = gg_write_text_ex(own, n, on > 0 ? old : nullptr, on > 0 ? (size_t)on : 0, text, sizeof(text), gf);
         if (len > (long)GG_MAX_BYTES) /* the next launch would not use it */
             len = -1;
         const int rc = len < 0 ? -1 : gg_write_file(MGG_FILE, text, (size_t)len);
-        ss_own back[SS_NROWS];
+        ss_own back[SS3_NROWS];
         if (len >= 0)
-            (void)gg_parse(text, (size_t)len, back, SS_NROWS, rep, sizeof(rep));
+            (void)gg_parse_ex(text, (size_t)len, back, SS3_NROWS, rep, gf ? sizeof(rep) : (size_t)GG_REPORT_V2, gf);
         flog("/data/ps5-framegen-logs/ps5-worker.txt", "menu: game graphics: " MGG_FILE " %s: %s\n",
              rc == 0   ? "written"
              : rc == 1 ? "written in place (the rename to it failed: a cut write could leave half a file)"
@@ -1268,7 +1284,8 @@ static void menu_read_switches(void)
     g_ival[IT_WSTORY] = flag_on("patch-weather-story") ? 1 : 0;
     g_ival[IT_GFXTAB] = flag_on("patch-gfxtab") ? 1 : 0; /* F4z: gfxtab.inc, next launch */
     g_gg.on = flag_on("patch-gamegfx"); /* F4z2 part B: page 5's switch rows (native/one/seriess.inc, next launch) */
-    g_gg.preset = flag_on("patch-seriess-low") ? 2 : flag_on("patch-seriess") ? 1 : 0;
+    /* F4z3: GAME / SERIES X / SERIES S / SERIES S LOW (seriess.inc: -low > seriess > seriesx) */
+    g_gg.preset = flag_on("patch-seriess-low") ? 3 : flag_on("patch-seriess") ? 2 : flag_on("patch-seriesx") ? 1 : 0;
     g_ival[IT_FOV] = flag_on("patch-fov-140")   ? 4
                      : flag_on("patch-fov-130") ? 3
                      : flag_on("patch-fov-120") ? 2
@@ -1366,8 +1383,15 @@ static void menu_write_switches(void)
     /* F4z2 part B: Game graphics and its Graphics preset (native/one/seriess.inc ss_wanted: -low wins; next launch).
      * -off and -pro are the player's by hand: never written here */
     flag_set("patch-gamegfx", g_gg.on);
-    flag_set("patch-seriess", g_gg.preset == 1);
-    flag_set("patch-seriess-low", g_gg.preset == 2);
+    if (g_gg.preset == 1 && !flag_on("patch-seriesx")) /* F4z3 (4.3): picking SERIES X gives the fuse a new start */
+    {
+        flag_set("gfx-up-tripped.txt", false);
+        flag_set("gfx-up-armed.txt", false);
+        g_gg.up_ok = flag_on("gfx-kbase.txt");
+    }
+    flag_set("patch-seriesx", g_gg.preset == 1); /* one file at a time */
+    flag_set("patch-seriess", g_gg.preset == 2);
+    flag_set("patch-seriess-low", g_gg.preset == 3);
     flag_set("patch-fov-110", g_ival[IT_FOV] == 1); /* one at a time (native/one/patches.inc gp_is_fov) */
     flag_set("patch-fov-120", g_ival[IT_FOV] == 2);
     flag_set("patch-fov-130", g_ival[IT_FOV] == 3);
@@ -2473,8 +2497,9 @@ static void menu_install(void)
          "table %s), Lighter shadows %s, MVFG tab %s, own choices %d%s\n",
          g_gg.on ? "ON" : "OFF", g_gg.on_start ? "ON" : "OFF", g_gg.preset,
          g_gg.live.off ? "off (-off)" : g_gg.live.installed ? "in" : g_gg.any_start ? "NOT in (see ps5-fg-loader.txt)" : "not wanted",
-         g_gg.live.runs, __builtin_popcountll(g_gg.live.game_known), SS_NROWS, g_gg.live.tab_ok ? "read" : "not read",
-         g_gg.lightgfx ? "on" : "off", g_gg.gfxtab ? "on" : "off", __builtin_popcountll(g_gg.pick_set),
+         g_gg.live.runs, __builtin_popcountll(g_gg.live.game_known.w[0]) + __builtin_popcountll(g_gg.live.game_known.w[1]),
+         g_gg.live.ver == 3 ? SS3_NROWS : SS_NROWS, g_gg.live.tab_ok ? "read" : "not read", g_gg.lightgfx ? "on" : "off",
+         g_gg.gfxtab ? "on" : "off", __builtin_popcountll(g_gg.pick_set.w[0]) + __builtin_popcountll(g_gg.pick_set.w[1]),
          g_gg.file_big ? " (the file is over 32 KiB: not used)" : "");
     g_menu_facts_hdr = menu_hdr_now(), g_menu_facts_120 = menu_screen_120();
     /* a new install (2026-12-03): the payload found no settings on this console and asks for the AUTO preset - what

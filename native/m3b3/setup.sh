@@ -197,6 +197,7 @@ cp "$M3/menu_font.h" /tmp/menu_font.h     # its text (gen_menu_font.py from Deja
 cp "$NATIVE/one/seriess_build.h" /tmp/seriess_build.h
 cp "$NATIVE/one/seriess_rows.h" /tmp/seriess_rows.h   # native/tools/gen_seriess.py
 cp "$NATIVE/one/gamegfx_file.h" /tmp/gamegfx_file.h
+cp "$NATIVE/one/ssk_build.h" /tmp/ssk_build.h   # F4z3: the Series X key test's word (gfxset.inc reads KEYHIT)
 # mvfg_spv.h must be compiled from the mvfg.comp in the tree (2b0249f changed the shader without regenerating it, so
 # its builds kept running the older resolve): refuse a stale header instead of building with it
 mvfg_want=$(tr -d '\r' < "$M3/mvfg.comp" | (sha256sum 2>/dev/null || shasum -a 256) | cut -c1-16)

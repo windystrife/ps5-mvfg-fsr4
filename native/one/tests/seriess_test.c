@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <sys/mman.h>
 #include "../seriess_build.h"
+#include "../ssk_build.h"
 
 static int fails = 0, checks = 0;
 #define CHECK(c, ...)                                                                                                  \
@@ -36,7 +37,7 @@ static uint32_t target(const uint8_t *c, uint32_t va, uint32_t at) {
 }
 
 static const struct ss_row *row(const char *name) {
-    for (int i = 0; i < SS_NROWS; i++)
+    for (int i = 0; i < SS3_NROWS; i++)
         if (strcmp(k_ss_rows[i].name, name) == 0)
             return &k_ss_rows[i];
     printf("FAIL: no row %s\n", name);
@@ -448,12 +449,344 @@ static void test_words(void) {
     CHECK(!ss_words_hit(0xe7c7f10u, b, 8), "a line written at the probe's words is not the piece's");
 }
 
+/* ---- F4z3 (THIET-KE-F4Z3-FULL-GFX.md v2, 8.3) ---- */
+#include "data/seriess_v2_golden.h"
+#define GI(l, a, s, al) ((((l) * 2 + (a)) * 2 + (s)) * 2 + (al))
+
+/* T3: every new switch off = F4z2b, byte for byte (the golden bytes are f0f51eb's) */
+static void test_golden(void) {
+    uint8_t c[SS_LEN];
+    static uint8_t tab[SS_TAB_LEN], tab3[SS3_TAB_LEN];
+    ss_build(c, 0x8f6bb80u, 0x9ec9000u);
+    CHECK(memcmp(c, k_v2_piece, SS_LEN) == 0, "T3: the v2 piece is F4z2b's");
+    const struct ss_own own[3] = {{1, 0}, {15, 0x3f000000u}, {0, 1}};
+    for (int l = 0; l < 3; l++)
+        for (int a = 0; a < 2; a++)
+            for (int s = 0; s < 2; s++)
+                for (int al = 0; al < 2; al++) {
+                    const uint64_t sk = s ? (1ull << 15) : 0;
+                    const int w = ss_table_build(tab, l, own, a ? 3 : 0, sk, al);
+                    CHECK(w == k_v2_writes[GI(l, a, s, al)] && memcmp(tab, k_v2_tab[GI(l, a, s, al)], SS_TAB_LEN) == 0,
+                          "T3: level %d own %d skip %d allow %d: the table is F4z2b's", l, a, s, al);
+                    /* the same through the _ex function with x = 0, flags = 0 */
+                    const struct ss_bits b = ss_bits_from_u64(sk);
+                    ss_table_build_ex(tab, SS_NROWS, l, 0, 0, own, a ? 3 : 0, &b, al);
+                    CHECK(memcmp(tab, k_v2_tab[GI(l, a, s, al)], SS_TAB_LEN) == 0, "T3: _ex(v2) = F4z2b (%d %d %d %d)", l,
+                          a, s, al);
+                    /* the v3 table's first 45 rows are the v2 table's, under every full / untested flag */
+                    for (unsigned fl = 0; fl < 4; fl++) {
+                        ss_table_build_ex(tab3, SS3_NROWS, l, 0, fl, own, a ? 3 : 0, &b, al);
+                        CHECK(memcmp(tab3, k_v2_tab[GI(l, a, s, al)], SS_NROWS * SS_ROW_LEN) == 0,
+                              "T3: v3's first 45 rows = v2's (%d %d %d %d flags %u)", l, a, s, al, fl);
+                        CHECK(!ss_table_check_ex(tab3, SS3_NROWS, 0, fl), "T3: the v3 table passes its check");
+                    }
+                }
+    CHECK(SS_NROWS == 45 && SS_ROWS_MAGIC == 0x5353022du && SS_TAB_LEN == 552u, "T3: the v2 constants");
+    /* bit 45..98: the 54 other members in offset order, no bit or offset twice */
+    unsigned prev = 0;
+    for (int i = SS_NROWS; i < SS3_NROWS; i++) {
+        const struct ss_row *r = &k_ss_rows[i];
+        CHECK(r->bit == (unsigned)i && r->off > prev, "T3: row %d (%s) bit and offset order", i, r->name);
+        prev = r->off;
+        CHECK((r->kind >> 1) == SS_OP_NOTE && !r->has_l1 && !r->has_l2 && !r->has_lx, "T3: %s: no preset value",
+              r->name);
+    }
+    for (int i = 0; i < SS3_NROWS; i++)
+        for (int j = i + 1; j < SS3_NROWS; j++) {
+            const unsigned wi = k_ss_rows[i].type == SS_T_BOOL ? 1u : 4u;
+            CHECK(!(k_ss_rows[j].off < k_ss_rows[i].off + wi && k_ss_rows[i].off < k_ss_rows[j].off +
+                    (k_ss_rows[j].type == SS_T_BOOL ? 1u : 4u)), "T3: %s and %s overlap", k_ss_rows[i].name,
+                  k_ss_rows[j].name);
+        }
+}
+
+/* T1: the v3 piece */
+static void test_v3_bytes(void) {
+    uint8_t c2[SS_LEN], c3[SS_LEN];
+    const uint32_t va = 0x8f69440u, tab = 0x9ec9100u;
+    ss_build_at(c2, va, tab, SS3_OLD, SS_SLOT_RUNS, SS3_MASK, SS_SLOT_MGR, SS_CALLEE);
+    ss3_build(c3, va, tab);
+    int diff = 0;
+    for (unsigned i = 0; i < SS_LEN; i++)
+        diff += c2[i] != c3[i] && i != SS3_AND_AT;
+    CHECK(diff == 0 && c2[SS3_AND_AT] == 0x3f && c3[SS3_AND_AT] == 0x7f, "T1: v3 = v2 with +0x37 3f -> 7f");
+    CHECK(target(c3, va, SS_REL_MASK) == 0xe7c7e00u && target(c3, va, SS_REL_OLD) == 0xe7c7c00u,
+          "T1: v3 MASK at 0xe7c7e00 (not f28), OLD at 0xe7c7c00");
+    CHECK(target(c3, va, SS_REL_RUNS) == SS_SLOT_RUNS && target(c3, va, SS_REL_MGR) == SS_SLOT_MGR &&
+              target(c3, va, SS_REL_TAB) == tab && target(c3, va, SS_REL_JMP) == SS_CALLEE,
+          "T1: v3 RUNS, MGR, table, callee");
+    CHECK(SS3_OLD_USED_END == 0xe7c7d8cu && SS3_MASK + 16u + 16u <= 0xe7c7f00u, "T1: v3 words below the Weather fix");
+}
+
+static int count_writes(const uint8_t *tab, int nrows) {
+    int n = 0;
+    for (int i = 0; i < nrows; i++)
+        n += (tab[i * SS_ROW_LEN + 2] >> 1) != SS_OP_NOTE;
+    return n;
+}
+static const uint8_t *row_of_bit(const uint8_t *tab, int nrows, unsigned bit) {
+    for (int i = 0; i < nrows; i++)
+        if (tab[i * SS_ROW_LEN + 3] == bit)
+            return tab + i * SS_ROW_LEN;
+    return 0;
+}
+
+/* T4 / T5: the v3 table's check, SERIES X */
+static void test_v3_tables(void) {
+    static uint8_t tab[SS3_TAB_LEN];
+    const struct ss_bits none = {{0, 0}};
+    /* SERIES X (1.3): x = 1 with leave to go up: the 12 rows; without: 10, bits 6 and 15 note */
+    static const struct {
+        const char *name;
+        uint8_t kind;
+        uint32_t v;
+    } X[] = {{"ShadowLongShadows", 5, 0}, {"ShadowAlphaTintedShadows", 9, 1}, {"DirectionalScreenSpaceShadowQuality", 4, 0},
+             {"WorldHeightShadowQuality", 4, 0}, {"SsroSampleCount", 4, 2}, {"GrassLod", 8, 0x3f800000u},
+             {"LodScale", 4, 0x3f800000u}, {"TreeTessellationEnabled", 5, 0},
+             {"VolumetricsRaymarchResolutionUnclamped", 5, 0}, {"WaterReflectionResX", 4, 512},
+             {"WaterReflectionResY", 10, 256}, {"RtLODLightShadows", 5, 0}};
+    int lower = 0, set = 0;
+    CHECK(ss_x_rows(SS_NROWS, &lower, &set) == 12 && lower == 10 && set == 2, "T5: SERIES X has 10 lower + 2 set rows");
+    for (int nrows = SS_NROWS; nrows <= SS3_NROWS; nrows += SS3_NROWS - SS_NROWS)
+        for (int up = 0; up < 2; up++) {
+            const unsigned fl = (up ? SS_F_UP_OK : 0u) | (nrows == SS3_NROWS ? SS_F_FULL : 0u);
+            const int w = ss_table_build_ex(tab, nrows, 0, 1, fl, 0, 0, &none, 1);
+            CHECK(w == (up ? 12 : 10) && count_writes(tab, nrows) == w, "T5: SERIES X (%d rows, up %d): %d rows write",
+                  nrows, up, w);
+            const char *why = ss_table_check_ex(tab, nrows, 1, fl);
+            CHECK(!why, "T5: the SERIES X table passes its check: %s", why ? why : "");
+            for (size_t k = 0; k < sizeof(X) / sizeof(X[0]); k++) {
+                const uint8_t *p = row_of_bit(tab, nrows, row(X[k].name)->bit);
+                uint32_t v;
+                memcpy(&v, p + 4, 4);
+                const int is_set = X[k].kind == 8 || X[k].kind == 9;
+                if (is_set && !up)
+                    CHECK((p[2] >> 1) == SS_OP_NOTE && v == 0, "T5: %s only notes without leave to go up", X[k].name);
+                else
+                    CHECK(p[2] == X[k].kind && v == X[k].v, "T5: %s kind %u value %#x (want %u %#x)", X[k].name, p[2],
+                          v, X[k].kind, X[k].v);
+            }
+            /* never: the fork's FsrQuality / ManualMipBias, the memory-heavy VehicleHDCount / DecorationResolutionShift */
+            CHECK(!row("VehicleHDCount")->has_lx && !row("DecorationResolutionShift")->has_lx &&
+                      !row("ManualMipBias")->has_lx && !row("FsrQuality")->has_lx, "T5: no lx on the D13 / fork rows");
+            /* the same table checked as if x were off: the set rows are refused */
+            if (up)
+                CHECK(ss_table_check_ex(tab, nrows, 0, fl) != 0 && ss_table_check_ex(tab, nrows, 1, fl & ~SS_F_UP_OK),
+                      "T5: a SERIES X set row is refused without x / without leave");
+        }
+    /* x with a preset level: the level wins (x is only asked at level 0, but the plan is safe anyway) */
+    ss_table_build_ex(tab, SS_NROWS, 1, 1, SS_F_UP_OK, 0, 0, &none, 1);
+    {
+        const uint8_t *p = row_of_bit(tab, SS_NROWS, row("GrassLod")->bit);
+        uint32_t v;
+        memcpy(&v, p + 4, 4);
+        CHECK(p[2] == 4 && v == 0x3f4ccccdu, "T5: level 1 beats SERIES X on GrassLod");
+    }
+    /* own choices on the full list's rows */
+    const struct ss_row *prop = row("PedPropMaxTextureQuality"), *lens = row("LensFlaresScreenResDivExponent"),
+                        *texq = row("TextureQuality"), *blur = row("MotionBlurLimit"), *scal = row("ScalingMode");
+    const struct ss_own own[] = {{(uint8_t)prop->bit, 0}, {(uint8_t)lens->bit, 4}, {(uint8_t)texq->bit, 0},
+                                 {(uint8_t)blur->bit, 0x41000000u}, {(uint8_t)scal->bit, 1}};
+    for (unsigned fl = 0; fl < 4; fl++) {
+        const int w = ss_table_build_ex(tab, SS3_NROWS, 0, 0, fl, own, 5, &none, 1);
+        const int full = fl & SS_F_FULL, unt = full && (fl & SS_F_UNTESTED);
+        CHECK(w == (full ? 3 : 0) + unt, "T4: own choices under flags %u: %d write", fl, w);
+        CHECK(!ss_table_check_ex(tab, SS3_NROWS, 0, fl), "T4: flags %u: the table passes its check", fl);
+        const uint8_t *p = row_of_bit(tab, SS3_NROWS, lens->bit);
+        CHECK(!full || p[2] == 6, "T4: LENS FLARE RES (dir up) is a raise row");
+        p = row_of_bit(tab, SS3_NROWS, scal->bit);
+        CHECK((p[2] >> 1) == SS_OP_NOTE, "T4: scaling_mode (the fork's) never writes");
+        if (full) {
+            CHECK(ss_table_check_ex(tab, SS3_NROWS, 0, 0) != 0, "T4: a full-list row writing without full is refused");
+            if (unt)
+                CHECK(ss_table_check_ex(tab, SS3_NROWS, 0, SS_F_FULL) != 0, "T4: a B row writing without its switch");
+        }
+    }
+    /* the check refuses */
+    struct {
+        const char *name;
+        int field; /* 0 kind, 1 bit, 2 value */
+        uint32_t v;
+        const char *what;
+    } bad[] = {{"PedPropMaxTextureQuality", 0, 6, "kind 6 on a row that is not dir up"},
+               {"GrassLod", 0, 8, "a set row outside SERIES X"},
+               {"LensFlaresScreenResDivExponent", 2, 5, "lens flare 5 (an 8-entry table, no bounds check)"},
+               {"ManualMipBias", 1, 99, "bit 99 in a 99-row table"},
+               {"ManualMipBias", 1, 200, "bit 200"},
+               {"TimecycleQuality", 0, 4, "a full-list row writing without full"}};
+    for (size_t k = 0; k < sizeof(bad) / sizeof(bad[0]); k++) {
+        ss_table_build_ex(tab, SS3_NROWS, 0, 0, SS_F_FULL, 0, 0, &none, 1);
+        uint8_t *p = (uint8_t *)row_of_bit(tab, SS3_NROWS, row(bad[k].name)->bit);
+        if (bad[k].field == 0)
+            p[2] = (uint8_t)bad[k].v;
+        else if (bad[k].field == 1)
+            p[3] = (uint8_t)bad[k].v;
+        else
+            p[2] = 6, memcpy(p + 4, &bad[k].v, 4);
+        const unsigned fl = strcmp(bad[k].name, "TimecycleQuality") == 0 ? 0u : SS_F_FULL;
+        CHECK(ss_table_check_ex(tab, SS3_NROWS, 0, fl) != 0, "T4: the check refuses %s", bad[k].what);
+    }
+    ss_table_build_ex(tab, SS3_NROWS, 0, 0, SS_F_FULL, 0, 0, &none, 1);
+    tab[SS3_NROWS * SS_ROW_LEN] = 4;
+    CHECK(ss_table_check_ex(tab, SS3_NROWS, 0, SS_F_FULL) != 0, "T4: no end row");
+    CHECK(SS3_TAB_LEN + 8192u + 4u * 32u <= 0x9ecc000u - 0x9ec8f00u, "T4: the v3 table fits the data padding with gfxtab");
+    /* ss_bits: bit 70 is not bit 6 */
+    struct ss_bits b = {{0, 0}};
+    ss_bit_set(&b, 70);
+    CHECK(ss_bit_get(&b, 70) && !ss_bit_get(&b, 6) && b.w[0] == 0, "ss_bits: bit 70 does not fold onto bit 6");
+    ss_bit_set(&b, 200);
+    CHECK(!ss_bit_get(&b, 200) && b.w[0] == 0 && b.w[1] == (1ull << 6), "ss_bits: bit 200 is dropped");
+    {   /* a skip of bit 70 (TexLodScale_SLOD4, a note) leaves bit 6's row alone */
+        struct ss_bits sk = {{0, 0}};
+        ss_bit_set(&sk, 70);
+        ss_table_build_ex(tab, SS3_NROWS, 0, 1, SS_F_FULL | SS_F_UP_OK, 0, 0, &sk, 1);
+        CHECK(row_of_bit(tab, SS3_NROWS, 6)[2] == 9, "skip bit 70: bit 6 still sets");
+    }
+}
+
+/* T6: each F4z3 feature's words against the Weather fix and real uses */
+static void test_words3(void) {
+    const uint32_t va = 0x8f6a4b1u;
+    uint8_t b[64];
+    memset(b, 0x90, sizeof(b));
+    b[0] = 0xc6, b[1] = 0x05, put_rel(b, va, 2, 7, 0xe7c7f00u), b[6] = 0x00;
+    b[7] = 0x3a, b[8] = 0x15, put_rel(b, va, 9, 13, 0xe7c7f00u);
+    b[13] = 0x66, b[14] = 0x83, b[15] = 0x3d, put_rel(b, va, 16, 21, 0xe7c7f02u), b[20] = 0x00;
+    b[21] = 0x4c, b[22] = 0x8d, b[23] = 0x2d, put_rel(b, va, 24, 28, 0xe7c7f00u);
+    CHECK(!ss_words_hit_rng(va, b, 28, SS_RNG_V3, 3), "T6: the Weather fix is not v3's");
+    static const uint32_t hits[] = {0xe7c7c00u, 0xe7c7d88u, 0xe7c7e00u, 0xe7c7e08u, SS_SLOT_RUNS, SS_SLOT_TAB};
+    for (unsigned k = 0; k < sizeof(hits) / sizeof(hits[0]); k++) {
+        memset(b, 0x90, sizeof(b));
+        b[0] = 0x48, b[1] = 0x8b, b[2] = 0x05, put_rel(b, va, 3, 7, hits[k]);
+        CHECK(ss_words_hit_rng(va, b, 7, SS_RNG_V3, 3), "T6: a pointer at %#x is v3's", hits[k]);
+    }
+    static const uint32_t misses[] = {0xe7c7d8cu, 0xe7c7e10u, 0xe7c7e80u, 0xe7c7f00u, 0xe7c7f10u, 0xe7c7bf8u};
+    for (unsigned k = 0; k < sizeof(misses) / sizeof(misses[0]); k++) {
+        memset(b, 0x90, sizeof(b));
+        b[0] = 0x48, b[1] = 0x8b, b[2] = 0x05, put_rel(b, va, 3, 7, misses[k]);
+        CHECK(!ss_words_hit_rng(va, b, 7, SS_RNG_V3, 3), "T6: a pointer at %#x is not v3's", misses[k]);
+    }
+    memset(b, 0, sizeof(b));
+    CHECK(ss_words_hit_rng(0xe7c7c00u, b, 4, SS_RNG_V3, 3), "T6: a write over 0xe7c7c00 is v3's");
+    CHECK(!ss_words_hit_rng(0xe7c7f00u, b, 8, SS_RNG_V3, 3), "T6: a write at the Weather fix's words is not v3's");
+    CHECK(ss_words_hit_rng(0xe7c7bf0u, b, 4, SSK_RNG, 1) && !ss_words_hit_rng(0xe7c7c00u, b, 4, SSK_RNG, 1) &&
+              !ss_words_hit_rng(0xe7c7be0u, b, 4, SSK_RNG, 1), "T6: KEYHIT's word");
+}
+
+#if defined(__x86_64__)
+/* T1 / T2: the v3 piece run natively */
+#define R3_OLD 0x3200u  /* 512 bytes */
+#define R3_MASK 0x3400u /* 16 bytes, then a guard */
+static void test_run3(void) {
+    R = mmap(0, R_LEN, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+    if (R == MAP_FAILED) {
+        printf("seriess_test: no 32-bit RWX memory here - the v3 run cases are skipped\n");
+        return;
+    }
+    R[R_CALLEE] = 0xb0, R[R_CALLEE + 1] = 0x5a, R[R_CALLEE + 2] = 0xc3;
+    ss3_build_at(R + R_PIECE, A(R_PIECE), A(R_TAB), A(R3_OLD), A(R_RUNS), A(R3_MASK), A(R_MGR), A(R_CALLEE));
+    static uint8_t blk[SS_BLOCK_LEN + 0x100], before[SS_BLOCK_LEN + 0x100];
+    /* hand-made rows at bits 0, 44, 45, 63, 64, 98, 100, 126, 127, 200 (-> 72): each lowers a u32 at its own offset */
+    static const unsigned bits[] = {0, 44, 45, 63, 64, 98, 100, 126, 127, 200};
+    uint8_t h[11 * SS_ROW_LEN];
+    memset(h, 0, sizeof(h));
+    for (int k = 0; k < 10; k++)
+        ss_put_row(h + k * SS_ROW_LEN, (uint16_t)(0x460 + 4 * k), 4, (uint8_t)bits[k], 1, 3);
+    memset(blk, 0xcc, sizeof(blk));
+    for (int k = 0; k < 10; k++)
+        put32(blk, 0x460u + 4u * k, 3);
+    memset(R + R3_OLD - 0x10, 0xee, 0x10);
+    memset(R + R3_OLD, 0, 0x200 + 16);
+    memset(R + R3_MASK + 16, 0xee, 0x20);
+    memset(R + R_RUNS, 0, 0x18);
+    load(h, sizeof(h));
+    run_piece(blk, 7);
+    uint64_t m[2];
+    memcpy(m, R + R3_MASK, 16);
+    const uint64_t want0 = (1ull << 0) | (1ull << 44) | (1ull << 45) | (1ull << 63);
+    const uint64_t want1 = (1ull << 0) | (1ull << 34) | (1ull << 36) | (1ull << 62) | (1ull << 63) | (1ull << 8);
+    CHECK(m[0] == want0 && m[1] == want1, "T1: v3 MASK %#llx %#llx (want %#llx %#llx; 200 -> 72)",
+          (unsigned long long)m[0], (unsigned long long)m[1], (unsigned long long)want0, (unsigned long long)want1);
+    for (int k = 0; k < 10; k++) {
+        const unsigned b = bits[k] & 127u;
+        CHECK(get32(R + R3_OLD, b * 4u) == 3 && get32(blk, 0x460u + 4u * k) == 1, "T1: bit %u: OLD and the write",
+              bits[k]);
+    }
+    int guard = 1;
+    for (unsigned i = 0; i < 0x10; i++)
+        guard &= R[R3_OLD - 0x10 + i] == 0xee;
+    for (unsigned i = 0; i < 0x20; i++)
+        guard &= R[R3_MASK + 16 + i] == 0xee;
+    CHECK(guard, "T1: nothing written below OLD[0] or past MASK+16");
+
+    /* T2: the real 99-row table over a "high" block: every OLD[bit] is the game's value; only own choices write */
+    static uint8_t tab[SS3_TAB_LEN];
+    memset(blk, 0xcc, sizeof(blk));
+    for (int i = 0; i < SS3_NROWS; i++) {
+        const struct ss_row *r = &k_ss_rows[i];
+        set_of(blk, r, r->type == SS_T_QUALITY ? 3 : r->type == SS_T_BOOL ? 1 : r->type == SS_T_FLOAT ? 0x41800000u : 8);
+    }
+    blk[0x5d6] = 0x77, blk[0x5b5] = 0x66; /* not rows: after VrsEnabled, after WaterReflectionSSR */
+    put32(blk, row("LensFlaresScreenResDivExponent")->off, 2);
+    memcpy(before, blk, sizeof(blk));
+    const struct ss_own own[] = {{79, 1}, {73, 4}, {91, 0}, {75, 0x41000000u}};
+    const struct ss_bits none = {{0, 0}};
+    ss_table_build_ex(tab, SS3_NROWS, 0, 0, SS_F_FULL | SS_F_UNTESTED, own, 4, &none, 1);
+    CHECK(!ss_table_check_ex(tab, SS3_NROWS, 0, SS_F_FULL | SS_F_UNTESTED), "T2: the own-choice table passes");
+    memset(R + R3_OLD, 0, 0x200 + 16);
+    memset(R + R_RUNS, 0, 0x18);
+    load(tab, SS3_TAB_LEN);
+    run_piece(blk, 7);
+    memcpy(m, R + R3_MASK, 16);
+    for (int i = 0; i < SS3_NROWS; i++) {
+        const struct ss_row *r = &k_ss_rows[i];
+        CHECK(get32(R + R3_OLD, r->bit * 4u) == cur_of(before, r), "T2: OLD of %s", r->name);
+    }
+    CHECK(get32(blk, row("PedPropMaxTextureQuality")->off) == 1, "T2: PROP TEXTURES 3 -> 1");
+    CHECK(get32(blk, row("LensFlaresScreenResDivExponent")->off) == 4, "T2: LENS FLARE RES 2 -> 4 (raise)");
+    CHECK(blk[row("WaterReflectionSSR")->off] == 0, "T2: WATER SSR on -> off");
+    CHECK(get32(blk, row("MotionBlurLimit")->off) == 0x41000000u, "T2: BLUR LIMIT 16 -> 8");
+    CHECK(blk[0x5d6] == 0x77 && blk[0x5b5] == 0x66 && blk[0x5d4] == 1 && blk[0x5d5] == 1, "T2: bool neighbours kept");
+    int changed = 0;
+    for (unsigned o = 0; o < sizeof(blk); o++)
+        changed += blk[o] != before[o];
+    CHECK(changed == 4, "T2: only the four written members changed (one byte each here; %d bytes)", changed);
+    CHECK(m[0] == 0 && m[1] == ((1ull << (79 - 64)) | (1ull << (73 - 64)) | (1ull << (91 - 64)) | (1ull << (75 - 64))),
+          "T2: MASK has bits 73, 75, 79, 91");
+    /* SERIES X on a "base" block: grass 0.8 -> 1.0, 1.5 -> 1.0, tinted off -> on, already so -> no bit */
+    const struct ss_row *gr = row("GrassLod"), *ti = row("ShadowAlphaTintedShadows");
+    const uint32_t g_from[] = {0x3f4ccccdu, 0x3fc00000u, 0x3f800000u};
+    const uint8_t t_from[] = {0, 0, 1};
+    ss_table_build_ex(tab, SS_NROWS, 0, 1, SS_F_UP_OK, 0, 0, &none, 1);
+    for (int k = 0; k < 3; k++) {
+        memset(blk, 0xcc, sizeof(blk));
+        for (int i = 0; i < SS_NROWS; i++)
+            set_of(blk, &k_ss_rows[i], k_ss_rows[i].has_lx ? k_ss_rows[i].lx : 0);
+        put32(blk, gr->off, g_from[k]);
+        blk[ti->off] = t_from[k];
+        memset(R + R3_OLD, 0, 0x200 + 16);
+        load(tab, SS3_TAB_LEN);
+        run_piece(blk, 7);
+        memcpy(m, R + R3_MASK, 16);
+        CHECK(get32(blk, gr->off) == 0x3f800000u && blk[ti->off] == 1, "T5: SERIES X case %d: grass 1.0, tinted on", k);
+        CHECK(m[0] == (k < 2 ? (1ull << 15) | (1ull << 6) : 0) && m[1] == 0, "T5: case %d: MASK %#llx", k,
+              (unsigned long long)m[0]);
+    }
+    munmap(R, R_LEN);
+}
+#endif
+
 int main(void) {
     test_bytes();
     test_tables();
     test_words();
+    test_golden();
+    test_v3_bytes();
+    test_v3_tables();
+    test_words3();
 #if defined(__x86_64__)
     test_run();
+    test_run3();
 #else
     printf("seriess_test: not x86-64 - the run cases are skipped\n");
 #endif

@@ -8,6 +8,8 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include <fcntl.h>
+#include <unistd.h>
 
 /* ---- what gfxset.inc takes from the module ---- */
 static std::vector<std::string> g_log;
@@ -22,9 +24,11 @@ static void flog(const char *, const char *fmt, ...)
 }
 static bool g_probe_on = true, g_shots_on = false, g_f4v_busy = false;
 static int g_shots_asked = 0;
+static bool g_flag_x = false; /* F4z3: patch-seriesx (the preset keys' probe) */
 static bool flag_on(const char *n)
 {
-    return !strcmp(n, "patch-gfxprobe") ? g_probe_on : !strcmp(n, "gfxset-shots") ? g_shots_on : false;
+    return !strcmp(n, "patch-gfxprobe") ? g_probe_on : !strcmp(n, "gfxset-shots") ? g_shots_on
+           : !strcmp(n, "patch-seriesx") ? g_flag_x : false;
 }
 #define F4V_SW_ANY "/data/ps5-fg-shot"
 static void sw_set(const char *p, bool on)
@@ -50,7 +54,8 @@ static int (*sceKernelQueryMemoryProtection)(void *, void **, void **, uint32_t 
 static struct
 {
     uint64_t vtable[12];
-    uint8_t tab[0x300];  /* eboot 0xe7c7b00 */
+    uint8_t big[0x500];  /* eboot 0xe7c7600: F4z3's 99-row table (1200 bytes) */
+    uint8_t tab[0x300];  /* eboot 0xe7c7b00 (F4z3: 0xe7c7bf0 KEYHIT, 0xe7c7c00.. the v3 OLD and MASK) */
     uint8_t tail[0x110]; /* 0xe7c7e00: SS_OLD (u32 x 64) */
     uint64_t slots[2];   /* 0xe7c7f10 */
     uint8_t post[0x20];  /* 0xe7c7f20: RUNS, ROWS, MASK, MGR, TAB */
@@ -58,8 +63,10 @@ static struct
 static uint8_t g_obj[4096] __attribute__((aligned(16)));
 #define GAME_BASE ((uint64_t)(uintptr_t)fake.slots - 0xe7c7f10ull)
 
-#define GS_SS_TAB_LO 0xe7c7b00u /* the fake table's place (the console's: the data padding) */
+#define GS_SS_TAB_LO 0xe7c7600u /* the fake tables' place (the console's: the data padding) */
 #define GS_SS_TAB_HI 0xe7c7e00u
+#define GS_UP_DIR "gfxset_up_" /* F4z3: the fuse's files in the test's folder (run_gfxset_test.sh: a scratch folder) */
+#define GS_KEYS_FILE "gfxset_keys.txt"
 #include "../gfxset.inc"
 
 static int fails = 0, checks = 0;
@@ -115,7 +122,7 @@ static void tick(unsigned real_x100, int gpu_x100, int gb, int draws, uint64_t c
 
 
 /* ---- F4z2: the Series S words, and the piece's work done by hand (seriess_test.c runs the real piece) ---- */
-static uint8_t g_mgr[0x1000] __attribute__((aligned(16)));
+static uint8_t g_mgr[0x3000] __attribute__((aligned(16))); /* F4z3: + the preset table's words at 0x22d8 */
 static void ss_put(uint32_t va, const void *v, size_t n)
 {
     memcpy((void *)(uintptr_t)(GAME_BASE + va), v, n);
@@ -177,6 +184,174 @@ static void piece_pass(void)
     memcpy(fake.post + 0x10, &mgr, 8);
 }
 
+/* ---- F4z3 T12: the v3 piece's words (99 rows, 128 bits: bit 70 is never bit 6), the key test, the preset keys ---- */
+static const ss_row *row3(const char *name)
+{
+    for (int i = 0; i < SS3_NROWS; i++)
+        if (!strcmp(k_ss_rows[i].name, name))
+            return &k_ss_rows[i];
+    printf("no row %s\n", name);
+    exit(2);
+}
+static uint32_t f32(float f)
+{
+    uint32_t v;
+    memcpy(&v, &f, 4);
+    return v;
+}
+static void series_v3_cases(void)
+{
+    ss_reset();
+    g_log.clear();
+    memset(fake.big, 0, sizeof(fake.big)), memset(fake.tab, 0, sizeof(fake.tab));
+    memset(fake.tail, 0, sizeof(fake.tail)), memset(fake.post, 0, sizeof(fake.post)), memset(g_mgr, 0, sizeof(g_mgr));
+    const ss_bits none = {};
+    const int nw = ss_table_build_ex(fake.big, SS3_NROWS, 0, 1, SS_F_FULL | SS_F_UP_OK, nullptr, 0, &none, 1);
+    CHECK(nw == 12, "SERIES X with leave: 12 rows write (%d)", nw);
+    /* the game's values (OLD) and, in the manager, what runs after the piece */
+    ss_bits mask = {};
+    for (int i = 0; i < SS3_NROWS; i++)
+    {
+        const ss_row *r = &k_ss_rows[i];
+        uint32_t o = r->type == SS_T_QUALITY ? 1u : r->type == SS_T_BOOL ? 0u : r->type == SS_T_FLOAT ? f32(1.0f) : 2u;
+        if (!strcmp(r->name, "GrassLod"))
+            o = f32(0.8f);
+        if (!strcmp(r->name, "VehicleHDCount"))
+            o = 4u;
+        if (!strcmp(r->name, "TexLodScale_SLOD4"))
+            o = f32(1.5f);
+        uint32_t now = o;
+        const uint8_t *p = fake.big + (uint32_t)i * SS_ROW_LEN;
+        uint32_t v;
+        memcpy(&v, p + 4, 4);
+        const uint8_t op = p[2] >> 1;
+        if ((op == SS_OP_SET && o != v) || (op == SS_OP_LOWER && o > v))
+            now = v, ss_bit_set(&mask, r->bit);
+        ss_put(SS3_OLD + 4u * r->bit, &o, 4);
+        if (r->type == SS_T_BOOL)
+            g_mgr[r->gfx_off] = (uint8_t)now;
+        else
+            memcpy(g_mgr + r->gfx_off, &now, 4);
+    }
+    const uint32_t rows = SS3_ROWS_MAGIC, tva = 0xe7c7600u, runs = 1, key = 0xcafed00du;
+    const uint64_t mgr = (uint64_t)(uintptr_t)g_mgr;
+    memcpy(g_mgr + 0xea0, &key, 4);
+    ss_put(SS_SLOT_ROWS, &rows, 4);
+    ss_put(SS_SLOT_TAB, &tva, 4);
+    ss_put(SS_SLOT_RUNS, &runs, 4);
+    ss_put(SS_SLOT_MGR, &mgr, 8);
+    ss_put(SS3_MASK, &mask.w[0], 8);
+    ss_put(SS3_MASK + 8u, &mask.w[1], 8);
+    /* the preset table: 2 groups, three keys in use (one slot empty, one deleted) */
+    static uint8_t grp[2 * 0x110];
+    memset(grp, 0x80, sizeof(grp));
+    const uint32_t keys[4] = {0xcafed00du, 0xcafebabeu, 0x12345678u, 0xdeadbeefu};
+    const int at[4] = {0, 1, 2, 0x110 + 5};
+    const uint8_t ctl[4] = {0x10, 0x22, 0xff, 0x01};
+    for (int i = 0; i < 4; i++)
+    {
+        const int g = at[i] >= 0x110 ? 0x110 : 0, slot = at[i] - g;
+        grp[g + slot] = ctl[i];
+        memcpy(grp + g + 0x10 + 16 * slot, &keys[i], 4);
+    }
+    const uint64_t ng = 2, tp = (uint64_t)(uintptr_t)grp;
+    memcpy(g_mgr + 0x22d8, &ng, 8);
+    memcpy(g_mgr + 0x22e0, &tp, 8);
+    const uint8_t miss = 2;
+    ss_put(SSK_KEYHIT, &miss, 1);
+    g_flag_x = true;
+    for (int s = 0; s < 61; s++)
+        ss_tick();
+    g_flag_x = false;
+    CHECK(find("series-s: installed, table at 0xe7c7600 (99 rows: 12 to write, 87 noted), preset key 0xcafed00d") != nullptr,
+          "v3 installed line: %s", find("installed") ? find("installed")->c_str() : "none");
+    const std::string *pv = find("series-s: pass 1: the game's own values");
+    CHECK(pv && strstr(pv->c_str(), "DirectionalShadowQuality 1"), "pass 1 values: %s", pv ? pv->c_str() : "none");
+    CHECK(count("VehicleHDCount 4") == 1 && count("TexLodScale_SLOD4 1.5") == 1 && count("(99)") == 1,
+          "the new members' values are listed (bits 89 and 70), 99 of them");
+    uint32_t g = 0;
+    CHECK(ss_game(row3("TexLodScale_SLOD4")->bit, &g) && g == f32(1.5f), "bit 70: its own value");
+    CHECK(ss_game(row3("ShadowAlphaTintedShadows")->bit, &g) && g == 0u, "bit 6: its own value, not bit 70's (%#x)", g);
+    CHECK(ss_game(row3("VehicleHDCount")->bit, &g) && g == 4u, "bit 89");
+    const std::string *w = find("series-s: pass 1: ");
+    (void)w;
+    CHECK(count("GrassLod 0.8 -> 1 (set)") == 1 && count("ShadowAlphaTintedShadows 0 -> 1 (set)") == 1,
+          "SERIES X's set rows in the written list");
+    CHECK(find("series-s: in effect 12/12") != nullptr, "in effect 12/12: %s",
+          find("in effect") ? find("in effect")->c_str() : "none");
+    CHECK(count("KEYHIT 2") == 1 && count("no Series X key in the preset file") == 1, "the key test's miss, said once");
+    CHECK(find("series-s: preset keys in the game's preset file (3): 0xcafed00d (base PS5), 0xcafebabe (PS5 Pro), "
+               "0xdeadbeef (Series S) - Series X NOT there") != nullptr,
+          "the preset keys: %s", find("preset keys") ? find("preset keys")->c_str() : "none");
+    CHECK(count("preset keys in the game") == 1, "walked once");
+    CHECK(find("series-s: preset key at 60 s 0xcafed00d (base PS5)") != nullptr && count("preset key at 60 s") == 1,
+          "the key at 60 s");
+    /* the game puts a SERIES X value back */
+    g_mgr[row3("ShadowAlphaTintedShadows")->gfx_off] = 0;
+    g_log.clear();
+    ss_tick();
+    CHECK(find("series-s: in effect 11/12") && strstr(find("in effect")->c_str(), "ShadowAlphaTintedShadows is 0 (wanted exactly 1)"),
+          "no longer: %s", find("in effect") ? find("in effect")->c_str() : "none");
+    memset(fake.big, 0, sizeof(fake.big)), memset(fake.tab, 0, sizeof(fake.tab)), memset(fake.post, 0, sizeof(fake.post));
+}
+
+/* ---- F4z3 T13: the fuse's module half (files in the scratch folder) ---- */
+static std::string slurp(const char *path)
+{
+    char b[300];
+    const int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return "(none)";
+    const ssize_t k = read(fd, b, sizeof(b) - 1);
+    close(fd);
+    b[k > 0 ? k : 0] = 0;
+    return b;
+}
+static void put(const char *path, const char *t)
+{
+    const int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    (void)!write(fd, t, strlen(t));
+    close(fd);
+}
+static void fuse_cases(void)
+{
+    unlink(GS_UP_ARMED), unlink(GS_UP_TRIPPED), unlink(GS_UP_KBASE);
+    g_gs_up = {};
+    g_log.clear();
+    gs_up_start(548ull << 20);
+    CHECK(slurp(GS_UP_KBASE) == "5480 PPSA38500 01.002.003\n", "baseline written: %s", slurp(GS_UP_KBASE).c_str());
+    CHECK(find("gfx-up: memory baseline 548.0 MiB") != nullptr, "baseline said");
+    gs_up_tick(4000);
+    CHECK(count("disarmed") == 0, "not armed: nothing at 120 s");
+    /* armed, 5 MiB short: still allowed, disarmed after 120 s with real frames */
+    put(GS_UP_ARMED, "1\n");
+    g_gs_up = {};
+    g_log.clear();
+    gs_up_start((548ull << 20) - (5ull << 20));
+    CHECK(find("gfx-up: armed - 543.0 MiB free at module start (baseline 548.0)") != nullptr, "armed said");
+    CHECK(slurp(GS_UP_KBASE) == "5480 PPSA38500 01.002.003\n", "an armed launch leaves the baseline");
+    for (int i = 0; i < 50; i++)
+        gs_up_tick(0); /* loading: not counted */
+    for (int i = 0; i < 119; i++)
+        gs_up_tick(4000);
+    CHECK(slurp(GS_UP_ARMED) == "1\n", "119 s: still armed");
+    gs_up_tick(4000);
+    CHECK(slurp(GS_UP_ARMED) == "(none)" && count("gfx-up: 120 s in the world - disarmed") == 1, "120 s: disarmed");
+    /* armed, more than 8 MiB short: tripped */
+    put(GS_UP_ARMED, "2\n");
+    g_gs_up = {};
+    g_log.clear();
+    gs_up_start((548ull << 20) - (9ull << 20));
+    CHECK(slurp(GS_UP_ARMED) == "(none)", "tripped: armed removed");
+    CHECK(slurp(GS_UP_TRIPPED).find("539.0 MiB free at module start, 9.0 below the baseline 548.0") != std::string::npos,
+          "tripped file: %s", slurp(GS_UP_TRIPPED).c_str());
+    CHECK(find("gfx-up: TRIPPED - ") != nullptr, "tripped said");
+    for (int i = 0; i < 130; i++)
+        gs_up_tick(4000);
+    CHECK(count("disarmed") == 0, "tripped: nothing to disarm");
+    unlink(GS_UP_ARMED), unlink(GS_UP_TRIPPED), unlink(GS_UP_KBASE), unlink(GS_KEYS_FILE);
+}
+
 static unsigned row_bit(const char *name)
 {
     for (int i = 0; i < SS_NROWS; i++)
@@ -224,7 +399,7 @@ static void window_cases(void)
 static void series_s_cases(void)
 {
     /* installed (the payload's two words), the start-up has not passed yet */
-    g_ss = {false, false, false, 0, 0, -1, -1, -1, 0, {}, 0, false};
+    ss_reset();
     memset(fake.post, 0, sizeof(fake.post));
     memset(fake.tail, 0, sizeof(fake.tail));
     CHECK(ss_table_build(fake.tab, 1, nullptr, 0, 0, 1) == 40, "level 1 table: 40 rows write");
@@ -314,7 +489,7 @@ static void series_s_cases(void)
     CHECK(find("series-s: in effect 39/39") != nullptr, "in effect again after pass 2");
     CHECK(count("so these may do nothing") == 0, "the parents said once");
     /* M1 (c): first seen at a second pass - a written row that reads back at its value is not known */
-    g_ss = {false, false, false, 0, 0, -1, -1, -1, 0, {}, 0, false};
+    ss_reset();
     {
         uint32_t two = 2;
         memcpy(fake.post, &two, 4);
@@ -329,7 +504,7 @@ static void series_s_cases(void)
         CHECK(find("series-s: first seen at pass 2: the game's value not known") != nullptr, "said");
     }
     /* M11: a table address outside the data padding is not read */
-    g_ss = {false, false, false, 0, 0, -1, -1, -1, 0, {}, 0, false};
+    ss_reset();
     {
         const uint32_t bad = 0xe7c7e00u;
         ss_put(SS_SLOT_TAB, &bad, 4);
@@ -340,7 +515,7 @@ static void series_s_cases(void)
         ss_put(SS_SLOT_TAB, &tva, 4);
     }
     /* not installed at this launch: the words empty */
-    g_ss = {false, false, false, 0, 0, -1, -1, -1, 0, {}, 0, false};
+    ss_reset();
     memset(fake.post, 0, sizeof(fake.post));
     g_log.clear();
     ss_tick();
@@ -459,6 +634,8 @@ int main()
 
     /* 8. F4z2: the Series S settings (ss_tick; THIET-KE-F4Z2 v2 5.2, 6) */
     series_s_cases();
+    series_v3_cases();
+    fuse_cases();
     window_cases();
 
     printf("gfxset_test: %s (%d checks, %zu log lines)\n", fails ? "FAIL" : "PASS", checks, g_log.size());

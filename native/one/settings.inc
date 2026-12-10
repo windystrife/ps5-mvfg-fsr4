@@ -126,6 +126,11 @@ static const struct {
     {ST_G_PATCH, "patch-seriess-off", "leaves out the Series S settings, whatever else is switched on (next launch)"},
     {ST_G_PATCH, "patch-seriess-pro", "F4z2: lets the Series S settings / Game graphics write on a PS5 Pro or a console not known (next launch)"},
     {ST_G_PATCH, "patch-gamegfx", "F4z2: Upscaling > Game graphics ON - own choices from /data/ps5-fg-game-graphics.txt (next launch)"},
+    {ST_G_PATCH, "patch-seriesx", "F4z3: the game's own Xbox Series X values: 10 rows lower, 2 raised with the gfx-up fuse (next launch)"},
+    {ST_G_PATCH, "patch-gamegfx-full", "F4z3: with Game graphics ON, the full list (99 members noted, Textures / Post and more pages; next launch)"},
+    {ST_G_DIAG, "test-gamegfx-untested", "F4z3 TEST: the full list's untested rows too (texture quality, people textures, hair memory, ...)"},
+    {ST_G_DIAG, "test-preset-key-x", "F4z3 TEST: the start-up asks for the Series X key, the base preset again on a miss (base PS5; fuse)"},
+    {ST_G_DIAG, "test-preset-keys", "F4z3 TEST: the module lists the keys of the game's preset file (/data/ps5-fg-preset-keys.txt)"},
     {ST_G_DIAG, "test-preset-key-s", "F4z2 TEST: the start-up asks the preset file for the Series S key (base PS5 only; next launch)"},
     {ST_G_PATCH, "patch-pssr-35-off", "leaves out PSSR at 35 % with its jitter and texture bias (on by default on a Pro with PSSR)"},
     {ST_G_PATCH, "patch-pssr-jitter-off", "leaves out the PSSR jitter patch (on by default on a Pro with PSSR)"},
@@ -594,21 +599,25 @@ static int st_save(const char *path, const char *text, size_t len) {
 static void st_gamegfx_line(void) {
     struct stat sb;
     const int on = stat("/data/ps5-fg-patch-gamegfx", &sb) == 0, low = stat("/data/ps5-fg-patch-seriess-low", &sb) == 0,
-              ss = stat("/data/ps5-fg-patch-seriess", &sb) == 0, off = stat("/data/ps5-fg-patch-seriess-off", &sb) == 0;
+              ss = stat("/data/ps5-fg-patch-seriess", &sb) == 0, off = stat("/data/ps5-fg-patch-seriess-off", &sb) == 0,
+              x = stat("/data/ps5-fg-patch-seriesx", &sb) == 0, /* F4z3 */
+        full = on && stat("/data/ps5-fg-patch-gamegfx-full", &sb) == 0,
+              untested = full && stat("/data/ps5-fg-test-gamegfx-untested", &sb) == 0;
     char f[48] = "none";
     FILE *fp = fopen("/data/ps5-fg-game-graphics.txt", "rb");
     if (fp) {
         static char buf[GG_MAX_BYTES + 1];
         const size_t n = fread(buf, 1, sizeof(buf), fp);
         fclose(fp);
-        const int c = n > GG_MAX_BYTES ? -1 : gg_count_own(buf, n);
+        const int c = n > GG_MAX_BYTES ? -1 : gg_count_own_ex(buf, n, (full ? GG_FULL : 0u) | (untested ? GG_UNTESTED : 0u));
         if (c < 0)
             snprintf(f, sizeof(f), "over %u KiB, not used", GG_MAX_BYTES >> 10);
         else
             snprintf(f, sizeof(f), "%d own choice%s", c, c == 1 ? "" : "s");
     }
-    out("settings: Game graphics %s, preset %s%s; /data/ps5-fg-game-graphics.txt: %s\n", on ? "ON" : "OFF",
-        low ? "SERIES S LOW" : ss ? "SERIES S" : "GAME", off ? " (patch-seriess-off: nothing written)" : "", f);
+    out("settings: Game graphics %s, preset %s%s%s; /data/ps5-fg-game-graphics.txt: %s\n", on ? "ON" : "OFF",
+        low ? "SERIES S LOW" : ss ? "SERIES S" : x ? "SERIES X" : "GAME", full ? ", full list ON" : "",
+        off ? " (patch-seriess-off: nothing written)" : "", f);
 }
 /* Step 2: settings.txt and settings.applied from what /data holds. say: one line in the log. */
 static void st_write(int say) {

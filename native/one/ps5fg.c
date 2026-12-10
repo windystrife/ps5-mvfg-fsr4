@@ -337,6 +337,7 @@ static int ss_keytest_wanted(void);
 static void ss_say_switches(int model);
 static void ss_apply(pid_t pid, uintptr_t base, int model);
 static void ss_keytest_apply(pid_t pid, uintptr_t base, int model);
+static int ss_keyx_wanted(int model); /* F4z3: the Series X key test (cave.inc places its net) */
 #include "patches.inc" /* the game patches of patches/PPSA38500.xml, applied at launch when switched on */
 #include "cave.inc"    /* v0.6: our code's place in the text padding, around other mods already there */
 #include "gfxtab.inc"  /* F4z, from upstream V0.10 TEST 5V: the game's own Graphics settings page as one more tab of its Settings menu */

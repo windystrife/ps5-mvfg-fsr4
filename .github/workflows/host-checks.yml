@@ -48,6 +48,14 @@ jobs:
       - name: Series S settings host test (the piece run on x86-64, its table, seriess_rows.h up to date)
         run: bash native/one/tests/run_seriess_test.sh
 
+      - name: Series X key net host test (the 51-byte net run on x86-64, every way back to the game's own key)
+        run: bash native/one/tests/run_ssk_test.sh
+
+      - name: No 64-bit masks on the 99-row lists (bit 64..127 would fold onto 0..63; ss_bits only)
+        run: |
+          ! grep -nE '1ull <<|1ULL <<|\(uint64_t\)1 <<' native/one/seriess.inc native/one/gamegfx_file.h \
+              native/m3b3/gfxset.inc native/m3b3/menu_draw.h native/m3b3/menu.inc
+
       - name: Graphics settings reader host test
         run: bash native/m3b3/tests/run_gfxset_test.sh
 

@@ -78,6 +78,8 @@ static char g_pspset[300];
 #include "../user_patches.inc"
 static int gt_wanted(void) { return 0; } /* gfxtab.inc / gfxprobe.inc: their switches, off here (cave.inc asks, F4z2) */
 static int gpb_wanted(void) { return 0; }
+static int gp_model(int64_t *mib) { *mib = 12800; return 1; } /* F4z3: cave.inc asks whether the Series X key test wants its net */
+static int ss_keyx_wanted(int model) { (void)model; return 0; }
 #include "../cave.inc"
 
 static int g_fail;

@@ -21,6 +21,12 @@
 #include "seriess_build.h"
 
 #define GG_MAX_BYTES 32768u
+/* F4z3 (THIET-KE-F4Z3 6): the full list. GG_FULL: the 99-row table's keys, the tier A rows offered, the report grouped
+ * by reason; GG_UNTESTED (with GG_FULL): the tier B rows too. flags 0: F4z2b's reading and report, byte for byte. */
+#define GG_FULL SS_F_FULL
+#define GG_UNTESTED SS_F_UNTESTED
+#define GG_REPORT_V2 768u   /* the report's size with flags 0 (payload and menu) */
+#define GG_REPORT_FULL 2560u /* with GG_FULL */
 
 /* ---- small text helpers (no locale, no allocation) ---- */
 static inline int gg_space(char c) {
@@ -148,12 +154,23 @@ static inline int gg_num(const char *s, size_t n, char *out, size_t cap) {
     return 1;
 }
 
-/* the row of a settings.ini key, or NULL */
-static inline const struct ss_row *gg_row_by_key(const char *k, size_t kn) {
-    for (int i = 0; i < SS_NROWS; i++)
-        if (gg_eq(k, kn, k_ss_rows[i].key))
+/* the row of a settings.ini key among the first nrows rows, or NULL (a row with no key is never found) */
+static inline const struct ss_row *gg_row_by_key_n(const char *k, size_t kn, int nrows) {
+    for (int i = 0; i < nrows; i++)
+        if (k_ss_rows[i].key && gg_eq(k, kn, k_ss_rows[i].key))
             return &k_ss_rows[i];
     return 0;
+}
+static inline const struct ss_row *gg_row_by_key(const char *k, size_t kn) {
+    return gg_row_by_key_n(k, kn, SS_NROWS);
+}
+/* the rows a reading with these flags knows */
+static inline int gg_nrows(unsigned flags) {
+    return (flags & GG_FULL) ? SS3_NROWS : SS_NROWS;
+}
+/* a row the menu writes (and an own choice can be) with these flags: manual, its tier switched on */
+static inline int gg_row_ours(const struct ss_row *r, unsigned flags) {
+    return r && ss_row_offered(r, flags & (GG_FULL | GG_UNTESTED));
 }
 /* the choice a value is (index in r->choice), -1: none */
 static inline int gg_choice(const struct ss_row *r, const char *v, size_t vn) {
@@ -186,7 +203,7 @@ static inline int gg_is_pair(const struct ss_row *r) {
             return 1;
     return 0;
 }
-/* why a row's key cannot be an own choice, NULL: it can (a "manual" row) */
+/* why a row's key cannot be an own choice, NULL: it can (a "manual" row; F4z2b's sentences) */
 static inline const char *gg_row_refused(const struct ss_row *r) {
     if (r->manual)
         return 0;
@@ -195,6 +212,18 @@ static inline const char *gg_row_refused(const struct ss_row *r) {
     if ((r->kind >> 1) != SS_OP_NOTE) /* small_cull_threshold: which way is cheaper is not measured on a PS5 (N12) */
         return "not offered yet";
     return "not offered on a PS5";
+}
+/* F4z3 (6): the same with the flags - flags 0 is gg_row_refused() over the 45 rows */
+static inline const char *gg_row_refused_ex(const struct ss_row *r, unsigned flags) {
+    if (r->bit >= SS_NROWS && !(flags & GG_FULL))
+        return "not offered on a PS5";
+    if (r->refuse == SS_REFUSE_FORK)
+        return "the fork drives this, use its own menu";
+    if (r->refuse == SS_REFUSE_PS5 || !r->manual)
+        return gg_row_refused(r);
+    if (r->tier == SS_TIER_B && !(flags & GG_UNTESTED))
+        return "untested, needs ps5-fg-test-gamegfx-untested";
+    return 0;
 }
 
 /* a report piece by piece; once one does not fit, "..." and nothing more */
@@ -224,7 +253,7 @@ static inline void gg_puts(struct gg_out *o, const char *a) {
 }
 /* a piece of the file in the report: at most 48 bytes (the longest key is 41), control bytes as '?' */
 static inline void gg_put_text(struct gg_out *o, const char *a, size_t an) {
-    char t[52];
+    char t[52] = "";
     size_t k = 0;
     for (; k < an && k < 48; k++)
         t[k] = (unsigned char)a[k] < 0x20 || (unsigned char)a[k] == 0x7f ? '?' : a[k];
@@ -233,12 +262,38 @@ static inline void gg_put_text(struct gg_out *o, const char *a, size_t an) {
         gg_puts(o, "...");
 }
 
+/* the report's "not used" part with GG_FULL: grouped by reason (C12) */
+#define GG_GROUPS 8
+struct gg_groups {
+    const char *why[GG_GROUPS];
+    char text[GG_GROUPS][320];
+    struct gg_out o[GG_GROUPS];
+    int n[GG_GROUPS], ng;
+};
+static inline struct gg_out *gg_group(struct gg_groups *g, const char *why) {
+    int i = 0;
+    while (i < g->ng && strcmp(g->why[i], why) != 0)
+        i++;
+    if (i == g->ng) {
+        if (g->ng == GG_GROUPS)
+            i = GG_GROUPS - 1; /* more reasons than groups (none today): the last one takes them */
+        else {
+            g->why[i] = why, g->text[i][0] = 0, g->n[i] = 0;
+            g->o[i] = (struct gg_out){g->text[i], sizeof(g->text[i]), 0, 0};
+            g->ng++;
+        }
+    }
+    gg_puts(&g->o[i], g->n[i]++ ? ", " : "");
+    return &g->o[i];
+}
+
 /* Reads the file's text (n bytes; buf[n] need not be 0). own[]: the choices taken, at most max_own, one per row, in
  * the order first seen. report (may be NULL): one line for the log - "N own choices (key = value, ...); M not used
  * (key = value: why; ...); the later line used for: key, ..." - cut with "..." when long. Returns the number of own
- * choices, or -1 when the file must not be used (longer than GG_MAX_BYTES). */
-static inline int gg_parse(const char *buf, size_t n, struct ss_own *own, int max_own, char *report,
-                           size_t report_sz) {
+ * choices, or -1 when the file must not be used (longer than GG_MAX_BYTES). flags: GG_FULL / GG_UNTESTED (F4z3); 0 is
+ * F4z2b's reading. */
+static inline int gg_parse_ex(const char *buf, size_t n, struct ss_own *own, int max_own, char *report,
+                              size_t report_sz, unsigned flags) {
     struct gg_out rep = {report, report_sz, 0, 0};
     if (report && report_sz)
         report[0] = 0;
@@ -248,10 +303,13 @@ static inline int gg_parse(const char *buf, size_t n, struct ss_own *own, int ma
         gg_puts(&rep, t);
         return -1;
     }
-    char bad[640] = "", dup[320] = "";
-    struct gg_out ob = {bad, sizeof(bad), 0, 0}, od = {dup, sizeof(dup), 0, 0};
+    const int full = (flags & GG_FULL) != 0, nrows = gg_nrows(flags);
+    char bad[2048] = "", dup[320] = "";
+    struct gg_out ob = {bad, full ? sizeof(bad) : (size_t)640, 0, 0}, od = {dup, sizeof(dup), 0, 0};
+    struct gg_groups grp;
+    grp.ng = 0;
     int nown = 0, nbad = 0, ndup = 0;
-    uint64_t dup_said = 0;
+    struct ss_bits dup_said = {{0, 0}};
     size_t pos = 0;
     const char *lb, *le;
     while (gg_next_line(buf, n, &pos, &lb, &le)) {
@@ -266,13 +324,13 @@ static inline int gg_parse(const char *buf, size_t n, struct ss_own *own, int ma
         else {
             const size_t vn = (size_t)(ve - vb);
             if (gg_eq(vb, vn, "default")) { /* as if no line: an earlier choice for it is dropped (the later wins) */
-                r = gg_row_by_key(kb, (size_t)(ke - kb));
+                r = gg_row_by_key_n(kb, (size_t)(ke - kb), nrows);
                 for (int k = 0; r && r->manual && k < nown; k++)
                     if (own[k].bit == r->bit) {
                         memmove(&own[k], &own[k + 1], (size_t)(nown - k - 1) * sizeof(own[0]));
                         nown--;
-                        if (!((dup_said >> r->bit) & 1u)) {
-                            dup_said |= 1ull << r->bit;
+                        if (!ss_bit_get(&dup_said, r->bit)) {
+                            ss_bit_set(&dup_said, r->bit);
                             gg_puts(&od, ndup++ ? ", " : "");
                             gg_puts(&od, r->key);
                         }
@@ -280,11 +338,13 @@ static inline int gg_parse(const char *buf, size_t n, struct ss_own *own, int ma
                     }
                 continue;
             }
-            r = gg_row_by_key(kb, (size_t)(ke - kb));
+            r = gg_row_by_key_n(kb, (size_t)(ke - kb), nrows);
             int c = -1;
             if (!r)
-                why = "not offered on a PS5";
-            else if ((why = gg_row_refused(r)) == 0 && (c = gg_choice(r, vb, vn)) < 0)
+                why = full && gg_eq(kb, (size_t)(ke - kb), "gamma") ? "the game saves this itself"
+                                                                     : "not offered on a PS5";
+            else if ((why = full ? gg_row_refused_ex(r, flags) : gg_row_refused(r)) == 0 &&
+                     (c = gg_choice(r, vb, vn)) < 0)
                 why = r->nchoices == 1 ? "only medium is offered (LOW costs more here)" : "not one of its values";
             if (!why) {
                 int k = 0;
@@ -292,8 +352,8 @@ static inline int gg_parse(const char *buf, size_t n, struct ss_own *own, int ma
                     k++;
                 if (k < nown) {
                     own[k].value = r->choice_val[c];
-                    if (!((dup_said >> r->bit) & 1u)) {
-                        dup_said |= 1ull << r->bit;
+                    if (!ss_bit_get(&dup_said, r->bit)) {
+                        ss_bit_set(&dup_said, r->bit);
                         gg_puts(&od, ndup++ ? ", " : "");
                         gg_puts(&od, r->key);
                     }
@@ -305,7 +365,21 @@ static inline int gg_parse(const char *buf, size_t n, struct ss_own *own, int ma
                     why = "more own choices than room for them";
             }
         }
-        if (why) {
+        if (why && full) { /* grouped: the key, and its value when the value is what is wrong */
+            nbad++;
+            struct gg_out *go = gg_group(&grp, why);
+            if (kv > 0) {
+                gg_put_text(go, kb, (size_t)(ke - kb));
+                if (r && !gg_row_refused_ex(r, flags)) {
+                    gg_puts(go, " = ");
+                    gg_put_text(go, vb, (size_t)(ve - vb));
+                }
+            } else {
+                gg_puts(go, "\"");
+                gg_put_text(go, lb, (size_t)(le - lb));
+                gg_puts(go, "\"");
+            }
+        } else if (why) {
             gg_puts(&ob, nbad++ ? "; " : "");
             if (kv > 0) {
                 gg_put_text(&ob, kb, (size_t)(ke - kb));
@@ -333,6 +407,12 @@ static inline int gg_parse(const char *buf, size_t n, struct ss_own *own, int ma
     }
     if (nown)
         gg_puts(&rep, ")");
+    for (int i = 0; i < grp.ng; i++) {
+        gg_puts(&ob, i ? "; " : "");
+        gg_puts(&ob, grp.why[i]);
+        gg_puts(&ob, ": ");
+        gg_puts(&ob, grp.text[i]);
+    }
     if (nbad) {
         snprintf(t, sizeof(t), "; %d not used (", nbad);
         gg_puts(&rep, t);
@@ -345,27 +425,38 @@ static inline int gg_parse(const char *buf, size_t n, struct ss_own *own, int ma
     }
     return nown;
 }
+static inline int gg_parse(const char *buf, size_t n, struct ss_own *own, int max_own, char *report,
+                           size_t report_sz) {
+    return gg_parse_ex(buf, n, own, max_own, report, report_sz, 0);
+}
 
 /* the own choices a file holds (settings.inc's report, L14), -1: not used */
+static inline int gg_count_own_ex(const char *buf, size_t n, unsigned flags) {
+    struct ss_own own[SS3_NROWS];
+    return gg_parse_ex(buf, n, own, SS3_NROWS, 0, 0, flags);
+}
 static inline int gg_count_own(const char *buf, size_t n) {
-    struct ss_own own[SS_NROWS];
-    return gg_parse(buf, n, own, SS_NROWS, 0, 0);
+    return gg_count_own_ex(buf, n, 0);
 }
 
 /* The file as the menu writes it: a note, the own choices (the 40 manual keys) in the table's order as "key = value",
  * then, as they were, the old file's valid "key = value" lines of other keys (the last of each key: the one that
  * counts). Comments, sections and lines that are not key = value are not kept. old may be NULL. Returns the length
- * (text NUL-terminated), or -1 when it does not fit in cap or old is longer than GG_MAX_BYTES (not ours to cut). */
-static inline long gg_write_text(const struct ss_own *own, int nown, const char *old, size_t old_n, char *out,
-                                 size_t cap) {
+ * (text NUL-terminated), or -1 when it does not fit in cap or old is longer than GG_MAX_BYTES (not ours to cut).
+ * F4z3 (C5): the menu's lines are the rows of the tiers switched on by flags; the lines of a tier switched off are
+ * kept as they were, like other keys (switching the full list off and touching a row keeps the tier A choices). */
+static inline long gg_write_text_ex(const struct ss_own *own, int nown, const char *old, size_t old_n, char *out,
+                                    size_t cap, unsigned flags) {
     struct gg_out o = {out, cap, 0, 0};
     if (!out || !cap || (old && old_n > GG_MAX_BYTES))
         return -1;
     out[0] = 0;
-    gg_puts(&o, "# Game graphics: the in-game menu's own choices (larp / kittygasm settings.ini keys; lower only)\n");
-    for (int i = 0; i < SS_NROWS; i++) {
+    gg_puts(&o, (flags & GG_FULL)
+                    ? "# Game graphics: the in-game menu's own choices (larp / kittygasm settings.ini keys; cheaper only)\n"
+                    : "# Game graphics: the in-game menu's own choices (larp / kittygasm settings.ini keys; lower only)\n");
+    for (int i = 0; i < gg_nrows(flags); i++) {
         const struct ss_row *r = &k_ss_rows[i];
-        for (int k = 0; r->manual && k < nown; k++)
+        for (int k = 0; gg_row_ours(r, flags) && k < nown; k++)
             if (own[k].bit == r->bit) {
                 const char *v = gg_choice_text(r, own[k].value);
                 if (v) {
@@ -383,8 +474,8 @@ static inline long gg_write_text(const struct ss_own *own, int nown, const char 
         const char *kb, *ke, *vb, *ve;
         if (gg_split(lb, le, &kb, &ke, &vb, &ve) != 1)
             continue;
-        const struct ss_row *r = gg_row_by_key(kb, (size_t)(ke - kb));
-        if (r && r->manual)
+        const struct ss_row *r = gg_row_by_key_n(kb, (size_t)(ke - kb), SS3_NROWS);
+        if (gg_row_ours(r, flags))
             continue;
         int later = 0; /* the same key again further down: that line is the one kept */
         size_t p2 = pos;
@@ -400,6 +491,10 @@ static inline long gg_write_text(const struct ss_own *own, int nown, const char 
         gg_puts(&o, "\n");
     }
     return o.full ? -1 : (long)o.n;
+}
+static inline long gg_write_text(const struct ss_own *own, int nown, const char *old, size_t old_n, char *out,
+                                 size_t cap) {
+    return gg_write_text_ex(own, nown, old, old_n, out, cap, 0);
 }
 
 /* text -> path: path.tmp, then rename (a reader never sees half a file). Returns 0 written; 1 written in place

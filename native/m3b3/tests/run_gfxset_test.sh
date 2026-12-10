@@ -6,4 +6,4 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CXX=${CXX:-c++}
 B=$(mktemp -d); trap 'rm -rf "$B"' EXIT
 "$CXX" -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -o "$B/gfxset_test" "$HERE/gfxset_test.cpp"
-"$B/gfxset_test"
+(cd "$B" && "$B/gfxset_test")

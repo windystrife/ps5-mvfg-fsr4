@@ -39,6 +39,55 @@
 #define SS_WORDS_B_LEN 0x20u
 #define SS_ROWS_MAGIC (0x53530200u + (uint32_t)SS_NROWS)
 
+/* F4z3 (THIET-KE-F4Z3-FULL-GFX.md v2, 3.2-3.5): the full list - every member of the block, 99 rows. SS_NROWS keeps its
+ * meaning (the v2 table, 45 rows): the v2 magic, table length and OLD range are made from it and must never move (A5).
+ * The v3 piece is the v2 piece with one byte changed (and r8d, 127); its OLD (u32 x 128) and MASK (2 x u64) are below
+ * the v2 words, so OLD of bit 127 and MASK+16 stay under the Weather fix's 0xe7c7f00; RUNS, ROWS, MGR and TAB are the v2
+ * slots (the v2 MASK slot f28 stays 0 in v3). */
+#define SS3_OLD 0xe7c7c00u
+#define SS3_MASK 0xe7c7e00u
+#define SS3_OLD_USED_END (SS3_OLD + 4u * (uint32_t)SS3_NROWS)
+#define SS3_TAB_LEN ((uint32_t)(SS3_NROWS + 1) * 12u) /* 1200 */
+#define SS3_ROWS_MAGIC (0x53530300u + (uint32_t)SS3_NROWS)
+#define SS3_WORDS_A SS3_OLD /* must be zero before the first write: 0xe7c7c00..0xe7c7e0f */
+#define SS3_WORDS_A_LEN 0x210u
+#ifdef __cplusplus
+#define SS_SASSERT static_assert
+#else
+#define SS_SASSERT _Static_assert
+#endif
+SS_SASSERT(SS_NROWS == 45 && SS_ROWS_MAGIC == 0x5353022du && (SS_NROWS + 1) * 12 == 552,
+               "the v2 table must stay as F4z2b wrote it (magic 0x5353022d, 552 bytes)");
+SS_SASSERT(SS3_NROWS == 99 && SS3_ROWS_MAGIC == 0x53530363u && SS3_TAB_LEN == 1200u, "the v3 table");
+SS_SASSERT(SS3_OLD + 512u == SS3_MASK && SS3_MASK + 16u + 16u <= 0xe7c7f00u,
+               "v3 OLD (128 bits) and MASK below the Weather fix, 16 bytes of room for an immediate after a rel32");
+
+/* the bits of a 99-row table: bit 64..127 must never fold onto 0..63 (`1ull << 70` is `1ull << 6` on x86) */
+struct ss_bits {
+    uint64_t w[2];
+};
+static inline int ss_bit_get(const struct ss_bits *b, unsigned bit) {
+    return bit < 128u && ((b->w[bit >> 6] >> (bit & 63u)) & 1u);
+}
+static inline void ss_bit_set(struct ss_bits *b, unsigned bit) {
+    if (bit < 128u)
+        b->w[bit >> 6] |= (uint64_t)1 << (bit & 63u);
+}
+static inline void ss_bit_clr(struct ss_bits *b, unsigned bit) {
+    if (bit < 128u)
+        b->w[bit >> 6] &= ~((uint64_t)1 << (bit & 63u));
+}
+static inline int ss_bit_any(const struct ss_bits *b) {
+    return (b->w[0] | b->w[1]) != 0;
+}
+static inline struct ss_bits ss_bits_from_u64(uint64_t v) {
+    struct ss_bits b = {{v, 0}};
+    return b;
+}
+static inline int ss_bits_eq(const struct ss_bits *a, const struct ss_bits *b) {
+    return a->w[0] == b->w[0] && a->w[1] == b->w[1];
+}
+
 #define SS_ROW_LEN 12u
 #define SS_TAB_LEN ((uint32_t)(SS_NROWS + 1) * SS_ROW_LEN) /* 552 */
 #define SS_BLOCK_LEN 0x6a0u
@@ -53,6 +102,11 @@
 #define SS_KEYTEST_SITE 0x3f72d02u
 static const uint8_t SS_KEYTEST_ORIG[5] = {0xbe, 0x0d, 0xd0, 0xfe, 0xca};
 static const uint8_t SS_KEYTEST_NEW[5] = {0xbe, 0xef, 0xbe, 0xad, 0xde};
+/* F4z3 (1.4): the Series X key (/data/ps5-fg-test-preset-key-x, with the SSK piece, ssk_build.h). Release switches
+ * for the key routes: 0 in F4z3 (a key swap stays a test switch until launches KX1 / KX2 prove it) */
+static const uint8_t SS_KEY_X[5] = {0xbe, 0xbe, 0xba, 0xef, 0xbe};
+#define SSX_KEY_RELEASE 0
+#define SSS_KEY_RELEASE 0
 
 static const uint8_t SS_CTX_ORIG[10] = {0xe8, 0x93, 0x00, 0x00, 0x00, 0xe8, 0x3e, 0xe6, 0xff, 0xff};
 static const uint8_t SS_SITE_ORIG[5] = {0xe8, 0x3e, 0xe6, 0xff, 0xff};
@@ -137,6 +191,18 @@ static inline void ss_build(uint8_t *c, uint32_t va, uint32_t table_va) {
     ss_build_at(c, va, table_va, SS_OLD, SS_SLOT_RUNS, SS_SLOT_MASK, SS_SLOT_MGR, SS_CALLEE);
 }
 
+/* F4z3 (3.1): the v3 piece = the v2 piece with `and r8d, 63` -> `and r8d, 127` (+0x37); OLD[bit] for bit 0..127 is
+ * 512 bytes and `bts [rip+MASK], r8` with a memory operand reaches the next qword for bit > 63 */
+#define SS3_AND_AT 0x37u
+static inline void ss3_build_at(uint8_t *c, uint32_t va, uint32_t table_va, uint32_t old_va, uint32_t runs_va,
+                                uint32_t mask_va, uint32_t mgr_va, uint32_t callee_va) {
+    ss_build_at(c, va, table_va, old_va, runs_va, mask_va, mgr_va, callee_va);
+    c[SS3_AND_AT] = 0x7f;
+}
+static inline void ss3_build(uint8_t *c, uint32_t va, uint32_t table_va) {
+    ss3_build_at(c, va, table_va, SS3_OLD, SS_SLOT_RUNS, SS3_MASK, SS_SLOT_MGR, SS_CALLEE);
+}
+
 /* the site's 5 bytes: call the piece */
 static inline void ss_hook(uint8_t *h, uint32_t va) {
     h[0] = 0xe8;
@@ -161,9 +227,9 @@ static inline uint32_t ss_hook_target(const uint8_t *h) {
  * at 0xe7c7f00..07; `c6 05 <rel32> 00` = movb $0, 0xe7c7f00(%rip) reads as 0xe7c7eff) - console, 10/12. OLD's used range
  * ends at 0xe7c7eb4, well below 0xe7c7f00 - 4. */
 #define SS_OLD_USED_END (SS_OLD + 4u * (uint32_t)SS_NROWS)
-static inline int ss_words_hit(uint32_t va, const uint8_t *b, uint32_t len) {
-    static const uint32_t rng[2][2] = {{SS_OLD, SS_OLD_USED_END}, {SS_WORDS_B, SS_WORDS_B + SS_WORDS_B_LEN}};
-    for (int k = 0; k < 2; k++) {
+/* F4z3 (3.4a): the same test over any list of [lo, hi) ranges; each feature checks only its own words */
+static inline int ss_words_hit_rng(uint32_t va, const uint8_t *b, uint32_t len, const uint32_t (*rng)[2], int n) {
+    for (int k = 0; k < n; k++) {
         const uint64_t lo = rng[k][0], hi = rng[k][1];
         if ((uint64_t)va < hi && (uint64_t)va + len > lo) /* writes into them */
             return 1;
@@ -177,6 +243,12 @@ static inline int ss_words_hit(uint32_t va, const uint8_t *b, uint32_t len) {
     }
     return 0;
 }
+static const uint32_t SS_RNG_V2[2][2] = {{SS_OLD, SS_OLD_USED_END}, {SS_WORDS_B, SS_WORDS_B + SS_WORDS_B_LEN}};
+static const uint32_t SS_RNG_V3[3][2] = {
+    {SS3_OLD, SS3_OLD_USED_END}, {SS3_MASK, SS3_MASK + 16u}, {SS_WORDS_B, SS_WORDS_B + SS_WORDS_B_LEN}};
+static inline int ss_words_hit(uint32_t va, const uint8_t *b, uint32_t len) {
+    return ss_words_hit_rng(va, b, len, SS_RNG_V2, 2);
+}
 
 /* the player's own choice for a row (Game graphics page / ps5-fg-game-graphics.txt): always lower-only */
 struct ss_own {
@@ -185,7 +257,7 @@ struct ss_own {
 };
 
 static inline const struct ss_row *ss_row_by_bit(unsigned bit) {
-    for (int i = 0; i < SS_NROWS; i++)
+    for (int i = 0; i < SS3_NROWS; i++)
         if (k_ss_rows[i].bit == bit)
             return &k_ss_rows[i];
     return 0;
@@ -198,19 +270,41 @@ static inline void ss_put_row(uint8_t *p, uint16_t off, uint8_t kind, uint8_t bi
     memcpy(p + 8, &max, 4);
 }
 
-/* what a row does at this launch: 0 = note (only records), else its kind with *value */
-static inline uint8_t ss_row_plan(const struct ss_row *r, int level, const struct ss_own *own, int nown,
-                                  uint64_t skip, int allow, uint32_t *value) {
+/* F4z3 flags (3.7): the full list (patch-gamegfx-full), its B rows (test-gamegfx-untested), and the fuse's leave to go
+ * above this console's own values (4.3: SERIES X's two set rows, the key swap) */
+#define SS_F_FULL 1u
+#define SS_F_UNTESTED 2u
+#define SS_F_UP_OK 4u
+
+/* may a row take an own choice under these flags? (the tier A rows need the full list, the B rows its test switch) */
+static inline int ss_row_offered(const struct ss_row *r, unsigned flags) {
+    if (!r->manual)
+        return 0;
+    if (r->bit >= SS_NROWS && !(flags & SS_F_FULL))
+        return 0;
+    return r->tier != SS_TIER_B || (flags & SS_F_UNTESTED);
+}
+
+/* what a row does at this launch (3.7): 0 = note (only records), else its kind with *value. In order, the first that
+ * applies: not allowed / skipped -> note; an own choice (lower; the sun shadow row keeps its set; a `dir up` row
+ * raises: a higher number is cheaper there) -> it; a note row -> note; the preset level (l2, l1); SERIES X (x: lx; the
+ * lx_set rows set it, only with SS_F_UP_OK) -> it; else note. x = 0, flags = 0 and a row of the first 45 give what
+ * F4z2b's ss_row_plan gave. */
+static inline uint8_t ss_row_plan_ex(const struct ss_row *r, int level, int x, unsigned flags, const struct ss_own *own,
+                                     int nown, const struct ss_bits *skip, int allow, uint32_t *value) {
     const uint8_t wide1 = r->kind & 1u, op = (uint8_t)(r->kind >> 1);
     *value = 0;
-    if (!allow || op == SS_OP_NOTE || ((skip >> r->bit) & 1u))
+    if (!allow || ss_bit_get(skip, r->bit))
         return 0;
     for (int k = 0; k < nown; k++)
-        if (own[k].bit == r->bit && r->manual) {
+        if (own[k].bit == r->bit && ss_row_offered(r, flags)) {
             *value = own[k].value;
-            /* own choices only lower (owner decision 6); the sun shadow row keeps its set (C1) */
-            return op == SS_OP_SET ? r->kind : (uint8_t)(SS_OP_LOWER * 2 + wide1);
+            if (op == SS_OP_SET) /* owner decision 6, C1 */
+                return r->kind;
+            return r->dir_up ? (uint8_t)(SS_OP_RAISE * 2) : (uint8_t)(SS_OP_LOWER * 2 + wide1);
         }
+    if (op == SS_OP_NOTE)
+        return 0;
     if (level >= 2 && r->has_l2) {
         *value = r->l2;
         return r->kind;
@@ -219,23 +313,41 @@ static inline uint8_t ss_row_plan(const struct ss_row *r, int level, const struc
         *value = r->l1;
         return r->kind;
     }
+    if (x && r->has_lx) {
+        *value = r->lx;
+        if (!r->lx_set)
+            return r->kind;
+        if (flags & SS_F_UP_OK)
+            return (uint8_t)(SS_OP_SET * 2 + wide1);
+        *value = 0;
+    }
     return 0;
 }
 
-/* the table for this launch: level 0 (none) / 1 (Series S) / 2 (one step lower); own: the player's choices; skip: bits
- * left out (ps5-fg-seriess-skip.txt); allow 0: every row a note (a Pro without -pro). Returns the rows that write. */
-static inline int ss_table_build(uint8_t *out, int level, const struct ss_own *own, int nown, uint64_t skip, int allow) {
+/* F4z2b's: the v2 rows, no SERIES X, no flags */
+static inline uint8_t ss_row_plan(const struct ss_row *r, int level, const struct ss_own *own, int nown,
+                                  uint64_t skip, int allow, uint32_t *value) {
+    const struct ss_bits sk = ss_bits_from_u64(skip);
+    return ss_row_plan_ex(r, level, 0, 0, own, nown, &sk, allow, value);
+}
+
+/* the table for this launch, nrows = SS_NROWS (v2) or SS3_NROWS (v3): level 0 (none) / 1 (Series S) / 2 (one step
+ * lower); x: SERIES X (level 0 only); own: the player's choices; skip: bits left out (ps5-fg-seriess-skip.txt);
+ * allow 0: every row a note (a Pro without -pro). Returns the rows that write. */
+static inline int ss_table_build_ex(uint8_t *out, int nrows, int level, int x, unsigned flags, const struct ss_own *own,
+                                    int nown, const struct ss_bits *skip_in, int allow) {
     int writes = 0;
-    memset(out, 0, SS_TAB_LEN);
-    for (int i = 0; i < SS_NROWS; i++) { /* a follow row and its pair are one unit: skipping either skips both (n1) */
+    struct ss_bits skip = *skip_in;
+    memset(out, 0, (size_t)(nrows + 1) * SS_ROW_LEN);
+    for (int i = 0; i < nrows; i++) { /* a follow row and its pair are one unit: skipping either skips both (n1) */
         const struct ss_row *r = &k_ss_rows[i];
-        if (r->after != SS_NO_BIT && (((skip >> r->bit) | (skip >> r->after)) & 1u))
-            skip |= (1ull << r->bit) | (1ull << r->after);
+        if (r->after != SS_NO_BIT && (ss_bit_get(&skip, r->bit) || ss_bit_get(&skip, r->after)))
+            ss_bit_set(&skip, r->bit), ss_bit_set(&skip, r->after);
     }
-    for (int i = 0; i < SS_NROWS; i++) {
+    for (int i = 0; i < nrows; i++) {
         const struct ss_row *r = &k_ss_rows[i];
         uint32_t v;
-        uint8_t kind = ss_row_plan(r, level, own, nown, skip, allow, &v);
+        uint8_t kind = ss_row_plan_ex(r, level, x, flags, own, nown, &skip, allow, &v);
         if (!kind)
             kind = (uint8_t)(SS_OP_NOTE * 2 + (r->kind & 1u)), v = 0;
         else
@@ -244,12 +356,26 @@ static inline int ss_table_build(uint8_t *out, int level, const struct ss_own *o
     }
     return writes;
 }
+static inline int ss_table_build(uint8_t *out, int level, const struct ss_own *own, int nown, uint64_t skip, int allow) {
+    const struct ss_bits sk = ss_bits_from_u64(skip);
+    return ss_table_build_ex(out, SS_NROWS, level, 0, 0, own, nown, &sk, allow);
+}
 
-/* a table's own check before it goes in (N3, N4): NULL = fine, else why not */
-static inline const char *ss_table_check(const uint8_t *tab) {
-    uint64_t bits = 0;
+/* SERIES X's rows (1.3): how many lower to the Series X value and how many set it */
+static inline int ss_x_rows(int nrows, int *lower, int *set) {
+    *lower = *set = 0;
+    for (int i = 0; i < nrows; i++)
+        if (k_ss_rows[i].has_lx)
+            (*(k_ss_rows[i].lx_set ? set : lower))++;
+    return *lower + *set;
+}
+
+/* a table's own check before it goes in (N3, N4; F4z3 3.7): NULL = fine, else why not. x / flags: the ones it was built
+ * with (a set row is fine only where its plan can make one) */
+static inline const char *ss_table_check_ex(const uint8_t *tab, int nrows, int x, unsigned flags) {
+    struct ss_bits bits = {{0, 0}};
     int prev_bit = -1;
-    for (int i = 0; i < SS_NROWS; i++) {
+    for (int i = 0; i < nrows; i++) {
         const uint8_t *p = tab + (uint32_t)i * SS_ROW_LEN;
         uint16_t off;
         uint32_t value, max;
@@ -257,9 +383,9 @@ static inline const char *ss_table_check(const uint8_t *tab) {
         const uint8_t kind = p[2], bit = p[3];
         if (kind != 2 && kind != 3 && kind != 4 && kind != 5 && kind != 6 && kind != 8 && kind != 9 && kind != 10)
             return "a row's kind is not one the piece knows";
-        if (bit > 63 || ((bits >> bit) & 1u))
-            return "a bit above 63 or used twice";
-        bits |= 1ull << bit;
+        if (bit >= (unsigned)nrows || ss_bit_get(&bits, bit))
+            return "a bit beyond the table or used twice";
+        ss_bit_set(&bits, bit);
         const uint32_t width = (kind & 1u) ? 1u : 4u;
         if (off < SS_OFF_LO || off + width > SS_OFF_HI + 1u || (width == 4u && (off & 3u)))
             return "a member outside 0x450..0x5df, or a 4-byte one not 4-aligned";
@@ -272,10 +398,20 @@ static inline const char *ss_table_check(const uint8_t *tab) {
             return "a value above its row's max";
         if (kind == 10 && (r->after == SS_NO_BIT || (int)r->after != prev_bit))
             return "a follow row that is not right after its pair";
+        if (kind == 6 && !r->dir_up && (r->kind >> 1) != SS_OP_RAISE)
+            return "a raise row that is not a `dir up` row or the small cull row";
+        if ((kind == 8 || kind == 9) && (r->kind >> 1) != SS_OP_SET &&
+            !(r->lx_set && x && (flags & SS_F_UP_OK) && value == r->lx))
+            return "a set row outside the sun shadow row and SERIES X's two";
+        if (kind > 3 && bit >= SS_NROWS && !ss_row_offered(r, flags))
+            return "a row of the full list that writes without its switch";
         prev_bit = bit;
     }
     static const uint8_t zero[SS_ROW_LEN] = {0};
-    if (memcmp(tab + (uint32_t)SS_NROWS * SS_ROW_LEN, zero, SS_ROW_LEN) != 0)
+    if (memcmp(tab + (uint32_t)nrows * SS_ROW_LEN, zero, SS_ROW_LEN) != 0)
         return "no end row";
     return 0;
+}
+static inline const char *ss_table_check(const uint8_t *tab) {
+    return ss_table_check_ex(tab, SS_NROWS, 0, 0);
 }

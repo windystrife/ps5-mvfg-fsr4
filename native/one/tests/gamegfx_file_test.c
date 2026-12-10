@@ -26,7 +26,7 @@ static int fails = 0, checks = 0;
     } while (0)
 
 static const struct ss_row *row(const char *key) {
-    return gg_row_by_key(key, strlen(key));
+    return gg_row_by_key_n(key, strlen(key), SS3_NROWS);
 }
 /* the own value of a key, or -1 */
 static long long own_of(const struct ss_own *own, int n, const char *key) {
@@ -297,6 +297,108 @@ static void test_reset_and_file(const char *dir) {
     CHECK(strcmp(got, old) == 0, "in place: the file holds the text");
 }
 
+/* ---- F4z3 T10 (THIET-KE-F4Z3 6 / 8.3): flags 0 is F4z2b byte for byte; the full list's reasons and tiers ---- */
+static size_t slurp(const char *path, char *buf, size_t cap) {
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return 0;
+    const size_t n = fread(buf, 1, cap, f);
+    fclose(f);
+    return n;
+}
+static void test_v2_golden(const char *ini, const char *data) {
+    static char buf[GG_MAX_BYTES + 2], want[4096], wwant[GG_MAX_BYTES], out[GG_MAX_BYTES * 2], path[512];
+    const size_t n = slurp(ini, buf, sizeof(buf));
+    snprintf(path, sizeof(path), "%s/seriess_v2_report.txt", data);
+    const size_t rn = slurp(path, want, sizeof(want) - 1);
+    want[rn] = 0;
+    snprintf(path, sizeof(path), "%s/seriess_v2_written.txt", data);
+    const size_t wn = slurp(path, wwant, sizeof(wwant));
+    CHECK(n && rn && wn, "golden files read (%zu %zu %zu)", n, rn, wn);
+    for (int ex = 0; ex < 2; ex++) {
+        char rep[GG_REPORT_V2], got[GG_REPORT_V2 + 32];
+        struct ss_own own[SS3_NROWS];
+        const int nown = ex ? gg_parse_ex(buf, n, own, SS_NROWS, rep, sizeof(rep), 0)
+                            : gg_parse(buf, n, own, SS_NROWS, rep, sizeof(rep));
+        snprintf(got, sizeof(got), "%d\n%s\n", nown, rep);
+        CHECK(strcmp(got, want) == 0, "flags 0 report (%s) is F4z2b's:\n got %s\nwant %s", ex ? "_ex" : "old", got,
+              want);
+        const long wl = ex ? gg_write_text_ex(own, nown, buf, n, out, sizeof(out), 0)
+                           : gg_write_text(own, nown, buf, n, out, sizeof(out));
+        CHECK(wl == (long)wn && memcmp(out, wwant, wn) == 0, "flags 0 written file (%s) is F4z2b's (%ld vs %zu)",
+              ex ? "_ex" : "old", wl, wn);
+    }
+    CHECK(gg_count_own_ex(buf, n, 0) == gg_count_own(buf, n), "count_own_ex(0) = count_own");
+}
+static void test_full(const char *ini) {
+    static char buf[GG_MAX_BYTES + 2];
+    const size_t n = slurp(ini, buf, sizeof(buf));
+    struct ss_own own[SS3_NROWS];
+    static char rep[GG_REPORT_FULL];
+    /* the real file with the full list */
+    const int n0 = gg_parse(buf, n, own, SS_NROWS, 0, 0);
+    const int nf = gg_parse_ex(buf, n, own, SS3_NROWS, rep, sizeof(rep), GG_FULL);
+    printf("real settings.ini, full list: %s\n", rep);
+    /* the real file gives only 17 lines a value (the rest are `default` or comments): none of them is a tier A key */
+    CHECK(nf == n0 && nf == 11, "the full list takes the same 11 of the real file (%d, %d)", nf, n0);
+    CHECK(strstr(rep, "the fork drives this, use its own menu: ") != 0, "fork group: %s", rep);
+    CHECK(strstr(rep, "6 not used (not offered on a PS5: upscaler, frame_generation; the fork drives this, use its own menu: "
+                      "scaling_mode, motion_blur; only medium is offered (LOW costs more here): directional_shadow_quality = "
+                      "low; not offered yet: small_cull_threshold)") != 0,
+          "grouped by reason, in the order first seen");
+    CHECK(strstr(rep, "...") == 0, "the full report is not cut");
+    for (int k = 0; k < nf; k++) {
+        const struct ss_row *r = ss_row_by_bit(own[k].bit);
+        CHECK(r && ss_row_offered(r, SS_F_FULL), "own choice of bit %d is offered with the full list", own[k].bit);
+    }
+    const int nu = gg_parse_ex(buf, n, own, SS3_NROWS, rep, sizeof(rep), GG_FULL | GG_UNTESTED);
+    CHECK(nu == nf, "with untested: the same %d (no tier B key in the real file)", nu);
+    CHECK(gg_count_own_ex(buf, n, GG_FULL) == nf, "count_own_ex(FULL)");
+
+    /* by hand: the reasons in their order */
+    const char *t = "lens_flares_screen_res_div_exponent = 4\nmax_tex_upgrades_per_frame = 40\nscaling_mode = 1/1\n"
+                    "gamma = 2.2\ntexture_quality = low\ntaa = -3\nmax_tex_upgrades_per_frame_x = 1\n"
+                    "vehicle_hd_count = 5\nasync_compute_enabled = off\n";
+    char r0[GG_REPORT_V2];
+    CHECK(gg_parse_ex(t, strlen(t), own, SS3_NROWS, r0, sizeof(r0), 0) == 0, "flags 0: nothing of the full list");
+    CHECK(strstr(r0, "lens_flares_screen_res_div_exponent = 4: not offered on a PS5") != 0 &&
+              strstr(r0, "gamma = 2.2: not offered on a PS5") != 0 &&
+              strstr(r0, "scaling_mode = 1/1: not offered on a PS5") != 0,
+          "flags 0: the old sentence for new keys and gamma: %s", r0);
+    int nh = gg_parse_ex(t, strlen(t), own, SS3_NROWS, rep, sizeof(rep), GG_FULL);
+    CHECK(nh == 2 && own_of(own, nh, "lens_flares_screen_res_div_exponent") == 4 &&
+              own_of(own, nh, "max_tex_upgrades_per_frame") == 40,
+          "full: lens flare 4 and texture upgrades 40 taken (%d)", nh);
+    CHECK(strstr(rep, "the fork drives this, use its own menu: scaling_mode, taa") != 0, "fork, keys only: %s", rep);
+    CHECK(strstr(rep, "the game saves this itself: gamma") != 0, "gamma");
+    CHECK(strstr(rep, "untested, needs ps5-fg-test-gamegfx-untested: texture_quality") != 0, "tier B");
+    CHECK(strstr(rep, "not one of its values: vehicle_hd_count = 5") != 0, "a wrong value keeps its value: %s", rep);
+    CHECK(strstr(rep, "not offered on a PS5: max_tex_upgrades_per_frame_x, async_compute_enabled") != 0,
+          "unknown key and a ps5 refusal share the old sentence: %s", rep);
+    CHECK(strstr(rep, "7 not used (") != 0, "7 not used: %s", rep);
+    nh = gg_parse_ex(t, strlen(t), own, SS3_NROWS, rep, sizeof(rep), GG_FULL | GG_UNTESTED);
+    CHECK(nh == 3 && own_of(own, nh, "texture_quality") == 0, "untested: texture_quality low taken (%d)", nh);
+    nh = gg_parse_ex(t, strlen(t), own, SS3_NROWS, rep, sizeof(rep), GG_UNTESTED);
+    CHECK(nh == 0, "untested without full: nothing");
+
+    /* the written file: tier lines kept when their tier is off (C5) */
+    struct ss_own mine[3];
+    int nm = 0;
+    mine[nm].bit = row("particle_quality")->bit, mine[nm].value = 0, nm++;
+    mine[nm].bit = gg_row_by_key_n("max_tex_upgrades_per_frame", 26, SS3_NROWS)->bit, mine[nm].value = 5, nm++;
+    static char w1[4096], w2[4096];
+    const long l1 = gg_write_text_ex(mine, nm, 0, 0, w1, sizeof(w1), GG_FULL);
+    CHECK(l1 > 0 && strstr(w1, "; cheaper only)\n") != 0 && strstr(w1, "particle_quality = low\n") != 0 &&
+              strstr(w1, "max_tex_upgrades_per_frame = 5\n") != 0,
+          "full: header and both lines: %s", w1);
+    const long l2 = gg_write_text_ex(mine, 1, w1, (size_t)l1, w2, sizeof(w2), 0);
+    CHECK(l2 > 0 && strstr(w2, "; lower only)\n") != 0 && strstr(w2, "particle_quality = low\n") != 0 &&
+              strstr(w2, "max_tex_upgrades_per_frame = 5\n") != 0,
+          "full off: the tier A line is kept as it was: %s", w2);
+    const long l3 = gg_write_text_ex(mine, 1, w1, (size_t)l1, w2, sizeof(w2), GG_FULL);
+    CHECK(l3 > 0 && strstr(w2, "max_tex_upgrades_per_frame") == 0, "full on, the choice reset: its line goes");
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) {
         printf("usage: gamegfx_file_test <settings.ini> <scratch folder>\n");
@@ -308,6 +410,9 @@ int main(int argc, char **argv) {
     test_limits();
     test_write_unowned();
     test_reset_and_file(argv[2]);
+    if (argc > 3)
+        test_v2_golden(argv[1], argv[3]);
+    test_full(argv[1]);
     printf("gamegfx_file_test: %d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;
 }
