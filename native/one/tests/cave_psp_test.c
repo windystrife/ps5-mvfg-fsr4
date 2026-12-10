@@ -76,6 +76,8 @@ static char g_pspset[300];
 #include "../fingerprint.h"
 #include "../game_patches.h"
 #include "../user_patches.inc"
+static int gt_wanted(void) { return 0; } /* gfxtab.inc / gfxprobe.inc: their switches, off here (cave.inc asks, F4z2) */
+static int gpb_wanted(void) { return 0; }
 #include "../cave.inc"
 
 static int g_fail;

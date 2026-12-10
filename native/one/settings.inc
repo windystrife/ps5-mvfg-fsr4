@@ -29,6 +29,7 @@
  * data folders (st_not_switch) are never made, removed or listed.
  *
  * ST_ROOT, ST_DIR and ST_XML_LIST exist for the host test (tests/settings_test.c). */
+#include "gamegfx_file.h" /* F4z2: st_gamegfx_line */
 #include <dirent.h>
 
 #include "game_patches.h"
@@ -120,6 +121,12 @@ static const struct {
     {ST_G_PATCH, "patch-nodof-off", "leaves out \"No depth of field\" (on by default)"},
     {ST_G_PATCH, "patch-nolensflare-off", "leaves out \"No lens flare\" (on by default; VI-Patch's No Bloom needs its places)"},
     {ST_G_PATCH, "patch-lightgfx-off", "leaves out \"Lighter shadows\" (on by itself on a base PS5; next launch)"},
+    {ST_G_PATCH, "patch-seriess", "F4z2: the game's own Xbox Series S settings values wherever this console's are higher (next launch)"},
+    {ST_G_PATCH, "patch-seriess-low", "F4z2: Series S settings one step lower: shorter draw distance, simpler shadows / effects (next launch)"},
+    {ST_G_PATCH, "patch-seriess-off", "leaves out the Series S settings, whatever else is switched on (next launch)"},
+    {ST_G_PATCH, "patch-seriess-pro", "F4z2: lets the Series S settings / Game graphics write on a PS5 Pro or a console not known (next launch)"},
+    {ST_G_PATCH, "patch-gamegfx", "F4z2: Upscaling > Game graphics ON - own choices from /data/ps5-fg-game-graphics.txt (next launch)"},
+    {ST_G_DIAG, "test-preset-key-s", "F4z2 TEST: the start-up asks the preset file for the Series S key (base PS5 only; next launch)"},
     {ST_G_PATCH, "patch-pssr-35-off", "leaves out PSSR at 35 % with its jitter and texture bias (on by default on a Pro with PSSR)"},
     {ST_G_PATCH, "patch-pssr-jitter-off", "leaves out the PSSR jitter patch (on by default on a Pro with PSSR)"},
     {ST_G_PATCH, "patch-pssr-lodbias-off", "leaves out the PSSR texture bias patch (on by default on a Pro with PSSR)"},
@@ -583,6 +590,26 @@ static int st_save(const char *path, const char *text, size_t len) {
     }
     return 0;
 }
+/* F4z2 (L14): the Game graphics page in one line - its switches and its own-choices file (gamegfx_file.h) */
+static void st_gamegfx_line(void) {
+    struct stat sb;
+    const int on = stat("/data/ps5-fg-patch-gamegfx", &sb) == 0, low = stat("/data/ps5-fg-patch-seriess-low", &sb) == 0,
+              ss = stat("/data/ps5-fg-patch-seriess", &sb) == 0, off = stat("/data/ps5-fg-patch-seriess-off", &sb) == 0;
+    char f[48] = "none";
+    FILE *fp = fopen("/data/ps5-fg-game-graphics.txt", "rb");
+    if (fp) {
+        static char buf[GG_MAX_BYTES + 1];
+        const size_t n = fread(buf, 1, sizeof(buf), fp);
+        fclose(fp);
+        const int c = n > GG_MAX_BYTES ? -1 : gg_count_own(buf, n);
+        if (c < 0)
+            snprintf(f, sizeof(f), "over %u KiB, not used", GG_MAX_BYTES >> 10);
+        else
+            snprintf(f, sizeof(f), "%d own choice%s", c, c == 1 ? "" : "s");
+    }
+    out("settings: Game graphics %s, preset %s%s; /data/ps5-fg-game-graphics.txt: %s\n", on ? "ON" : "OFF",
+        low ? "SERIES S LOW" : ss ? "SERIES S" : "GAME", off ? " (patch-seriess-off: nothing written)" : "", f);
+}
 /* Step 2: settings.txt and settings.applied from what /data holds. say: one line in the log. */
 static void st_write(int say) {
     char txt[200], app[200];
@@ -627,8 +654,10 @@ static void st_write(int say) {
     }
     if (st_dropped)
         out("settings: more than %d switches: %d found in %s are not in the file\n", ST_MAX, st_dropped, ST_ROOT);
-    if (say)
+    if (say) {
         out("settings: %s written - %d switch(es) on, %d listed\n", txt, on, st_n);
+        st_gamegfx_line();
+    }
 }
 /* the switches that are on, in one line (for the report bundle): after st_write */
 static void st_on_line(char *dst, size_t cap) {

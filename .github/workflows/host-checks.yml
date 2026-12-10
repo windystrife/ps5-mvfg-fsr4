@@ -45,8 +45,17 @@ jobs:
       - name: Graphics settings probe host test
         run: bash native/one/tests/run_gfxprobe_test.sh
 
+      - name: Series S settings host test (the piece run on x86-64, its table, seriess_rows.h up to date)
+        run: bash native/one/tests/run_seriess_test.sh
+
       - name: Graphics settings reader host test
         run: bash native/m3b3/tests/run_gfxset_test.sh
 
       - name: Stats bar layout host test (every mix of fields present and absent)
         run: bash native/m3b3/tests/run_statbar_test.sh
+
+      - name: Game graphics own-choices file host test (kittygasm's real settings.ini, CRLF / BOM / twice / 32 KiB, write + read back)
+        run: bash native/one/tests/run_gamegfx_file_test.sh
+
+      - name: Game graphics pages host test (page and row states, lower only, help widths, labels, every page drawn)
+        run: bash native/m3b3/tests/run_menu_test.sh

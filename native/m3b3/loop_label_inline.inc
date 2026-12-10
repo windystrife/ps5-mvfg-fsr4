@@ -2338,6 +2338,10 @@ static uint64_t flip_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64
             static uint64_t prev_entry = 0;
             if (prev_entry != 0 && __atomic_load_n(&g_f4j_adapt, __ATOMIC_RELAXED))
                 f4j_sample(now - prev_entry); /* F4j: UNLOCK FG's real frame interval */
+#if G6_FSR4_F4
+            if (prev_entry != 0)
+                gs_frame_interval(now - prev_entry, g_vblank_ticks); /* gfxset.inc: the 60 s window's frame counts */
+#endif
             if (prev_entry != 0 && (now - prev_entry) > g_period_ticks + g_period_ticks * 2 / 5)
                 EV("%llu ms: game gap %llu ms before flip %llu (worker done %llu)\n", (unsigned long long)ev_ms(),
                    (unsigned long long)(TSC_NS(prev_entry, now) / 1000000ull), (unsigned long long)(g_flip_seq + 1),

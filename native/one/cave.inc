@@ -24,6 +24,12 @@ static uint32_t g_gt_va;
  * all the others; no room = no probe (g_gpb_va 0) */
 #include "gfxprobe_build.h"
 static uint32_t g_gpb_va;
+/* F4z2: the Series S settings piece (seriess.inc): a sixth, placed after the probe's, around all the others - the tab's
+ * and the probe's places count only when their switches are on at this launch (on the owner's base PS5 the room left
+ * beside them is 190 bytes for 181, F4z2 critique 2 M3); with no room clear of every line of the PS Patch System's
+ * file, tried again clear of only the ones it writes at this launch; no room = no Series S settings (g_ss_va 0) */
+#include "seriess_build.h"
+static uint32_t g_ss_va;
 
 /* 1 = every piece has a place in this game process (computed once a pid); 0 = no room, or the code is not readable
  * yet (then not remembered: asked again at the next try) */
@@ -145,6 +151,30 @@ static int one_cave_compute(pid_t pid, uintptr_t base) {
         struct cl_piece gp = {"the graphics settings probe", GPB_PREF, GPB_LEN, 0};
         if (n2 + npl <= CL_MAX_EXTRA && cl_place_one_more(area, pad, extra, n2, placed, npl, &gp))
             g_gpb_va = gp.va;
+    }
+    g_ss_va = 0;
+    {
+        int n2 = ne + (psp_clear ? np : non); /* the switched-on lines stay clear for these too (#2) */
+        struct cl_piece placed[5] = {g_cl[0], g_cl[1], g_cl[2]};
+        int npl = 3;
+        if (g_gt_va && gt_wanted())
+            placed[npl++] = (struct cl_piece){"the Graphics settings tab", g_gt_va, GT_LEN, g_gt_va};
+        if (g_gpb_va && gpb_wanted())
+            placed[npl++] = (struct cl_piece){"the graphics settings probe", g_gpb_va, GPB_LEN, g_gpb_va};
+        struct cl_piece sp = {"the Series S settings", SS_PREF, SS_LEN, 0};
+        if (n2 + npl <= CL_MAX_EXTRA && cl_place_one_more(area, pad, extra, n2, placed, npl, &sp))
+            g_ss_va = sp.va;
+        else if (psp_clear && non < np) { /* again, clear of only the lines it writes at this launch */
+            for (int i = 0; i < non; i++)
+                extra[ne + i].va = ova[i], extra[ne + i].len = olen[i];
+            n2 = ne + non;
+            sp.va = 0;
+            if (n2 + npl <= CL_MAX_EXTRA && cl_place_one_more(area, pad, extra, n2, placed, npl, &sp)) {
+                g_ss_va = sp.va;
+                out("code area: the Series S settings at %#x, over a line of the PS Patch System's file that it does "
+                    "not write at this launch (switched off there)\n", sp.va);
+            }
+        }
     }
     return 1;
 }

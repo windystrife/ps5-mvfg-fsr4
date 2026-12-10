@@ -12,8 +12,15 @@
  *   - P3: one A/B record per change, or per group of changes less than 10 s apart: the 5 s before the first against
  *     seconds 3..6 after the last - real fps and frame ms, GPU ms and busy %, draws, the bound guessed from them, and
  *     whether the camera stood still (draws within 3 %). /data/ps5-fg-gfxset-shots: an F4v screenshot after each.
+ * F4z2 (ss_tick, with or without the probe): what the payload's Series S piece did at the game's start-up (native/one/
+ * seriess.inc; its six words at the end of the image's bss) and, every second, whether its values are still in effect.
  * Reads only: nothing of the game's memory is written. */
 #include "gfxset_rows.h"
+#if __has_include("../one/seriess_build.h") /* the tree (host tests); the module build stages a flat copy (setup.sh) */
+#include "../one/seriess_build.h"
+#else
+#include "seriess_build.h"
+#endif
 
 #define GS_LOG "/data/ps5-framegen-logs/ps5-gfxset.txt"
 #define GS_RING 32u
@@ -188,6 +195,485 @@ static void gs_close_group(void)
     }
 }
 
+
+/* ---- F4z2: the Series S settings (THIET-KE-F4Z2-SERIES-S.md v2 5.2 with critique 2 M1, M4, M5, M11) ---- */
+#ifndef GS_SS_TAB_LO /* where [SS_SLOT_TAB] may point (the host test moves it) */
+#define GS_SS_TAB_LO SS_TAB_LO
+#define GS_SS_TAB_HI SS_TAB_HI
+#endif
+static struct
+{
+    bool said_state, said_zero, said_parents;
+    uint32_t sec, runs_said;
+    int eff_n, eff_d, eff_out; /* the last "in effect" said (-1: none yet) */
+    uint64_t eff_bad;
+    /* M1: the game's own values, kept from the first pass seen (SS_OLD is written again at every pass, and at a second
+     * pass it can hold what the piece wrote at the first) */
+    uint32_t game[64];
+    uint64_t game_known; /* bits */
+    bool latched;
+} g_ss = {false, false, false, 0, 0, -1, -1, -1, 0, {}, 0, false};
+
+static void ss_fmt(char *b, size_t n, const ss_row *r, uint32_t v)
+{
+    if (r->type == SS_T_FLOAT)
+    {
+        float f;
+        memcpy(&f, &v, 4);
+        snprintf(b, n, "%g", (double)f);
+    }
+    else if (r->type == SS_T_INT && v > 0x7fffffffu)
+        snprintf(b, n, "%d", (int)(int32_t)v);
+    else
+        snprintf(b, n, "%u", v);
+}
+static const char *ss_range(const ss_row *r)
+{
+    return r->type == SS_T_QUALITY ? "0..3" : r->type == SS_T_BOOL ? "0..1" : r->type == SS_T_FLOAT ? "a number >= 0" : ">= 0";
+}
+
+/* a "series-s:" line of items, cut into several when long: head + ": " + items, ", " between */
+struct ss_list
+{
+    char b[880];
+    size_t n;
+    const char *head;
+    int items, lines;
+};
+static void ss_list_flush(ss_list &l)
+{
+    if (l.items)
+        gs_log("series-s: %s%s: %s\n", l.head, l.lines ? " (more)" : "", l.b);
+    l.n = 0, l.b[0] = 0, l.items = 0, l.lines++;
+}
+static void ss_list_add(ss_list &l, const char *item)
+{
+    const size_t k = strlen(item);
+    if (l.items && l.n + 2 + k >= sizeof(l.b) - 1)
+        ss_list_flush(l);
+    if (l.n + 2 + k < sizeof(l.b))
+    {
+        if (l.items)
+            memcpy(l.b + l.n, ", ", 2), l.n += 2;
+        memcpy(l.b + l.n, item, k + 1), l.n += k;
+    }
+    l.items++;
+}
+
+/* the words: read only after SS_SLOT_ROWS says the payload installed this launch's piece */
+static uint32_t ss_word(uint32_t va)
+{
+    return *(const volatile uint32_t *)(uintptr_t)(GAME_BASE + va);
+}
+static uint64_t ss_qword(uint32_t va)
+{
+    return *(const volatile uint64_t *)(uintptr_t)(GAME_BASE + va);
+}
+static uint32_t ss_old(unsigned bit)
+{
+    return ss_word(SS_OLD + 4u * (bit & 63u));
+}
+/* the table the payload wrote: NULL unless installed, its address in the data padding and readable (M11) */
+static const uint8_t *ss_table(void)
+{
+    if (ss_word(SS_SLOT_ROWS) != SS_ROWS_MAGIC)
+        return nullptr;
+    const uint32_t tva = ss_word(SS_SLOT_TAB);
+    if (tva < GS_SS_TAB_LO || (uint64_t)tva + SS_TAB_LEN > GS_SS_TAB_HI || !gs_readable(GAME_BASE + tva, SS_TAB_LEN))
+        return nullptr;
+    return (const uint8_t *)(uintptr_t)(GAME_BASE + tva);
+}
+static void ss_tab_row(const uint8_t *t, int i, uint8_t *kind, uint8_t *bit, uint32_t *value, uint32_t *max)
+{
+    const uint8_t *p = t + (uint32_t)i * SS_ROW_LEN;
+    *kind = p[2], *bit = p[3] & 63u;
+    memcpy(value, p + 4, 4);
+    memcpy(max, p + 8, 4);
+}
+/* would the piece write a row whose value before the pass is o? (M4: per pass, from that pass's OLD; MASK only says
+ * "written at some pass") */
+static bool ss_would_write(uint8_t op, uint32_t o, uint32_t v, uint32_t mx, bool prev_wrote)
+{
+    if (o > mx)
+        return false;
+    return op == SS_OP_LOWER ? o > v : op == SS_OP_RAISE ? o < v : op == SS_OP_SET ? o != v
+           : op == SS_OP_FOLLOW ? prev_wrote && o != v : false;
+}
+
+/* the game's own value of a member for the Game graphics page and the log: false = not known (not installed, no pass
+ * yet, or first seen at a second pass with a value the piece may have written) */
+static bool ss_game(unsigned bit, uint32_t *v)
+{
+    if (bit > 63u || !__atomic_load_n(&g_ss.latched, __ATOMIC_ACQUIRE) || !((g_ss.game_known >> bit) & 1u))
+        return false;
+    *v = g_ss.game[bit];
+    return true;
+}
+
+/* M1: keep the first pass's values (status thread only) */
+static void ss_latch(const uint8_t *t, uint32_t runs, uint64_t mask)
+{
+    uint64_t known = 0;
+    char item[96], hd[96];
+    ss_list l = {};
+    snprintf(hd, sizeof(hd), "first seen at pass %u: the game's value not known (the piece may have written it)", runs);
+    l.head = hd;
+    for (int i = 0; i < SS_NROWS; i++)
+    {
+        uint8_t kind, bit;
+        uint32_t v, mx;
+        ss_tab_row(t, i, &kind, &bit, &v, &mx);
+        const uint8_t op = kind >> 1;
+        const uint32_t o = ss_old(bit);
+        g_ss.game[bit] = o;
+        /* at a second pass a written row reads back as already at its value */
+        const bool maybe_ours = runs >= 2u && ((mask >> bit) & 1u) &&
+                                (op == SS_OP_LOWER ? o <= v : op == SS_OP_RAISE ? o >= v : o == v);
+        if (maybe_ours)
+        {
+            const ss_row *r = ss_row_by_bit(bit);
+            snprintf(item, sizeof(item), "%s", r ? r->name : "?");
+            ss_list_add(l, item);
+        }
+        else
+            known |= 1ull << bit;
+    }
+    ss_list_flush(l);
+    g_ss.game_known = known;
+    __atomic_store_n(&g_ss.latched, true, __ATOMIC_RELEASE);
+}
+
+/* the "pass n" lines (M4) and, once, the parents' warning (M5) */
+static void ss_say_pass(const uint8_t *t, uint32_t runs)
+{
+    char item[96], a[24], b[24], head[96];
+    if (runs == 1u || g_ss.runs_said == 0u)
+    {
+        ss_list l = {};
+        snprintf(head, sizeof(head), "pass %u: the game's own values", runs);
+        l.head = head;
+        for (int i = 0; i < SS_NROWS; i++)
+        {
+            ss_fmt(a, sizeof(a), &k_ss_rows[i], ss_old(k_ss_rows[i].bit));
+            snprintf(item, sizeof(item), "%s %s", k_ss_rows[i].name, a);
+            ss_list_add(l, item);
+        }
+        snprintf(item, sizeof(item), "(%d)", SS_NROWS);
+        ss_list_add(l, item);
+        ss_list_flush(l);
+    }
+    else
+    {
+        int m = 0;
+        for (int i = 0; i < SS_NROWS; i++)
+        {
+            uint32_t g;
+            m += ss_game(k_ss_rows[i].bit, &g) && g != ss_old(k_ss_rows[i].bit);
+        }
+        ss_list l = {};
+        snprintf(head, sizeof(head), "pass %u: %d of %d game values differ from pass 1", runs, m, SS_NROWS);
+        l.head = head;
+        if (!m)
+            gs_log("series-s: %s\n", head);
+        for (int i = 0; i < SS_NROWS; i++)
+        {
+            uint32_t g;
+            const uint32_t o = ss_old(k_ss_rows[i].bit);
+            if (!ss_game(k_ss_rows[i].bit, &g) || g == o)
+                continue;
+            ss_fmt(a, sizeof(a), &k_ss_rows[i], g);
+            ss_fmt(b, sizeof(b), &k_ss_rows[i], o);
+            snprintf(item, sizeof(item), "%s %s -> %s", k_ss_rows[i].name, a, b);
+            ss_list_add(l, item);
+        }
+        ss_list_flush(l);
+    }
+
+    int nwrite = 0, nwritten = 0, nkept = 0, nalone = 0;
+    bool prev = false;
+    for (int i = 0; i < SS_NROWS; i++) /* the counts first: they go in the heads */
+    {
+        uint8_t kind, bit;
+        uint32_t v, mx;
+        ss_tab_row(t, i, &kind, &bit, &v, &mx);
+        const uint8_t op = kind >> 1;
+        if (op <= SS_OP_NOTE || !ss_row_by_bit(bit))
+        {
+            prev = false;
+            continue;
+        }
+        nwrite++;
+        const uint32_t o = ss_old(bit);
+        const bool w = ss_would_write(op, o, v, mx, prev);
+        nwritten += w, nalone += o > mx, nkept += !w && o <= mx;
+        prev = w;
+    }
+    char hw[64], hk[96], ha[64];
+    snprintf(hw, sizeof(hw), "pass %u: %d of %d written", runs, nwritten, nwrite);
+    snprintf(hk, sizeof(hk), nkept ? "pass %u: %d kept, the game's own value is already where wanted" : "pass %u: %d kept",
+             runs, nkept);
+    snprintf(ha, sizeof(ha), "pass %u: %d left alone, outside their range", runs, nalone);
+    ss_list w = {}, k = {}, al = {};
+    w.head = hw, k.head = hk, al.head = ha;
+    if (!nwritten)
+        gs_log("series-s: %s\n", hw);
+    if (!nkept)
+        gs_log("series-s: %s\n", hk);
+    prev = false;
+    for (int i = 0; i < SS_NROWS; i++)
+    {
+        uint8_t kind, bit;
+        uint32_t v, mx;
+        ss_tab_row(t, i, &kind, &bit, &v, &mx);
+        const uint8_t op = kind >> 1;
+        const ss_row *r = ss_row_by_bit(bit);
+        if (op <= SS_OP_NOTE || !r) /* n3: notes are never "left alone" */
+        {
+            prev = false;
+            continue;
+        }
+        const uint32_t o = ss_old(bit);
+        const bool wr = ss_would_write(op, o, v, mx, prev);
+        prev = wr;
+        ss_fmt(a, sizeof(a), r, o);
+        ss_fmt(b, sizeof(b), r, v);
+        if (wr)
+        {
+            snprintf(item, sizeof(item), "%s %s -> %s%s", r->name, a, b,
+                     op == SS_OP_SET ? " (set)" : op == SS_OP_RAISE ? " (raised)" : "");
+            ss_list_add(w, item);
+        }
+        else if (o > mx)
+        {
+            snprintf(item, sizeof(item), "%s is %s (%s)", r->name, a, ss_range(r));
+            ss_list_add(al, item);
+        }
+        else
+        {
+            snprintf(item, sizeof(item), "%s %s", r->name, a);
+            ss_list_add(k, item);
+        }
+    }
+    ss_list_flush(w);
+    ss_list_flush(k);
+    ss_list_flush(al);
+    if (g_ss.said_parents)
+        return;
+    g_ss.said_parents = true;
+    for (int i = 0; i < SS_NROWS; i++) /* a parent: a row other rows name; its children were measured only at 4 */
+    {
+        const ss_row *pr = &k_ss_rows[i];
+        bool is_parent = false;
+        for (int j = 0; j < SS_NROWS && !is_parent; j++)
+            is_parent = k_ss_rows[j].parent == pr->bit;
+        uint32_t po;
+        if (!is_parent || !ss_game(pr->bit, &po) || po == 4u)
+            continue;
+        ss_list c = {};
+        char hc[160];
+        snprintf(hc, sizeof(hc), "%s is %u on this console (Series S: 4) - not proven on this console, an A/B decides",
+                 pr->name, po);
+        c.head = hc;
+        for (int j = 0; j < SS_NROWS; j++)
+            if (k_ss_rows[j].parent == pr->bit)
+                ss_list_add(c, k_ss_rows[j].name);
+        ss_list_flush(c);
+    }
+}
+
+/* every writing row of the real table, against the manager's current block (L2) */
+static void ss_say_effect(const uint8_t *t, uint64_t mgr)
+{
+    if (!mgr || !gs_readable(mgr + 0x808u + SS_OFF_LO, SS_OFF_HI + 1u - SS_OFF_LO))
+        return;
+    int n = 0, d = 0, out = 0;
+    uint64_t bad = 0;
+    bool prev_ok = false;
+    char why[600] = "";
+    size_t wl = 0;
+    for (int i = 0; i < SS_NROWS; i++)
+    {
+        uint8_t kind, bit;
+        uint32_t v, mx;
+        ss_tab_row(t, i, &kind, &bit, &v, &mx);
+        const uint8_t op = kind >> 1;
+        const ss_row *r = ss_row_by_bit(bit);
+        if (!r || op <= SS_OP_NOTE)
+        {
+            prev_ok = false;
+            continue;
+        }
+        uint32_t cur = 0;
+        if (r->type == SS_T_BOOL)
+            cur = *(const volatile uint8_t *)(uintptr_t)(mgr + r->gfx_off);
+        else
+            cur = *(const volatile uint32_t *)(uintptr_t)(mgr + r->gfx_off); /* gfxrows off: from the manager (L13) */
+        uint32_t o;
+        if (!ss_game(bit, &o))
+            o = ss_old(bit);
+        if (o > mx || cur > mx)
+        {
+            out++;
+            prev_ok = false;
+            continue;
+        }
+        const bool ok = op == SS_OP_LOWER ? cur <= v : op == SS_OP_RAISE ? cur >= v : op == SS_OP_SET ? cur == v
+                        : op == SS_OP_FOLLOW ? prev_ok : true;
+        d++;
+        if (ok)
+            n++;
+        else
+        {
+            bad |= 1ull << bit;
+            char a[24], b[24];
+            ss_fmt(a, sizeof(a), r, cur);
+            ss_fmt(b, sizeof(b), r, v);
+            const int k = snprintf(why + wl, sizeof(why) - wl, "%s%s is %s (wanted %s %s)", wl ? ", " : "", r->name, a,
+                                   op == SS_OP_LOWER ? "at most" : op == SS_OP_RAISE ? "at least" : "exactly", b);
+            if (k > 0)
+                wl = wl + (size_t)k >= sizeof(why) ? sizeof(why) - 1 : wl + (size_t)k;
+        }
+        prev_ok = ok;
+    }
+    if (n == g_ss.eff_n && d == g_ss.eff_d && out == g_ss.eff_out && bad == g_ss.eff_bad)
+        return;
+    g_ss.eff_n = n, g_ss.eff_d = d, g_ss.eff_out = out, g_ss.eff_bad = bad;
+    char o[64] = "";
+    if (out)
+        snprintf(o, sizeof(o), " (%d outside their range, not counted)", out);
+    if (!bad)
+        gs_log("series-s: in effect %d/%d%s\n", n, d, o);
+    else
+        gs_log("series-s: in effect %d/%d%s - no longer: %s. The game put its own value back (its settings were "
+               "restored or changed); back at the next launch\n", n, d, o, why);
+}
+
+/* once a second from gfxset_tick, before the probe's part: with or without the probe */
+static void ss_tick(void)
+{
+    g_ss.sec++;
+    if (ss_word(SS_SLOT_ROWS) != SS_ROWS_MAGIC)
+    {
+        if (!g_ss.said_state)
+            gs_log("series-s: not installed at this launch\n"), g_ss.said_state = true;
+        return;
+    }
+    const uint8_t *t = ss_table();
+    const uint32_t runs = ss_word(SS_SLOT_RUNS);
+    const uint64_t mask = ss_qword(SS_SLOT_MASK);
+    const uint64_t mgr = ss_qword(SS_SLOT_MGR);
+    if (!g_ss.said_state)
+    {
+        g_ss.said_state = true;
+        if (!t)
+        {
+            gs_log("series-s: installed, but its table at %#x is not readable or not in the data padding - nothing more "
+                   "said\n",
+                   ss_word(SS_SLOT_TAB));
+            return;
+        }
+        int nw = 0;
+        for (int i = 0; i < SS_NROWS; i++)
+            nw += (t[(uint32_t)i * SS_ROW_LEN + 2] >> 1) > SS_OP_NOTE;
+        char key[24] = "-";
+        if (mgr && gs_readable(mgr + 0xea0u, 4))
+            snprintf(key, sizeof(key), "%#x", *(const volatile uint32_t *)(uintptr_t)(mgr + 0xea0u));
+        gs_log("series-s: installed, table at %#x (%d rows: %d to write, %d noted), preset key %s\n",
+               ss_word(SS_SLOT_TAB), SS_NROWS, nw, SS_NROWS - nw, key);
+    }
+    if (!t)
+        return;
+    if (!runs)
+    {
+        if (g_ss.sec >= 60u && !g_ss.said_zero)
+            gs_log("series-s: installed, but the game's start-up preset has not passed it (0 passes) - nothing changed "
+                   "this launch\n"),
+                g_ss.said_zero = true;
+        return;
+    }
+    if (!g_ss.latched)
+        ss_latch(t, runs, mask);
+    if (runs != g_ss.runs_said)
+    {
+        ss_say_pass(t, runs);
+        g_ss.runs_said = runs;
+    }
+    ss_say_effect(t, mgr);
+}
+
+/* ---- F4z2 critique 2 M7-M9: a 60 s measuring window, always on (reads only) ---- */
+/* the game's real frames and those of 4 or more vblanks (a lock of 40 on 119.88 Hz is 3): the flip hook counts them,
+ * in every mode (F4j's histogram counts only while UNLOCK FG adapts) */
+static uint64_t g_gs_frames = 0, g_gs_long4 = 0;
+static inline void gs_frame_interval(uint64_t dt, uint64_t vb) /* flip_hook, entry to entry */
+{
+    if (!vb || dt < vb / 2u || dt > 60u * vb) /* a double call, or a pause */
+        return;
+    __atomic_fetch_add(&g_gs_frames, 1u, __ATOMIC_RELAXED);
+    if ((dt + vb / 2u) / vb >= 4u)
+        __atomic_fetch_add(&g_gs_long4, 1u, __ATOMIC_RELAXED);
+}
+static struct
+{
+    uint32_t n, nreal, ngpu, ndraws, nprims;
+    double real_x100, draws, prims;
+    unsigned gpu[64];
+    uint64_t frames0, long0; /* the counts at the window's start (the previous one's end) */
+    bool started;
+} g_gw = {};
+static void gw_tick(unsigned real_x100, int gpu_x100, int gb, int draws, long long prims)
+{
+    if (!g_gw.started) /* the first tick only starts the count: every window is 60 whole seconds of frames */
+    {
+        g_gw.frames0 = __atomic_load_n(&g_gs_frames, __ATOMIC_RELAXED);
+        g_gw.long0 = __atomic_load_n(&g_gs_long4, __ATOMIC_RELAXED);
+        g_gw.started = true;
+        return;
+    }
+    g_gw.n++;
+    if (real_x100)
+        g_gw.nreal++, g_gw.real_x100 += real_x100;
+    if (gb >= 95 && gpu_x100 > 0 && g_gw.ngpu < 64u)
+        g_gw.gpu[g_gw.ngpu++] = (unsigned)gpu_x100;
+    if (draws >= 0)
+        g_gw.ndraws++, g_gw.draws += draws;
+    if (prims >= 0)
+        g_gw.nprims++, g_gw.prims += (double)prims;
+    if (g_gw.n < 60u)
+        return;
+    const uint64_t frames = __atomic_load_n(&g_gs_frames, __ATOMIC_RELAXED) - g_gw.frames0,
+                   long4 = __atomic_load_n(&g_gs_long4, __ATOMIC_RELAXED) - g_gw.long0;
+    if (g_gw.nreal >= 30u && frames) /* a world on screen most of the window (not loading, not a menu at 0) */
+    {
+        char gpu[96];
+        if (g_gw.ngpu >= 20u)
+        {
+            unsigned *g = g_gw.gpu;
+            for (uint32_t i = 1; i < g_gw.ngpu; i++) /* insertion sort: 60 values */
+                for (uint32_t j = i; j > 0 && g[j - 1] > g[j]; j--)
+                {
+                    const unsigned x = g[j];
+                    g[j] = g[j - 1], g[j - 1] = x;
+                }
+            const double med = g_gw.ngpu % 2u ? g[g_gw.ngpu / 2u] : (g[g_gw.ngpu / 2u - 1u] + g[g_gw.ngpu / 2u]) / 2.0;
+            snprintf(gpu, sizeof(gpu), "gpu median %.1f ms over %u s with gb >= 95", med / 100.0, g_gw.ngpu);
+        }
+        else
+            snprintf(gpu, sizeof(gpu), "gpu: n/a (%u s with gb >= 95)", g_gw.ngpu);
+        char dr[32] = "-", pr[32] = "-";
+        if (g_gw.ndraws)
+            snprintf(dr, sizeof(dr), "%.0f", g_gw.draws / g_gw.ndraws);
+        if (g_gw.nprims)
+            snprintf(pr, sizeof(pr), "%.0f", g_gw.prims / g_gw.nprims);
+        gs_log("gfxset: window 60 s: base %.1f fps, %.1f %% of %llu frames of 4+ vblanks, %s, draws %s, prims %s\n",
+               g_gw.real_x100 / g_gw.nreal / 100.0, 100.0 * (double)long4 / (double)frames, (unsigned long long)frames,
+               gpu, dr, pr);
+    }
+    const uint64_t f0 = g_gw.frames0 + frames, l0 = g_gw.long0 + long4;
+    g_gw = {};
+    g_gw.frames0 = f0, g_gw.long0 = l0, g_gw.started = true;
+}
+
 /* F4's status thread, once a second: rkeys = rstat_tick's keys, real_x100 = the real= (or base=) it wrote */
 static void gfxset_tick(const char *rkeys, unsigned real_x100)
 {
@@ -205,6 +691,13 @@ static void gfxset_tick(const char *rkeys, unsigned real_x100)
     g_gs.shots = shots;
     if (g_gs.open && now - g_gs.last >= 10u) /* 10 s without a change: the group's record */
         gs_close_group();
+    ss_tick(); /* F4z2: the Series S settings, with or without the probe */
+    {
+        const char *pa = strstr(rkeys, " prims="); /* up to 4e9: not an int */
+        pa = pa ? pa + 7 : nullptr;
+        gw_tick(real_x100, (int)smp.gpu_x100, smp.gb, smp.draws,
+                pa && *pa >= '0' && *pa <= '9' ? strtoll(pa, nullptr, 10) : -1); /* the 60 s window (M7-M9) */
+    }
 
     if (!flag_on("patch-gfxprobe"))
     {
@@ -252,7 +745,7 @@ static void gfxset_tick(const char *rkeys, unsigned real_x100)
                     memcpy(&f, (const void *)(uintptr_t)(q0 + 8u * (uint64_t)i), 8);
                     gs_where(w, sizeof(w), f);
                     gs_log("gfxset: vtable +%#04x = %s%s\n", 8 * i, w,
-                           i == 3 ? " (PC: update)" : i == 4 ? " (PC: needs_update)" : i == 8 ? " (PC: set)" : "");
+                           i == 4 ? " (PS5: update)" : i == 5 ? " (PS5: needs_update)" : i == 9 ? " (PS5: set)" : "");
                 }
         }
         for (int i = 0; i < GS_NROWS; i++)

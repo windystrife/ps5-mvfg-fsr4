@@ -332,10 +332,16 @@ static int gt_wanted(void);                        /* gfxtab.inc: the game's Gra
 static void gt_apply(pid_t pid, uintptr_t base);
 static int gpb_wanted(void);                       /* gfxprobe.inc (F4z): the graphics settings probe */
 static void gpb_apply(pid_t pid, uintptr_t base);
+static int ss_wanted(int model, int *level, int *allow, int *page); /* seriess.inc (F4z2): the Series S settings */
+static int ss_keytest_wanted(void);
+static void ss_say_switches(int model);
+static void ss_apply(pid_t pid, uintptr_t base, int model);
+static void ss_keytest_apply(pid_t pid, uintptr_t base, int model);
 #include "patches.inc" /* the game patches of patches/PPSA38500.xml, applied at launch when switched on */
 #include "cave.inc"    /* v0.6: our code's place in the text padding, around other mods already there */
 #include "gfxtab.inc"  /* F4z, from upstream V0.10 TEST 5V: the game's own Graphics settings page as one more tab of its Settings menu */
 #include "gfxprobe.inc" /* F4z: the graphics settings probe (reads only; the module writes ps5-gfxset.txt) */
+#include "seriess.inc"  /* F4z2: the Series S settings and the Game graphics page's own choices (off by default) */
 #include "profiles.inc" /* settings profiles: a named set of switches, applied at the start (on request, or on a clean console) */
 #if ONE_TESTER
 #include "cleanup.inc" /* v0.9 TEST 4: what earlier test rounds left in /data, removed at the start */

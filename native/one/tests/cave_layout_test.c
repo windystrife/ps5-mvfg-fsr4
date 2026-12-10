@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "../cave_layout.h"
+#include "../seriess_build.h" /* SS_PREF, SS_LEN */
 
 static int g_fail;
 #define CHECK(c, ...)                                                                                                   \
@@ -208,6 +209,53 @@ int main(void) {
             gp.va = 0;
             CHECK(cl_place_one_more(area, 0, extra, 0, placed0, 4, &gp) && gp.va == 0x8f6bb20u,
                   "gfxprobe: its usual place on a fresh game (%#x)", gp.va);
+            /* 8d. F4z2: the Series S settings (SS_LEN 181, usual place SS_PREF), after the probe */
+            struct cl_piece placed1[5] = {p[0], p[1], p[2], gt0, gp};
+            struct cl_piece ss = {"seriess", SS_PREF, SS_LEN, 0};
+            CHECK(cl_place_one_more(area, 0, extra, 0, placed1, 5, &ss) && ss.va == SS_PREF,
+                  "seriess: its usual place on a fresh game (%#x)", ss.va);
+            /* the base's layout again, with the tab and the probe where they went */
+            memset(area, 0, sizeof(area));
+            fill(base27[0].va, base27[0].len, 0x90);
+            for (int i = 0; i < nb; i++)
+                extra[i] = base27[i];
+            pieces(p);
+            struct cl_piece gt1 = {"gfxtab", 0x8f6b9c0u, 303u, 0}, gp1 = {"gfxprobe", 0x8f6bb20u, 36u, 0};
+            CHECK(cl_place(area, 0, extra, nb, p, 3) < 0 && cl_place_one_more(area, 0, extra, nb, p, 3, &gt1),
+                  "base again: tab placed");
+            struct cl_piece placed2[4] = {p[0], p[1], p[2], gt1};
+            CHECK(cl_place_one_more(area, 0, extra, nb, placed2, 4, &gp1), "base again: probe placed");
+            struct cl_piece placed3[5] = {p[0], p[1], p[2], gt1, gp1};
+            ss.va = 0;
+            const int oks = cl_place_one_more(area, 0, extra, nb, placed3, 5, &ss);
+            CHECK(oks, "seriess on the base's layout: placed");
+            for (int i = 0; oks && i < nb; i++)
+                CHECK(!overlaps(ss.va, ss.len, base27[i].va - CL_MARGIN, base27[i].len + 2 * CL_MARGIN),
+                      "seriess at %#x clear of %#x", ss.va, base27[i].va);
+            for (int k = 0; oks && k < 5; k++)
+                CHECK(!overlaps(ss.va, ss.len, placed3[k].va - CL_MARGIN, placed3[k].len + 2 * CL_MARGIN),
+                      "seriess at %#x clear of %s", ss.va, placed3[k].name);
+            CHECK(ss.va >= CL_LO && ss.va + ss.len <= CL_HI, "seriess inside the padding");
+            printf("seriess on the base's layout: %#x..%#x\n", ss.va, ss.va + ss.len);
+            /* F4z2 critique 2 M3: (b) tab + probe on -> 0x8f6a2c0, 190 bytes of room for 181 */
+            CHECK(ss.va == 0x8f6a2c0u, "seriess with the tab and the probe on: %#x (want 0x8f6a2c0)", ss.va);
+            /* (a) tab + probe off: their places do not count */
+            ss.va = 0;
+            CHECK(cl_place_one_more(area, 0, extra, nb, p, 3, &ss) && ss.va == 0x8f69440u,
+                  "seriess with the tab and the probe off: %#x (want 0x8f69440)", ss.va);
+            /* (c) (b) + Field of view's fixed place (0x8f6a270, 302 bytes): no room beside the tab and the probe */
+            extra[nb] = (struct cl_range){0x8f6a270u, 302u};
+            ss.va = 0;
+            const int okf = cl_place_one_more(area, 0, extra, nb + 1, placed3, 5, &ss);
+            printf("seriess with the tab, the probe and Field of view: %s %#x\n", okf ? "at" : "no room", ss.va);
+            CHECK(okf && ss.va == 0x8f6bf40u, "seriess + FOV: after the tab, up against .rodata (%#x)", ss.va);
+            for (int i = 0; okf && i <= nb; i++)
+                CHECK(!overlaps(ss.va, ss.len, extra[i].va - CL_MARGIN, extra[i].len + 2 * CL_MARGIN),
+                      "seriess + FOV at %#x clear of %#x", ss.va, extra[i].va);
+            /* ... and with the tab and the probe off it goes back to 0x8f69440 */
+            ss.va = 0;
+            CHECK(cl_place_one_more(area, 0, extra, nb + 1, p, 3, &ss) && ss.va == 0x8f69440u,
+                  "seriess + FOV, tab and probe off: %#x", ss.va);
         }
     }
 

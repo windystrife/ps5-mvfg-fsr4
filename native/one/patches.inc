@@ -579,13 +579,16 @@ int one_patch_game(int pid) {
         if (!pssr_live && keep && model == GP_MODEL_PRO)
             out("PSSR: not live on this copy / launch - frame generation runs at the game's own render size, as without "
                 "PSSR\n");
+        ss_say_switches(model);
     }
     said = 1;
     const int restore = pssr == GP_PSSR_RESTORE;
     const int res_prof = gp_res_profile_want();
     const int gfxtab = gt_wanted(); /* gfxtab.inc: the Graphics settings tab, written last (its code goes around the rest) */
     const int gfxprobe = gpb_wanted(); /* gfxprobe.inc (F4z): the graphics settings probe, after the tab */
-    if (!n && !restore && !res_prof && !up_want && !gfxtab && !gfxprobe) {
+    int ss_level, ss_allow, ss_page; /* seriess.inc (F4z2): the Series S settings, after the probe */
+    const int seriess = ss_wanted(model, &ss_level, &ss_allow, &ss_page), keytest = ss_keytest_wanted();
+    if (!n && !restore && !res_prof && !up_want && !gfxtab && !gfxprobe && !seriess && !keytest) {
         out("game patches: none switched on\n");
         up_write_list();
         return 1;
@@ -674,6 +677,10 @@ int one_patch_game(int pid) {
         gt_apply((pid_t)pid, base);
     if (gfxprobe)
         gpb_apply((pid_t)pid, base);
+    if (seriess)
+        ss_apply((pid_t)pid, base, model);
+    if (keytest)
+        ss_keytest_apply((pid_t)pid, base, model);
     if (stopped)
         for (int i = 0; i < 10; i++) {
             kill(pid, SIGCONT);

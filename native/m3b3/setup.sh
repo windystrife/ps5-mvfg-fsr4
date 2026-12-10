@@ -192,6 +192,11 @@ fi
 cp "$M3/menu.inc" /tmp/menu.inc           # the in-game menu (included by the inline loop)
 cp "$M3/menu_draw.h" /tmp/menu_draw.h     # its look + compositing (no console code; menu_preview.py runs it on a PC)
 cp "$M3/menu_font.h" /tmp/menu_font.h     # its text (gen_menu_font.py from DejaVu Sans)
+# F4z2: the Series S rows and the own-choices file, shared with the payload (native/one): flat beside menu_draw.h and
+# gfxset.inc, which take "../one/..." in the tree and the flat name here (__has_include)
+cp "$NATIVE/one/seriess_build.h" /tmp/seriess_build.h
+cp "$NATIVE/one/seriess_rows.h" /tmp/seriess_rows.h   # native/tools/gen_seriess.py
+cp "$NATIVE/one/gamegfx_file.h" /tmp/gamegfx_file.h
 # mvfg_spv.h must be compiled from the mvfg.comp in the tree (2b0249f changed the shader without regenerating it, so
 # its builds kept running the older resolve): refuse a stale header instead of building with it
 mvfg_want=$(tr -d '\r' < "$M3/mvfg.comp" | (sha256sum 2>/dev/null || shasum -a 256) | cut -c1-16)

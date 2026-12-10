@@ -21,6 +21,7 @@ static const char *const FG_CLEANUP_NAMES[] = {
     "ps5-fg-nohudextra", "ps5-fg-nolivestep", "ps5-fg-nouimotion", "ps5-fg-nouiover",
     "ps5-fg-uimask-nofallback", "ps5-fg-uimask-norescan", "ps5-fg-uimask-oldoff", "ps5-fg-fsr3-nostilltext", /* F4y */
     "ps5-fg-gfxtab-desc.txt", "ps5-fg-patch-gfxprobe", "ps5-fg-gfxset-shots", "ps5-fg-statbar-old", /* F4z */
+    "ps5-fg-seriess-skip.txt", "ps5-fg-test-preset-key-s", /* F4z2: test only */
     "ps5-fg-fsr3-dbg", /* FSR3's generated pixels tinted by the branch that made them */
     "ps5-fg-fsr3-noof", "ps5-fg-fsr3-allbarriers", "ps5-fg-fsr3-shadowmove", "ps5-fg-lsfg-rawcheck",
     "ps5-fg-uimaskdebug", /* the UI masks drawn magenta / cyan: the menu's UI mask SHOW now lasts one session */

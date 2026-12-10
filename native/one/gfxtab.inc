@@ -14,6 +14,10 @@
 
 static int gt_wanted(void) { return gp_on("gfxtab"); } /* /data/ps5-fg-patch-gfxtab (patches.inc) */
 
+/* where the tab's text went at this launch (0: none): the Series S table (seriess.inc) goes clear of it. gx_find takes
+ * zero bytes for free, and the text can end in zeros (F4z2 critique N2) */
+static uint32_t g_gx_dva, g_gx_dlen;
+
 /* a test's descriptor: /data/ps5-fg-gfxtab-desc.txt, up to four hex numbers - page, id, title, pane; 0 or missing keeps
  * ours. For finding what a page needs: an existing tab's four words through this copy show the copy itself works. */
 static void gt_test_read(void) {
@@ -85,6 +89,15 @@ static int gq_apply(pid_t pid, uintptr_t base, uint32_t qva) {
         return back ? 0 : -1;
     }
     return 1;
+}
+
+/* is the tab already in this game process (written by an earlier send of the payload)? Its text may be in the data
+ * padding then, with g_gx_dva unknown (seriess.inc keeps clear of where it can be) */
+static int gt_in_place(pid_t pid, uintptr_t base) {
+    uint8_t site[GT_SITE_LEN], blk[GT_BLOCK_LEN];
+    return rd(pid, base + GT_SITE, site, sizeof(site)) == 0 && rd(pid, base + GT_BLOCK, blk, sizeof(blk)) == 0 &&
+           site[0] == 0xe8 && site[5] == 0x0f && site[6] == 0x1f && site[7] == 0x00 &&
+           memcmp(blk, GT_BLOCK_ORIG, GT_BLOCK_LEN) == 0;
 }
 
 /* with the game stopped (one_patch_game, after every other patch of this launch is written) */
@@ -169,6 +182,8 @@ static void gt_apply(pid_t pid, uintptr_t base) {
     int titles = 0; /* the rows without a title label: only with our text there to name them */
     if (dva && (titles = gq_apply(pid, base, qva)) < 0)
         return;
+    if (dva) /* the text stays written from here on, whatever the call's write does */
+        g_gx_dva = dva, g_gx_dlen = dlen;
     if (up_write(pid, base + GT_SITE, hook, sizeof(hook)) != 0) {
         const int back = up_write(pid, base + GT_SITE, GT_SITE_ORIG, sizeof(GT_SITE_ORIG)) == 0;
         out("game patches: Graphics settings tab: FAILED to write its call%s\n",
