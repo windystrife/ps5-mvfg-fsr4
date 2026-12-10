@@ -1427,10 +1427,14 @@ static int md_render_bar(uint16_t *cv, const md_stats_view &v)
         float w;
         md_rgb k;
     };
+    /* A field puts one or two pieces in its cell (label + value), and a field without a value is left out, so the fields
+     * of one group around it join one cell: up to every field in one cell. 8 was too few: with no sensor readings
+     * and no DRAW / PRIM yet (the bar's first second), FRAME REAL GEN RENDER UPS OUT made 12 pieces and the 10th wrote
+     * over n (2026-12-10, F4z: SIGSEGV in menu_thread the moment STATS went on; tests/statbar_test.cpp). */
     struct cell
     {
-        piece p[8];
-        float gap[8];
+        piece p[2 * MBF_COUNT];
+        float gap[2 * MBF_COUNT];
         int n;
         float w;
     };

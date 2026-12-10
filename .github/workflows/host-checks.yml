@@ -47,3 +47,6 @@ jobs:
 
       - name: Graphics settings reader host test
         run: bash native/m3b3/tests/run_gfxset_test.sh
+
+      - name: Stats bar layout host test (every mix of fields present and absent)
+        run: bash native/m3b3/tests/run_statbar_test.sh
