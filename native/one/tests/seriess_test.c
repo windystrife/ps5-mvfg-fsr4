@@ -402,9 +402,56 @@ static void test_run(void) {
 }
 #endif
 
+/* F4z2b: another patch's line against the words the piece uses (console 10/12: F4z2 refused the PS Patch System's
+ * "Weather fix", whose own words are 0xe7c7f00..07) */
+static void put_rel(uint8_t *b, uint32_t va, uint32_t at, uint32_t end, uint32_t to) {
+    const int32_t r = (int32_t)(to - (va + end));
+    memcpy(b + at, &r, 4);
+}
+static void test_words(void) {
+    const uint32_t va = 0x8f6a4b1u; /* where the Weather fix's lines sit (its piece at 0x8f6a400) */
+    uint8_t b[64];
+    /* its four references, as assembled on the console's copy (objdump of PPSA38500.xml's entry):
+     * movb $0, f00(%rip) = c6 05 rel32 00; cmp f00(%rip), %dl = 3a 15 rel32; cmpw $0, f02(%rip) = 66 83 3d rel32 00;
+     * lea f00(%rip), %r13 = 4c 8d 2d rel32 */
+    memset(b, 0x90, sizeof(b));
+    b[0] = 0xc6, b[1] = 0x05, put_rel(b, va, 2, 7, 0xe7c7f00u), b[6] = 0x00;
+    b[7] = 0x3a, b[8] = 0x15, put_rel(b, va, 9, 13, 0xe7c7f00u);
+    b[13] = 0x66, b[14] = 0x83, b[15] = 0x3d, put_rel(b, va, 16, 21, 0xe7c7f02u), b[20] = 0x00;
+    b[21] = 0x4c, b[22] = 0x8d, b[23] = 0x2d, put_rel(b, va, 24, 28, 0xe7c7f00u);
+    CHECK(!ss_words_hit(va, b, 28), "the Weather fix's own words (0xe7c7f00..07) are not the piece's");
+    {   /* what F4z2 did: the whole 0xe7c7e00..0xe7c7f3f - the movb reads as 0xe7c7eff */
+        int32_t rel;
+        memcpy(&rel, b + 2, 4);
+        CHECK((uint32_t)(va + 2 + 4 + rel) == 0xe7c7effu, "the movb's window reads as 0xe7c7eff (the false refusal)");
+    }
+    CHECK(SS_OLD_USED_END + 16u <= 0xe7c7f00u, "OLD's used range ends well below the Weather fix's words");
+    /* real uses are still caught */
+    static const uint32_t hits[] = {SS_OLD, SS_OLD + 4u, SS_OLD_USED_END - 4u, SS_SLOT_RUNS, SS_SLOT_MASK, SS_SLOT_TAB,
+                                    SS_OLD - 4u};
+    for (unsigned k = 0; k < sizeof(hits) / sizeof(hits[0]); k++) {
+        memset(b, 0x90, sizeof(b));
+        b[0] = 0x48, b[1] = 0x8b, b[2] = 0x05, put_rel(b, va, 3, 7, hits[k]); /* mov rax, [rip+x] */
+        CHECK(ss_words_hit(va, b, 7), "a pointer at %#x is caught", hits[k]);
+    }
+    static const uint32_t misses[] = {0xe7c7f00u, 0xe7c7f08u, 0xe7c7f10u, 0xe7c7f18u, 0xe7c7f40u, 0xe7c7f80u,
+                                      SS_OLD - 8u, SS_OLD_USED_END + 0x10u};
+    for (unsigned k = 0; k < sizeof(misses) / sizeof(misses[0]); k++) {
+        memset(b, 0x90, sizeof(b));
+        b[0] = 0x48, b[1] = 0x8b, b[2] = 0x05, put_rel(b, va, 3, 7, misses[k]);
+        CHECK(!ss_words_hit(va, b, 7), "a pointer at %#x is not the piece's", misses[k]);
+    }
+    memset(b, 0, sizeof(b));
+    CHECK(ss_words_hit(SS_OLD + 8u, b, 4), "a line written into OLD is caught");
+    CHECK(ss_words_hit(SS_SLOT_MASK, b, 8), "a line written into the slots is caught");
+    CHECK(!ss_words_hit(0xe7c7f00u, b, 8), "a line written at the Weather fix's words is not the piece's");
+    CHECK(!ss_words_hit(0xe7c7f10u, b, 8), "a line written at the probe's words is not the piece's");
+}
+
 int main(void) {
     test_bytes();
     test_tables();
+    test_words();
 #if defined(__x86_64__)
     test_run();
 #else

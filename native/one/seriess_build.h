@@ -153,6 +153,31 @@ static inline uint32_t ss_hook_target(const uint8_t *h) {
     return (uint32_t)((int64_t)SS_RET + r);
 }
 
+/* F4z2b: the words the piece really uses - OLD of the table's bits, and RUNS..TAB - and whether another patch's line
+ * (its bytes at eboot `va`) writes into them or points at them. A pointer is any 4 bytes read as a rel32 that ends the
+ * instruction (`va + i + 4 + rel`); an access of up to 8 bytes may start up to 7 below a word. An immediate after the
+ * rel32 makes the real target up to 4 bytes higher than that, so a neighbour's word just above OLD's range reads a little
+ * below it: F4z2 checked the whole 0xe7c7e00..0xe7c7f3f and refused the PS Patch System's "Weather fix" (its own words
+ * at 0xe7c7f00..07; `c6 05 <rel32> 00` = movb $0, 0xe7c7f00(%rip) reads as 0xe7c7eff) - console, 10/12. OLD's used range
+ * ends at 0xe7c7eb4, well below 0xe7c7f00 - 4. */
+#define SS_OLD_USED_END (SS_OLD + 4u * (uint32_t)SS_NROWS)
+static inline int ss_words_hit(uint32_t va, const uint8_t *b, uint32_t len) {
+    static const uint32_t rng[2][2] = {{SS_OLD, SS_OLD_USED_END}, {SS_WORDS_B, SS_WORDS_B + SS_WORDS_B_LEN}};
+    for (int k = 0; k < 2; k++) {
+        const uint64_t lo = rng[k][0], hi = rng[k][1];
+        if ((uint64_t)va < hi && (uint64_t)va + len > lo) /* writes into them */
+            return 1;
+        for (uint32_t i = 0; i + 4u <= len; i++) {
+            int32_t rel;
+            memcpy(&rel, b + i, 4);
+            const uint64_t to = (uint32_t)((int64_t)va + i + 4 + rel);
+            if (to + 8u > lo && to < hi)
+                return 1;
+        }
+    }
+    return 0;
+}
+
 /* the player's own choice for a row (Game graphics page / ps5-fg-game-graphics.txt): always lower-only */
 struct ss_own {
     uint8_t bit;

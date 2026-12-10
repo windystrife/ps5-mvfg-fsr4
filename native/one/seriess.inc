@@ -139,7 +139,6 @@ static uint32_t ss_table_place(pid_t pid, uintptr_t base) {
  * window 4 bytes wider below; a false hit costs a skipped feature, a missed one a corrupted value. */
 static int ss_words_taken(char *who, size_t n) {
     static struct xp_line l;
-    const uint32_t lo = SS_WORDS_A - 4u, hi = SS_WORDS_B + SS_WORDS_B_LEN; /* [lo, hi) */
     for (int k = 0; k < up_n; k++) {
         const struct up_ent *u = &up_ents[k];
         const int psp = up_is_psp_file(u->file) && !u->e.bad && u->e.psp_ver_ok &&
@@ -152,15 +151,7 @@ static int ss_words_taken(char *who, size_t n) {
         while ((r = xp_entry_line(&u->e, up_files[u->file].buf, &pos, &l, lwhy, sizeof(lwhy))) != XP_LINE_NONE) {
             if (r != XP_LINE_OK || l.addr < GP_BASE)
                 continue;
-            const uint32_t va = (uint32_t)(l.addr - GP_BASE);
-            int hit = va < SS_WORDS_B + SS_WORDS_B_LEN && va + l.len > SS_WORDS_A; /* writes into them */
-            for (uint32_t i = 0; !hit && i + 4u <= l.len; i++) {
-                int32_t rel;
-                memcpy(&rel, l.bytes + i, 4);
-                const uint32_t to = (uint32_t)((int64_t)va + i + 4 + rel);
-                hit = to >= lo && to < hi;
-            }
-            if (hit) {
+            if (ss_words_hit((uint32_t)(l.addr - GP_BASE), l.bytes, l.len)) { /* F4z2b: only the words used */
                 snprintf(who, n, "the patch \"%s\"%s", u->e.name, psp ? " (PS Patch System file)" : "");
                 return 1;
             }
@@ -239,8 +230,8 @@ static void ss_apply(pid_t pid, uintptr_t base, int model) {
     }
     char who[160];
     if (ss_words_taken(who, sizeof(who))) {
-        out("game patches: " SS_NAME ": SKIPPED: %s uses its words at %#x..%#x\n", who, SS_WORDS_A,
-            SS_WORDS_B + SS_WORDS_B_LEN - 1u);
+        out("game patches: " SS_NAME ": SKIPPED: %s uses its words at %#x..%#x or %#x..%#x\n", who, SS_OLD,
+            SS_OLD_USED_END - 1u, SS_WORDS_B, SS_WORDS_B + SS_WORDS_B_LEN - 1u);
         return;
     }
     if (rd(pid, base + g_ss_va, cur, SS_LEN) != 0)
