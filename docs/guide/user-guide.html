@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>PS5-MVFG FSR4 fork - User guide</title>
+<style>
+  @page { size: A4; margin: 16mm 15mm 16mm 15mm; }
+  :root { --mag: #ff2fd6; --vio: #965aff; --cyan: #1fb8d6; --ink: #1d1a2b; --mute: #5c5870; --line: #e4e0ef; }
+  * { box-sizing: border-box; }
+  body { font-family: "Segoe UI", "DejaVu Sans", Arial, sans-serif; color: var(--ink); font-size: 10.5pt; line-height: 1.45; margin: 0; }
+  h1 { font-size: 26pt; margin: 0 0 4pt; letter-spacing: .5pt; }
+  h2 { font-size: 15pt; margin: 18pt 0 6pt; padding-bottom: 3pt; border-bottom: 2px solid var(--mag); break-after: avoid; }
+  h3 { font-size: 11.5pt; margin: 12pt 0 4pt; color: #6b2fc0; break-after: avoid; }
+  p { margin: 4pt 0 6pt; }
+  ul, ol { margin: 4pt 0 6pt 16pt; padding: 0; }
+  li { margin: 2pt 0; }
+  code { font-family: Consolas, "DejaVu Sans Mono", monospace; font-size: 9pt; background: #f3f0fa; padding: 0 3pt; border-radius: 3pt; }
+  table { border-collapse: collapse; width: 100%; margin: 6pt 0 8pt; font-size: 9.5pt; break-inside: avoid; }
+  th, td { border: 1px solid var(--line); padding: 4pt 6pt; vertical-align: top; text-align: left; }
+  th { background: #f6f2fd; }
+  .cover { height: 250mm; display: flex; flex-direction: column; justify-content: center; break-after: page; }
+  .cover .tag { color: var(--mag); font-weight: 700; letter-spacing: 3pt; font-size: 10pt; }
+  .cover .sub { color: var(--mute); font-size: 12pt; margin-bottom: 14pt; }
+  .cover img { width: 100%; border-radius: 8pt; margin-top: 8pt; }
+  .meta { color: var(--mute); font-size: 9pt; margin-top: 10pt; }
+  .note { border-left: 4px solid var(--cyan); background: #effafd; padding: 6pt 9pt; margin: 8pt 0; break-inside: avoid; }
+  .warn { border-left: 4px solid var(--mag); background: #fff0fb; padding: 6pt 9pt; margin: 8pt 0; break-inside: avoid; }
+  figure { margin: 8pt 0; text-align: center; break-inside: avoid; }
+  figure img { max-width: 100%; border-radius: 6pt; }
+  figcaption { color: var(--mute); font-size: 8.5pt; margin-top: 3pt; }
+  .k { display: inline-block; border: 1px solid #b9b2cf; border-bottom-width: 2px; border-radius: 4pt; padding: 0 4pt; font-size: 9pt; font-weight: 600; }
+  .pb { break-before: page; }
+</style>
+</head>
+<body>
+
+<section class="cover">
+  <div class="tag">PS5-MVFG · FSR4 FORK</div>
+  <h1>User guide</h1>
+  <div class="sub">FSR4-SOLIZ upscaling and frame generation for GTA VI on PS5 and PS5 Pro</div>
+  <img src="../readme/fsr4/in-game-shot.jpg" alt="GTA VI on a base PS5 with the in-game menu open">
+  <div class="meta">Build F6g (branch <code>windy/multiframegen-ps5</code>, commit <code>801df11</code>) · 12 December 2026 ·
+    numbers measured on a base PS5, firmware 10.40, GTA VI 01.002.001</div>
+</section>
+
+<h2>1. What you need</h2>
+<ul>
+  <li>A jailbroken PS5 or PS5 Pro with an ELF loader on port 9021 (kstuff running), or a payload manager.</li>
+  <li>GTA VI at version <b>01.002.001</b>.</li>
+  <li>For the LSFG generator only: your own <code>Lossless.dll</code> from Lossless Scaling 3.2.2.0 in
+    <code>/data/ps5-lsfg/</code>. It is a paid app and is never included. MOTION, FSR3 and FSR4 do not need it.</li>
+  <li>If no logs appear in <code>/data/ps5-framegen-logs/</code> after a launch, the game cannot reach <code>/data</code> on
+    your setup: start ShadowMount+ first.</li>
+</ul>
+
+<h2>2. Install and update</h2>
+<ol>
+  <li>Download <code>ps5-fg-f4x.elf</code> from this fork's releases
+    (<code>github.com/windystrife/ps5-mvfg-fsr4/releases</code>).</li>
+  <li>Close the game. Send the <code>.elf</code> to port 9021, or add it as one entry in your payload manager. It stays in the
+    background and catches every launch until the console restarts.</li>
+  <li>Start the game and load your save. Frame generation starts once you are in the world; the banner says
+    <b>FRAME GEN ON</b>.</li>
+  <li>Open the menu (below). A new install starts on the <b>AUTO</b> preset.</li>
+</ol>
+<p><b>Updating:</b> send the new file in place of the old one (keep only one frame-gen payload entry). Settings, presets
+  and XML patches are kept.</p>
+
+<h2>3. The in-game menu</h2>
+<p>Hold <span class="k">L1</span> + <span class="k">R1</span> and click the <span class="k">touchpad</span>.
+  <span class="k">Up</span>/<span class="k">Down</span> select, <span class="k">Left</span>/<span class="k">Right</span>/<span class="k">Cross</span>
+  change, <span class="k">Circle</span> goes back. Every change is saved at once and kept for the next launch. The line at
+  the bottom of the panel explains the selected row and says whether it applies <b>at once</b> or at the <b>next launch</b>.</p>
+<figure>
+  <img src="../readme/menu-pages.png" alt="The menu's four pages" style="width:82%">
+  <figcaption>The four pages, drawn by the console's own menu code: a base PS5 with UNLOCK FG 120HZ, Frame gen ON X2,
+    FSR3 and FSR4-SOLIZ from 1080p to 1440p.</figcaption>
+</figure>
+
+<table>
+  <tr><th style="width:17%">Page</th><th>Rows</th></tr>
+  <tr><td><b>Main</b></td><td>Preset · Mode · Frame gen · Multiplier · Generator · Sharpness · Color &amp; contrast ·
+    links to Tuning, Upscaling and Game patches</td></tr>
+  <tr><td><b>Tuning</b></td><td>HUD · UI masks · Scene changes · Character guard · LSFG flow scale · LSFG in HDR · Anti-Lag · Fan ·
+    Save as preset (a generator's own rows show only while it is picked)</td></tr>
+  <tr><td><b>Upscaling</b></td><td>Upscaler · Output · Render resolution · Texture detail · Keep after restart · Graphics menu ·
+    Game graphics · Game TAA under FSR4 · Capture comparison · Capture frame gen set</td></tr>
+  <tr><td><b>Game patches</b></td><td>Launch resolution · Launch upscale · Overlay · Motion blur · Skip intro logos · Dynamic weather ·
+    Story Mode Weather Fix · Field of view · Auto-launch · Your XML patches</td></tr>
+</table>
+
+<h2 class="pb">4. Recommended setup on a base PS5</h2>
+<table>
+  <tr><th style="width:30%">Row</th><th style="width:25%">Value</th><th>Why</th></tr>
+  <tr><td>Main › Mode</td><td><code>UNLOCK 120HZ</code></td><td>Shows <code>UNLOCK FG 120HZ</code> while frame generation runs;
+    the count follows the game's own frame rate so the screen gets 120.</td></tr>
+  <tr><td>Main › Frame gen / Multiplier</td><td><code>ON</code>, <code>X2</code> or <code>X3</code></td><td>X3 / X4 hold Output at 1440P
+    (their extra frames use FSR4's 4K memory). <code>DYNAMIC (BETA)</code> picks the count itself.</td></tr>
+  <tr><td>Main › Generator</td><td><code>FSR3</code></td><td>Makes the extra frames for X3 / X4; MOTION keeps one.</td></tr>
+  <tr><td>Upscaling › Upscaler</td><td><code>FSR4-SOLIZ</code></td><td>The small network over GAME TAA: sharper leaves, wires and
+    signs than the game's TAA, about <b>2.3 ms</b> of GPU a frame (measured).</td></tr>
+  <tr><td>Upscaling › Render / Output</td><td><code>1080P</code> → <code>1440P</code></td><td>The pair FSR4-SOLIZ was trained for on a
+    base PS5.</td></tr>
+  <tr><td>Main › Sharpness</td><td><code>OFF</code></td><td>FSR4 is already sharp; comparisons were made with it off.</td></tr>
+  <tr><td>Tuning › Fan</td><td>e.g. <code>65 °C</code></td><td>FSR4 plus frame generation keeps the GPU busy; a lower
+    threshold keeps it cooler (louder). Use one fan control only.</td></tr>
+</table>
+<div class="note"><b>Applies when?</b> Upscaler and Render resolution change live. Mode, Frame gen, Multiplier and Generator
+  take effect at the <b>next launch</b>: close the game and start it again.</div>
+
+<figure>
+  <img src="../readme/fsr4/fsr4-vs-taa.jpg" alt="The game's TAA against FSR4-SOLIZ" style="width:96%">
+  <figcaption>Same still frame: the game's own TAA (1080p → 1440p) and FSR4-SOLIZ LITE.</figcaption>
+</figure>
+
+<h3>Measured on our base PS5 (12 Dec 2026, standing still, fan on)</h3>
+<table>
+  <tr><th>Setup</th><th>FSR4-SOLIZ chain</th><th>FSR3 x3 block (avg)</th><th>Copy</th></tr>
+  <tr><td>Build F6g, FSR3 x3 + FSR4-SOLIZ</td><td>2.21–2.31 ms (mean 2.26)</td><td>5.65–6.09 ms</td><td>0.19 ms</td></tr>
+  <tr><td>Build F6h, same scene type</td><td>2.25–2.35 ms (mean 2.30)</td><td>5.45–6.43 ms</td><td>0.19 ms</td></tr>
+</table>
+<p>The two builds share the FSR3 and FSR4 code; the spread is the scene. GPU times are from the payload's own timestamps.</p>
+
+<h2>5. Frame generation</h2>
+<h3>Frame gen and Multiplier</h3>
+<ul>
+  <li><b>ON / X2:</b> one generated frame after each real one. <b>X3</b> allows up to two, <b>X4</b> up to three.</li>
+  <li><b>UNLOCK FG 120HZ</b> picks the count by the game's own rate: x2 above 50 fps, x3 below 46.1, x4 below 33.3 (with X4).
+    The frame limiter follows (60 / 40 / 30 real fps).</li>
+  <li><b>Output 4K is x2 only.</b> X3 and X4 hold Output at 1440P for the session.</li>
+</ul>
+<h3>Generators</h3>
+<table>
+  <tr><th style="width:17%">Generator</th><th>What it is</th></tr>
+  <tr><td><code>MOTION</code></td><td>Built in, uses the game's motion vectors; one generated frame.</td></tr>
+  <tr><td><code>LSFG</code></td><td>Lossless Scaling's frame generation; needs your own <code>Lossless.dll</code>.</td></tr>
+  <tr><td><code>FSR3</code></td><td>AMD FSR 3.1 optical flow and interpolation (MIT); makes the extra frames for X3 / X4.</td></tr>
+  <tr><td><code>MLFG</code></td><td>Optional machine-learning x2 at 60 (30 real + 1 generated). Shown only when its owner-installed pack is
+    present and checks out; not part of any release.</td></tr>
+</table>
+
+<h2>6. Game graphics settings</h2>
+<ul>
+  <li><b>Upscaling › Graphics menu <code>ON</code></b> (next launch): adds the game's hidden <i>Graphics Settings</i> tab to its own
+    Settings menu.</li>
+  <li><b>Upscaling › Game graphics <code>ON</code></b> (next launch, base PS5): the payload's own pages - a <b>Graphics preset</b>
+    (<code>GAME</code>, <code>SERIES X</code>, <code>SERIES S</code>, <code>SERIES S LOW</code>) and a value per setting, saved in
+    <code>/data/ps5-fg-game-graphics.txt</code>. Every row only goes cheaper than the game's own value, except two rows
+    <code>SERIES X</code> raises (tinted shadows, grass distance) once memory has been checked.</li>
+  <li><b>Measuring a change:</b> create <code>/data/ps5-fg-patch-gfxprobe</code> and relaunch. Each change you make in the game's
+    Graphics tab then gets a before / after record (real fps, GPU time, draws) in
+    <code>/data/ps5-framegen-logs/ps5-gfxset.txt</code>. Stand still while changing a row and wait about 10 s.</li>
+</ul>
+
+<h2>7. Presets and the settings file</h2>
+<ul>
+  <li><code>AUTO</code>, <code>QUALITY</code> and <code>PERFORMANCE</code> are built in. Save your own from Tuning › Save as preset, or as
+    text files in <code>/data/ps5-fg-presets/</code>.</li>
+  <li><code>/data/ps5-fg/settings.txt</code> lists every switch with a few words on each; edit it over FTP if you prefer.</li>
+  <li>Your own PS Patch System XML files in <code>/data/ps5-fg-patches/</code> appear on Game patches › Your XML patches.</li>
+</ul>
+
+<h2>8. Overlay</h2>
+<p>Game patches › Overlay › <code>STATS</code> shows FRAME / REAL / GEN fps, CPU and GPU temperature and load, fan duty, render
+  size, the upscaler and the output format. With OnionHEN Mod's own bar on top, it moves to the bottom centre.</p>
+<figure><img src="../readme/stats-bar.png" alt="The stats bar" style="width:90%"></figure>
+
+<h2>9. When something goes wrong</h2>
+<table>
+  <tr><th style="width:36%">Symptom</th><th>Do this</th></tr>
+  <tr><td>No banner, no logs after launch</td><td>Start ShadowMount+ first so the game can reach <code>/data</code>; check that the payload
+    was sent before the game started.</td></tr>
+  <tr><td>A row says it applies next launch</td><td>Close the game completely and start it again.</td></tr>
+  <tr><td>MLFG is not offered</td><td>The pack is missing or failed its check: <code>ps5-worker.txt</code>, lines starting <code>F6d:</code>.</td></tr>
+  <tr><td>Game starts without frame generation</td><td>Another patch took the launch hook's room; the loader log names the entries to switch off
+    in PS Patch System.</td></tr>
+  <tr><td>Anything else</td><td>Close the game and send <code>/data/ps5-fg/report.zip</code> with your console, firmware and mode. It holds the
+    session's logs and settings, nothing else.</td></tr>
+</table>
+<div class="warn">Use one fan control at a time (this menu's Fan row <i>or</i> OnionHEN Mod's), and keep only one frame-gen
+  payload entry in your payload manager.</div>
+
+</body>
+</html>
