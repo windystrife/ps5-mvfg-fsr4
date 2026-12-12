@@ -9,6 +9,12 @@
 > payload, the motion-vector frame generation, the in-game menu (its F4 builds' footer reads "MENU BY WINDYSTRIFE" at
 > the owner's wish - the menu's design and code are Swordpdf's) and everything below, with its contributors' work.
 
+<p align="center"><img src="docs/readme/fsr4/x3-sunset-soliz.jpg" alt="GTA VI grabbed on a base PS5 at sunset: an orange and yellow pickup with a side stripe parked by a road, palm trees and big trees against a pink and orange sky, the sea behind a concrete barrier, the game's minimap bottom left. The payload's stats bar on top reads FRAME 115.6, REAL 39.2, GEN 76.4, GPU 89 %, UPS FSR4-SOLIZ 1080p to 1440p, OUT HDR 10-BIT." width="100%"></p>
+<p align="center"><img src="docs/readme/fsr4/x3-sunset-game.jpg" alt="The same spot under two minutes earlier, with the game's own upscaling: the pickup at sunset under the palms, light through the trees on the right. The stats bar reads FRAME 119.2, REAL 40.4, GEN 78.8, UPS OFF 1080p to 1440p, OUT HDR 10-BIT." width="100%"></p>
+<p align="center"><sub>GTA VI on a base PS5 at sunset with FSR3 x3 frame generation, 1080p → 1440p, HDR. Top: <b>FSR4-SOLIZ LITE</b>,
+39.2 real fps + 76.4 generated = 115.6 on screen. Bottom: the game's own upscaling, 40.4 + 78.8 = 119.2. Generated frames,
+grabbed remotely with the game's minimap and the payload's stats bar as shown.</sub></p>
+
 <p align="center">
   <a href="https://github.com/Swordpdf/ps5-mvfg/releases/latest"><img src="https://img.shields.io/github/v/release/Swordpdf/ps5-mvfg?style=flat-square&color=ff2fd6&label=release" alt="Latest release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-965aff?style=flat-square" alt="License: GPL-3.0"></a>
@@ -45,10 +51,6 @@ while it runs). Everything else ps5-mvfg has stays, and was fitted to run with i
 <p align="center"><img src="docs/readme/fsr4/f7-x3-pickup.jpg" alt="Grabbed on a base PS5 with F7: an orange and yellow pickup with a side stripe parked on a road under palm trees and a blue sky with clouds. The payload's stats bar on top reads FRAME 99.9, REAL 33.3, GEN 66.6, GPU 100 %, UPS FSR4-SOLIZ 1080p to 1440p, OUT HDR 10-BIT. The picture is a frame FSR3 generated, the second of two after a real one" width="100%"></p>
 <p align="center"><sub>F7 on a base PS5: FSR4-SOLIZ 1080p → 1440p with FSR3 x3 frame generation, 33.3 real fps + 66.6 generated
 = 99.9 on screen. A generated frame, grabbed remotely with the payload's stats bar as shown.</sub></p>
-
-<p align="center"><img src="docs/readme/fsr4/x3-sunset-soliz.jpg" alt="Grabbed on a base PS5: the same orange and yellow pickup at sunset, palm trees and big trees against a pink and orange sky, the sea behind a concrete barrier, the game's minimap bottom left. The payload's stats bar on top reads FRAME 115.6, REAL 39.2, GEN 76.4, GPU 89 %, UPS FSR4-SOLIZ 1080p to 1440p, OUT HDR 10-BIT. The picture is a frame FSR3 generated, the first of two after a real one" width="100%"></p>
-<p align="center"><sub>The same spot at sunset: FSR4-SOLIZ 1080p → 1440p with FSR3 x3, 39.2 real fps + 76.4 generated = 115.6 on
-screen. A generated frame, grabbed remotely with the game's minimap and the payload's stats bar as shown.</sub></p>
 
 <p align="center"><img src="docs/readme/fsr4/fsr4-vs-taa.jpg" alt="GTA VI on a base PS5, same still frame of a house among trees: the game's own TAA 1080p to 1440p on the left, FSR4-SOLIZ LITE 1080p to 1440p on the right, Sharpness off on both" width="100%"></p>
 
