@@ -183,17 +183,17 @@ vectors at all.
 
 ## The in-game menu
 
-<p align="center"><img src="docs/readme/menu-pages.png" alt="The in-game menu's four pages: Main, Tuning, Upscaling and Game patches" width="88%"></p>
+<p align="center"><img src="docs/readme/menu-pages.png" alt="The in-game menu's four pages in this fork's FSR4 build, drawn by the console's own menu code (native/tools/readme_pictures.py): Main with Mode UNLOCK FG 120HZ, Frame gen ON, Multiplier X2, Generator FSR3; Tuning; Upscaling with FSR4-SOLIZ from 1080p to 1440p; Game patches" width="88%"></p>
 
 Hold **L1 + R1 and click the touchpad** to open it. Up / Down select, Left / Right / Cross change, Circle goes back.
 Every change is saved at once and kept for the next launch.
 
 | Page | Rows |
 |---|---|
-| **Main** | Preset (`AUTO` / `QUALITY` / `PERFORMANCE` / yours), Mode (`40→120`, `60→120`, `30→60`, `UNLOCKED`, `OFF`), Generator, Sharpness, Color & contrast |
-| **Tuning** | HUD, UI masks, Scene changes, Character guard, LSFG flow scale, LSFG in HDR, Anti-Lag, Fan, Save as preset |
-| **Upscaling** | Upscaler, Output (1440p / 4K), Render resolution, Texture detail, Keep after restart, Graphics menu |
-| **Game patches** | Overlay, Motion blur, Skip intro logos, Dynamic weather, Story Mode Weather Fix, Field of view, Auto-launch, Your XML patches |
+| **Main** | Preset (`AUTO` / `QUALITY` / `PERFORMANCE` / yours), Mode (`40 LOCK 120HZ`, `UNLOCK 120HZ` - `UNLOCK FG 120HZ` while frame generation runs -, `30 LOCK`, `UNLOCK 60HZ`, `OFF (30)`), Frame gen, Multiplier (`DYNAMIC (BETA)` / `X2` / `X3` / `X4`), Generator (`MOTION` / `LSFG` / `FSR3`; `MLFG` in builds with it), Sharpness, Color & contrast |
+| **Tuning** | HUD, UI masks, Scene changes, Character guard, LSFG flow scale, LSFG in HDR, Anti-Lag, Fan, Save as preset (a generator's own rows show only while it is picked) |
+| **Upscaling** | Upscaler (`OFF` / `GAME TAA` / `FSR4-SOLIZ` / `FSR4`), Output (1440p / 4K), Render resolution, Texture detail, Keep after restart, Graphics menu, Game graphics, Game TAA under FSR4, Capture comparison, Capture frame gen set |
+| **Game patches** | Launch resolution, Launch upscale, Overlay, Motion blur, Skip intro logos, Dynamic weather, Story Mode Weather Fix, Field of view, Auto-launch, Your XML patches |
 
 A small banner in the top-right corner says when frame generation starts and when a resolution change is applied.
 

@@ -3,6 +3,7 @@
 picture in them - and composed on the background of the social preview (native/tools/social_preview.py).
     python3 native/tools/readme_pictures.py      (WSL / Linux: g++, PIL, numpy, DejaVu fonts)"""
 import os
+import re
 import subprocess
 
 import numpy as np
@@ -11,7 +12,8 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 OUT = os.path.join(REPO, 'docs', 'readme')
-VERSION = os.environ.get('MVFG_VERSION', 'V0.9')  # the menu's title line, without a TEST label
+VERSION = os.environ.get('MVFG_VERSION', 'V0.9')
+DEFS = os.environ.get('MD_DEFS', '-DG6_FSR4_F4=1')  # this fork's FSR4 build; MD_DEFS='' for upstream's menu  # the menu's title line, without a TEST label
 BG = '/tmp/readme-bg.png'
 FONTS = '/usr/share/fonts/truetype/dejavu/'
 BOLD = FONTS + 'DejaVuSans-Bold.ttf'
@@ -19,9 +21,11 @@ MAG, VIO, CYAN = (255, 47, 214), (150, 90, 255), (46, 230, 255)
 os.makedirs(OUT, exist_ok=True)
 
 # the items in IT_* order (native/m3b3/menu_draw.h), for the values string: one digit an item
-IT = ['PRESET', 'MODE', 'GEN', 'RCAS', 'COLOR', 'TUNING', 'PATCHES', 'HUD', 'UIMASK', 'SCENE', 'GUARD', 'FLOW',
-      'LSFGHDR', 'SAVE', 'OVERLAY', 'BLUR', 'SKIPINTRO', 'WEATHER', 'RES', 'AUTO', 'XML', 'OUTPUT', 'RENDER', 'UPSCALE',
-      'UPSCALER', 'ANTILAG', 'TAAMODE', 'ULKEEP', 'LODBIAS', 'FOV']
+# (read from the enum, so a row added to the menu cannot shift the values string)
+_MD = open(os.path.join(REPO, 'native', 'm3b3', 'menu_draw.h'), encoding='utf-8').read()
+_EN = _MD[_MD.index('\n    IT_PRESET,'):_MD.index('IT_COUNT')]
+IT = re.findall(r'^\s*IT_([A-Z0-9_]+)\s*[,=]', _EN, re.M)
+assert IT[0] == 'PRESET' and len(IT) == len(set(IT)), IT
 
 
 def values(**kw):
@@ -31,12 +35,12 @@ def values(**kw):
     return ''.join(v)
 
 
-# a player's usual state: AUTO preset, 40 -> 120, MOTION, sharpening LOW, stats overlay on, blur off, skip intro and
-# weather on, Field of view 120 %, a Pro in its TAA mode at a 720p render with texture detail AUTO, kept after restart
-STATE = dict(RCAS=1, OVERLAY=1, BLUR=1, SKIPINTRO=1, WEATHER=1, FOV=2, TAAMODE=1, UPSCALER=1, RENDER=2, LODBIAS=1,
-             ULKEEP=1)
+# a base PS5 player's usual state on this fork: UNLOCK FG 120HZ, Frame gen ON X2, FSR3, FSR4-SOLIZ from a 1080p render
+# to 1440p, stats overlay on, blur off, skip intro and weather on, Field of view 120 %, texture detail AUTO, kept
+STATE = dict(MODE=1, F4FG=1, FGMULT=1, GEN=2, OVERLAY=1, BLUR=1, SKIPINTRO=1, WEATHER=1, FOV=2, UPSCALER=2, RENDER=1,
+             LODBIAS=1, ULKEEP=1)
 # (label, page for menu_preview, selected row, extra environment)
-PAGES = [('MAIN', 0, 2, {}), ('TUNING', 1, 3, {}), ('UPSCALING', 5, 2, {'MD_PRO': '1', 'MD_PRO_TAA': '1'}),
+PAGES = [('MAIN', 0, 2, {'MD_F4FG_NOW': '1'}), ('TUNING', 1, 3, {}), ('UPSCALING', 5, 2, {}),
          ('GAME PATCHES', 2, 4, {})]
 
 # a plain dark 4K frame (the menu's glow lands on it; it is taken out again below)
@@ -68,7 +72,7 @@ def background(w, h):
 def menu_page(prefix, page, sel, env):
     subprocess.run(['python3', os.path.join(REPO, 'native', 'm3b3', 'menu_preview.py'), BG, prefix, str(sel),
                     values(**STATE), str(page)], check=True, stdout=subprocess.DEVNULL,
-                   env=dict(os.environ, MD_DEFS='-DMD_VERSION="%s"' % VERSION, **env))
+                   env=dict(os.environ, MD_DEFS='-DMD_VERSION="%s" %s' % (VERSION, DEFS), **env))
 
 
 def place_menu(canvas, crop_png, x, y, h):
