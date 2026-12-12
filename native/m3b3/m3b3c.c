@@ -622,6 +622,21 @@ dyn_done:
                 out("  using the reghook's pre-allocated module region: %#lx (%#lx bytes, need %#lx); pool %#lx (%#lx)\n",
                     (unsigned long)rs.mod_region, (unsigned long)rs.mod_region_bytes, (unsigned long)total_size,
                     (unsigned long)rs.pool_base, (unsigned long)rs.pool_bytes);
+            } else if (rs.pool_base != 0 && rs.pool_bytes != 0) {
+                /* F6e (upstream 7c0eac3, Swordpdf, V0.10 TEST 5U): the module outgrew the reghook's region (upstream TEST
+                 * 5M to 5T: 0x2020000 to 0x2040000 for its 0x2000000; an FSR4 build, ~0x2b00000, always), so the region
+                 * was left - and with it the reghook's pool, which had already taken the free run after the game's
+                 * 6236 MiB block (a Pro with a non-PSSR upscaler: no "GPU memory -1 GiB"). Upstream's flip hook then
+                 * found no room for its own pool (sf_pool_rc -111), the module heap no chunk, and module_start failed at
+                 * vkCreateDevice (6): frame generation never started (testers, Pro 13.60, GAME TAA). The pool is used
+                 * anyway (whatever SF_POOL_BYTES says, as when the region fits); only the module region is allocated
+                 * late (that worked there: sf_mod_rc 0). Never seen on a base PS5: its hook makes neither. */
+                s.pool_base = rs.pool_base;
+                s.pool_bytes = rs.pool_bytes;
+                out("  the reghook's module region is too small (%#lx bytes, need %#lx): the module region is allocated "
+                    "late; the reghook's pool %#lx (%#lx) is used\n",
+                    (unsigned long)rs.mod_region_bytes, (unsigned long)total_size, (unsigned long)rs.pool_base,
+                    (unsigned long)rs.pool_bytes);
             } else {
                 out("  no pre-allocated module region (region %#lx bytes %#lx) -> late alloc with dms %#llx\n",
                     (unsigned long)rs.mod_region, (unsigned long)rs.mod_region_bytes, (unsigned long long)rs.dms);

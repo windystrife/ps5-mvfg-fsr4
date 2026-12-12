@@ -192,7 +192,7 @@ static void gt_apply(pid_t pid, uintptr_t base) {
     }
     if (dva)
         out("game patches: Graphics settings tab: applied (code at %#x..%#x, %u labels of text at %#x..%#x, %u rows "
-            "without a title of their own named) - the game's Settings menu opens on an MVFG tab, its Graphics page, "
+            "without a title of their own named) - the game's Settings menu opens on a Graphics Settings tab, its Graphics page, "
             "before Control scheme\n", g_gt_va, g_gt_va + GT_LEN, (unsigned)GX_NTEXT, dva, dva + dlen,
             titles ? (unsigned)GX_NTITLE : 0u);
     else

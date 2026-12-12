@@ -1,14 +1,20 @@
 #version 450
 // Phase 2 Pass 10: Resolve forward-projected Optical Flow Vector Field winners from ofKeys -> ofField0 / ofField1 (60x34).
+// F5d (THIET-KE-F5D-X4.md S4): built a second time with -DFSR3_X4=1 (pass 20) for a block with three generated frames:
+// the third key slot -> ofField2 (binding 4). Without FSR3_X4 the source below is the pass as it was (the same SPIR-V).
 #extension GL_EXT_samplerless_texture_functions : require
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#ifndef FSR3_X4
+#define FSR3_X4 0
+#endif
 
 layout(push_constant) uniform PC
 {
     uint flags;
     uint level;
     uint num_levels;
-    uint dir;        // gens (1 or 2)
+    uint dir;        // gens (1 or 2; 3 in the FSR3_X4 build)
     float t;
     uint w;          // 60
     uint h;          // 34
@@ -19,6 +25,9 @@ layout(set = 0, binding = 0) uniform texture2D filtFlow;
 layout(std430, set = 0, binding = 1) readonly buffer OfKeys { uint k[]; } ofKeys;
 layout(set = 0, binding = 2, rg16f) uniform writeonly image2D ofField0;
 layout(set = 0, binding = 3, rg16f) uniform writeonly image2D ofField1;
+#if FSR3_X4
+layout(set = 0, binding = 4, rg16f) uniform writeonly image2D ofField2;
+#endif
 
 vec2 resolve_key(uint baseOff, ivec2 o, ivec2 hi)
 {
@@ -53,4 +62,8 @@ void main()
     imageStore(ofField0, o, vec4(resolve_key(0u, o, hi), 0.0, 0.0));
     if (pc.dir > 1u)
         imageStore(ofField1, o, vec4(resolve_key(n, o, hi), 0.0, 0.0));
+#if FSR3_X4
+    if (pc.dir > 2u)
+        imageStore(ofField2, o, vec4(resolve_key(2u * n, o, hi), 0.0, 0.0));
+#endif
 }

@@ -14,6 +14,11 @@ F4q (THIET-KE-F4Q 5, F4P 2.1-2.2): CreateStore(..., ring_n, out_n). ring_n 1 = t
 previous frame; MOTION reads the current one through a raw view on the game's display buffer and copies it into P at the
 block's end, so P is also a storage image), Frame(count) is always P; out_n 1 = output [0][0] only ([1][0] null).
 The defaults 3 / 2 are F4i's store.
+F5 (THIET-KE-F5-X3-FSR3.md S1): ring_n 1 with out_n 2 = the x3 store: P and two outputs BY GENERATION - [0][0] and
+[0][1] (the diet store's set is always 0), so OutputView / OutputMapped(1, 0) give the second generated frame's image
+and [1][*] stay null. With ring_n 3 the second output is set 1's, as before.
+F5d (THIET-KE-F5D-X4.md S1): ring_n 1 with out_n 3 = the x4 store: P and three outputs by generation - [0][0], [0][1],
+[0][2] (patch_lsfg_multigen.py's m_outs is [2][3], Out(2, 0) its third). out_n 3 with ring_n 3 is out_n 2.
 
 All of it goes into one VMA pool sized exactly (fsr4/fsr4_f4.inc f4fg_build): every allocation of lsfg_vk.cpp's three
 makers takes `lsfg_alloc_pool()` (the module's, null outside that build step) as its pool.
@@ -66,9 +71,11 @@ patch("lsfg_backend.cpp", [
      "\tm_device.allocator = allocator;\n"
      "\tm_device.error.clear();\n"
      "\tm_ring_n = ring_n == 1u ? 1u : 3u;\n"
-     "\tout_n = out_n == 1u ? 1u : 2u;\n"
-     "\tm_notes = m_ring_n == 1u ? \"store only, diet: the previous frame P and one output image (MOTION beside FSR4, F4q)\"\n"
-     "\t                         : \"store only: the frame ring and two output images (MOTION beside FSR4)\";\n"
+     "\tout_n = out_n == 1u ? 1u : m_ring_n == 1u && out_n >= 3u ? 3u : 2u; /* F5d: 3 on the diet store only */\n"
+     "\tm_notes = m_ring_n != 1u ? \"store only: the frame ring and two output images (MOTION beside FSR4)\"\n"
+     "\t          : out_n == 3u ? \"store only, diet x4: the previous frame P and three output images by generation (F5d)\"\n"
+     "\t          : out_n == 2u ? \"store only, diet x3: the previous frame P and two output images by generation (F5)\"\n"
+     "\t                        : \"store only, diet: the previous frame P and one output image (MOTION beside FSR4, F4q)\";\n"
      "\tconst VkExtent2D extent{width, height};\n"
      "\tfor (u32 i = 0; i < m_ring_n && m_device.Ok(); ++i)\n"
      "\t\tm_ring[i] = std::make_unique<LsfgImage>(m_device, extent, frame_format,\n"
@@ -79,13 +86,20 @@ patch("lsfg_backend.cpp", [
      "\t\tVK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT /* tiled, the display buffers' layout */;\n"
      "\tif (m_device.Ok())\n"
      "\t\tm_output = std::make_unique<LsfgImage>(m_device, extent, kOutputFormat, out_usage, true);\n"
-     "\tif (m_device.Ok() && out_n == 2u)\n"
-     "\t\tm_outs[1][0] = std::make_unique<LsfgImage>(m_device, extent, kOutputFormat, out_usage, true);\n"
+     "\t/* F5: the diet store's second output is generation 1's of set 0; F4i's ring-3 store's is set 1's */\n"
+     "\tstd::unique_ptr<LsfgImage>& second = m_ring_n == 1u ? m_outs[0][1] : m_outs[1][0];\n"
+     "\tif (m_device.Ok() && out_n >= 2u)\n"
+     "\t\tsecond = std::make_unique<LsfgImage>(m_device, extent, kOutputFormat, out_usage, true);\n"
+     "\t/* F5d: the x4 store's third output is generation 2's of set 0 (made after the second, as f4fg_size places it) */\n"
+     "\tstd::unique_ptr<LsfgImage>& third = m_outs[0][2];\n"
+     "\tif (m_device.Ok() && out_n == 3u)\n"
+     "\t\tthird = std::make_unique<LsfgImage>(m_device, extent, kOutputFormat, out_usage, true);\n"
      "\tbool ok = m_device.Ok();\n"
      "\tfor (u32 i = 0; i < m_ring_n && ok; ++i)\n"
      "\t\tok = m_ring[i] && m_ring[i]->Handle() != VK_NULL_HANDLE && m_ring[i]->Mapped() != nullptr;\n"
      "\tok = ok && m_output && m_output->Handle() != VK_NULL_HANDLE && m_output->Mapped() != nullptr &&\n"
-     "\t     (out_n == 1u || (m_outs[1][0] && m_outs[1][0]->Handle() != VK_NULL_HANDLE && m_outs[1][0]->Mapped() != nullptr));\n"
+     "\t     (out_n == 1u || (second && second->Handle() != VK_NULL_HANDLE && second->Mapped() != nullptr)) &&\n"
+     "\t     (out_n < 3u || (third && third->Handle() != VK_NULL_HANDLE && third->Mapped() != nullptr));\n"
      "\tif (!ok)\n"
      "\t{\n"
      "\t\terror = m_device.error.empty() ? std::string(\"an image of the store has no handle or mapping\") : m_device.error;\n"

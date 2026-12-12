@@ -1,0 +1,17 @@
+#version 450
+// fg_copy.comp - F6g (mvfg.inc f4q_diet_end): the F4q diet store's tail, the game's display buffer of this block (its
+// raw words under an 8_8_8_8 view, 10-bit ones too) into P, texel for texel - what mvfg.comp's pass 6 does in copy mode
+// (hud_mask bit 3), in a pipeline of its own. Pass 6 is MOTION's whole resolve (46 229 words after F6e): its registers
+// set how many waves a copy could keep in flight, and its copy cost 0.30 ms on the console before F6e, 0.51 after (the
+// F4s minute lines). /data/ps5-fg-oldcopy (live) goes back to pass 6.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(set = 0, binding = 0) uniform sampler2D src;              // the game's frame (mvfg.comp's frameB in copy mode)
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D dst; // P (mvfg.comp's outImg in copy mode)
+void main()
+{
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 s = imageSize(dst);
+    if (p.x >= s.x || p.y >= s.y)
+        return;
+    imageStore(dst, p, texelFetch(src, p, 0));
+}

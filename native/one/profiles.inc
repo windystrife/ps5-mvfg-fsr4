@@ -42,7 +42,9 @@ static const char *const FG_SETTINGS[] = {
     "patch-gpumem", "patch-skipintro", "patch-closefix", "patch-weather", "patch-fov-110", "patch-fov-120",
     "patch-fov-130", "patch-fov-140", "patch-weather-story", "patch-gfxtab", "patch-lightgfx",
     "patch-noblur-off", "patch-seriess", "patch-seriess-low", "patch-seriess-off", "patch-seriess-pro", "patch-gamegfx" /* F4z2 */,
-    "patch-seriesx", "patch-gamegfx-full" /* F4z3 */};
+    "patch-seriesx", "patch-gamegfx-full" /* F4z3 */,
+    "fan-70", "fan-65", "fan-60", "fan-55", "fan-50" /* F5f: the Fan row (fan_switch.h) */,
+    "f5-nodyn", "f5-pin3", "f5-pin4" /* F5g: the Multiplier row (m3b3/fsr4/f5_pick.h f5_pin_n) */};
 static const struct fg_profile FG_PROFILES[] = {
     /* the settings every 11.60 Pro session of the picture work ran with (2026-11-29 .. 12-01): 40 -> 120 with motion
      * vectors (the default generator: no switch), the display at 120 Hz, the game locked to 40, motion blur off (it

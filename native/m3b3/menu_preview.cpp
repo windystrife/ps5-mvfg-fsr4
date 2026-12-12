@@ -110,11 +110,14 @@ static void page_samples(const int *v, bool hdr, int out_now, int render_top)
         s.ups_greyed = getenv("MD_UPS_GREYED") != nullptr;
     }
     s.f4fg_now = getenv("MD_F4FG_NOW") != nullptr; /* F4i/F4j: MOTION runs beside FSR4 (the Mode row's FG names) */
+    s.f5_x3 = s.f4fg_now && getenv("MD_F5_X3") != nullptr; /* F5: on the x3 layout (the first slot is 40→120) */
+    /* F6g: MD_F4FG_MULT=2..4 - what the Frame gen row shows while ON (menu.inc: the status line's gens + 1) */
+    s.f4fg_mult = s.f4fg_now && getenv("MD_F4FG_MULT") ? atoi(getenv("MD_F4FG_MULT")) : 0;
     /* F4n: MD_OUT_YIELD=1..4 - Frame gen giving way to Output 4K (1 can, 2 stopping, 3 done, 4 failed: row greyed) */
     if (const char *e = getenv("MD_OUT_YIELD"))
     {
         s.out_yield = atoi(e);
-        s.f4fg_yield = s.out_yield >= 2 && v[IT_F4FG] == 1;
+        s.f4fg_yield = s.out_yield >= 2 && v[IT_F4FG] >= 1;
         if (s.out_yield == 4)
             s.out_off = true, s.out_off_help = MD_OUT_YIELD_HELP[2];
     }
@@ -195,6 +198,13 @@ int main(int argc, char **argv)
         check("mode with frame gen", i, MD_MODE_FG_HELP[i]);
     for (int i = 0; i < 4; i++)
         check("frame gen", i, MD_F4FG_HELP[i / 2][i % 2]);
+    for (int i = 0; i < 2; i++)
+        check("frame gen x3", i, MD_F5_X3_HELP[i]); /* F5 */
+    check("mode 40->120 with x3", 0, MD_F5_MODE_HELP);
+    for (int i = 0; i < 4; i++)
+        check("frame gen x4", i, MD_F5_X4_HELP[i]); /* F5d */
+    check("mode unlock with x4", 0, MD_F5_X4_UNLOCK_HELP);
+    check("output x3 / x4", 0, MD_OUT_X34_HELP);
 #if G6_FSR4_F4
     check("sharpness fsr4", 0, MD_RCAS_F4_HELP); /* F4l */
     check("sharpness greyed", 0, MD_RCAS_F4_OFF_HELP);

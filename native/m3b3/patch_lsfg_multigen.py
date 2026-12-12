@@ -46,7 +46,8 @@ patch(H, [
      "\tVkImage OutputImage() const;\n"
      "\tvoid* FrameMapped() const;  /* the game: the current frame image's CPU mapping */\n"
      "\tvoid* OutputMapped() const; /* the game: the output image's CPU mapping */\n"
-     "\t/* " + TAG + ": generation g's output (0 or 1) in output set `target` (0 or 1), and its CPU mapping */\n"
+     "\t/* " + TAG + ": generation g's output (0 or 1; 2 in the x4 store) in output set `target` (0 or 1), and its\n"
+     "\t * CPU mapping */\n"
      "\tVkImage OutputImage(u32 g, u32 target = 0) const;\n"
      "\tvoid* OutputMapped(u32 g, u32 target = 0) const;"),
     ("\tbool Record(VkCommandBuffer cmd);",
@@ -55,8 +56,9 @@ patch(H, [
      "\tbool Record(VkCommandBuffer cmd, u32 gens, u32 target = 0);"),
     ("\tstd::unique_ptr<LsfgImage> m_output;",
      "\tstd::unique_ptr<LsfgImage> m_output;\n"
-     "\t/* " + TAG + ": [set][generation]; [0][0] is m_output */\n"
-     "\tstd::unique_ptr<LsfgImage> m_outs[2][2];\n"
+     "\t/* " + TAG + ": [set][generation]; [0][0] is m_output. Generation 2 (F5d x4) only in the diet store's set 0\n"
+     "\t * (patch_lsfg_store.py); the chain's Create makes generations 0 and 1 only */\n"
+     "\tstd::unique_ptr<LsfgImage> m_outs[2][3];\n"
      "\tconst LsfgImage* Out(u32 g, u32 target) const;"),
 ])
 
@@ -85,7 +87,7 @@ patch(C, [
      "/* " + TAG + " */\n"
      "const LsfgImage* Backend::Out(u32 g, u32 target) const\n"
      "{\n"
-     "\tif (g > 1 || target > 1)\n"
+     "\tif (g > 2 || target > 1)\n"
      "\t\treturn nullptr;\n"
      "\treturn g == 0 && target == 0 ? m_output.get() : m_outs[target][g].get();\n"
      "}\n\n"

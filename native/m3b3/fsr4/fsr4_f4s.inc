@@ -6,6 +6,8 @@
  *     the worker's block - after its wait, in front of the 4K resolve, in front of the copy into P, at its end - written
  *     to one 64-byte line of the label page per block (seq % 8, label + 0x1200; FSR4's are at 0x1100..0x11FF). The
  *     worker reads a block's line 6 frames later. Without the switch below: one line a minute with MOTION's block ms.
+ *     F6g: up to three more in the line's slots 4..6 (F4S_MARK_A..C, mvfg.inc), the steps of FSR3's shown block,
+ *     one block in four - one more line a minute for each ("F4s: ... steps ms").
  *   - /data/ps5-fg-f4s-ms at launch: FSR3 is built on the worker right after Frame gen READY (before Output 4K's reset:
  *     the 4K gate waits for it), its own images and buffers placed inside the allocator's blocks held already (rung 1 of
  *     2.2: never a new block from the kernel), then measured once Frame gen has run 20 s without a stop, and again after
@@ -141,7 +143,8 @@ static bool f4s_place_before(void)
     size_t a_size = 0, a_used = 0, a_live = 0, a_peak = 0;
     unsigned long long a_allocs = 0, a_full = 0;
     lsfg_heap_arena_stats(&a_size, &a_used, &a_live, &a_peak, &a_allocs, &a_full);
-    const int npipes = FSR3_PASSES - (g_fsr3_snap_ok ? 0 : 1);
+    /* every build's passes, + F5d's FSR3_X4 ones on the x4 store (0 elsewhere: the count is F5c's there) */
+    const int npipes = FSR3_PASSES_BASE - (g_fsr3_snap_ok ? 0 : 1) + (int)g_fsr3_x4_pipes;
     f4s_log("F4s: FSR3 FG beside FSR4: field %ux%u (MOTION's level 1), %d pipelines ok%s (%llu ms), arena %zu -> %zu of %zu "
             "KiB\n",
             FSR3_MW, FSR3_MH, npipes,
@@ -324,6 +327,12 @@ static void f4s_poll(void)
 #if G6_FSR3
     if (!__atomic_load_n(&g_f4s.started, __ATOMIC_ACQUIRE))
         return;
+    if (g_f4s.build == 1)
+    {
+        /* F6e: the car bumper fix's and #145's opt-outs here too (fsr3_poll returns at once in this build) */
+        fsr3_poll_fillfix();
+        fsr3_poll_5s();
+    }
     const bool want = f4s_want();
     if (g_f4s.build != 0 || (!g_f4s.ms && !want))
     {
@@ -396,7 +405,7 @@ static bool f4s_holds_4k(void)
 /* ================================================================ the timestamps */
 #define F4S_TS_BASE 0x1200u  /* the label page (16 KiB): 0x1200.. 8 lines of 64 bytes */
 #define F4S_TS_RING 8u
-#define F4S_TS_ROOM 32u      /* the words kept free in the block for the four packets */
+#define F4S_TS_ROOM 64u      /* the words kept free in the block for the packets (F6g: up to seven, 8 words each) */
 #define F4S_WAIT_WORDS 9u    /* ps5vk_ps5_build_inline: the WAIT_REG_MEM in front of the recorded words */
 #define F4S_END_WORDS 16u    /* and its two RELEASE_MEM (PS5VK_STREAM_END_WORDS) after them */
 #define F4S_LAG 6u           /* a block's line is read this many frames after it was built */
@@ -421,6 +430,7 @@ struct f4s_blk
     int8_t gen; /* F4S_GEN_*; -1: no block with stamps */
     int8_t win; /* the measure window it counts for; -1: none */
     bool active, mid, copy, noted, called, harvested;
+    uint8_t steps; /* F6g: bit k - slot 4 + k has a stamp */
 };
 static f4s_blk g_f4s_blk[F4S_TS_RING] = {};
 /* the block being recorded */
@@ -429,16 +439,18 @@ static struct
     bool on;
     int gen;
     uint32_t *scratch; /* the slot's own buffer (the block's final words overwrite it) */
-    uint32_t at[2];    /* words recorded in front of the 4K resolve / the copy into P (0: none) */
+    uint32_t at[5];    /* words recorded in front of the 4K resolve / the copy into P / F6g: steps A..C (0: none) */
     bool active;
+    bool steps; /* F6g: this block takes the step marks (A..C): FSR3 shown, one block in four */
 } g_f4s_rec = {};
+static uint32_t g_f4s_step_n = 0;
 static uint64_t g_f4s_ts_bad = 0, g_f4s_late = 0;
 
 /* the generator's mark (mvfg.inc, fsr3.inc): how many words are recorded by now - the words the driver would give for
  * this much of the recording, less its end packets */
 static void f4s_mark(VkCommandBuffer cmd, int which, bool active)
 {
-    if (!g_f4s_rec.on || which < 0 || which > 1 || !g_f4s_rec.scratch)
+    if (!g_f4s_rec.on || which < 0 || which > 4 || !g_f4s_rec.scratch || (which >= 2 && !g_f4s_rec.steps))
         return;
     const uint32_t n = ps5vk_ps5_build_inline(cmd, g_f4s_rec.scratch, INLINE_MAX_WORDS, nullptr, 0,
                                               (uint32_t *)g_chain_marker, 0u);
@@ -456,7 +468,11 @@ static void f4s_rec_begin(uint32_t *scratch, int gen)
                    __atomic_load_n(&g_f4fg_on, __ATOMIC_ACQUIRE);
     g_f4s_rec.gen = gen;
     g_f4s_rec.scratch = scratch;
-    g_f4s_rec.at[0] = g_f4s_rec.at[1] = 0;
+    for (int k = 0; k < 5; k++)
+        g_f4s_rec.at[k] = 0;
+    /* F6g: each mark builds the block's words once more on the worker - the steps only in the shown FSR3 blocks,
+     * one in four (the minute's line still has hundreds); none in the measure's dry FSR3 windows */
+    g_f4s_rec.steps = g_f4s_rec.on && gen == F4S_GEN_FSR3_LIVE && (g_f4s_step_n++ & 3u) == 0u;
     g_f4s_rec.active = false;
 }
 static uint32_t f4s_room(void)
@@ -507,6 +523,8 @@ static struct
         uint32_t n, nsplit, ncopy;
         double sum, minv, f, r, c;
         uint64_t words;
+        double seg[8];   /* F6g: [slot] the ms from the stamp before it in the line's order to its own */
+        uint32_t nseg[8];
     } bg[2];
     uint64_t bg_t0;
 } g_f4s_ms = {};
@@ -556,6 +574,26 @@ static bool f4s_fsr3_ok(void)
 #else
     return false;
 #endif
+}
+/* F5 (THIET-KE-F5-X3-FSR3.md S4): the generated frames a real one may carry now - f5_pick.h's rule on this session's
+ * state. 2: the x3 store is up, FSR3 has its second generation's sets, the Generator row is FSR3 and the Mode row is
+ * 40->120, or (F5c) UNLOCK 120HZ, where the live switches then pick one or two by the frame rate (f5d_poll). Read by
+ * the live switches (the limiter's vblanks), the worker and the status line.
+ * F5d S6 (THIET-KE-F5D-X4.md): 3 in UNLOCK 120HZ on the x4 layout once FSR3 has its third generation's sets
+ * (g_f5_x4_ready), unless /data/ps5-fg-x3cap (g_f5_x3cap, the live switches); f5d_poll then picks one, two or three.
+ * And never more than one while FSR4's chain outputs 4K (f5_out_4k: Output 4K is x2 only - the x3 / x4 layouts leave
+ * the 4K pairs out, so this never meets them) */
+static bool f5_out_4k(void)
+{
+    const int lv = __atomic_load_n(&g_f4_live_var, __ATOMIC_ACQUIRE);
+    return lv >= 0 && lv < F4_NVAR && f4_var_tab[lv].oh == 2160u;
+}
+static uint32_t f5_gens_cap(void)
+{
+    return f5_gens_max(__atomic_load_n(&g_f4fg_on, __ATOMIC_ACQUIRE), __atomic_load_n(&g_f5_x3_ready, __ATOMIC_ACQUIRE),
+                       __atomic_load_n(&g_f5_x4_ready, __ATOMIC_ACQUIRE), f4s_want() && f4s_fsr3_ok(),
+                       g_ival[IT_MODE] == MODE_40_120, g_ival[IT_MODE] == MODE_60_120, f5_out_4k(),
+                       __atomic_load_n(&g_f5_x3cap, __ATOMIC_ACQUIRE));
 }
 /* FSR3 can record this block (g_fg_copy: the real frame written through - MOTION's path) */
 static bool f4s_fsr3_can(void)
@@ -989,6 +1027,38 @@ static void f4s_harvest(uint64_t q)
             G.c += cm;
             G.ncopy++;
         }
+        /* F6g: the steps - each stamp of the line's order (0, A, RES, B, C, COPY, end) the block has, less the one
+         * before it; none from a block whose stamps are not in that order */
+        if (b.steps)
+        {
+            static const int ORDER[7] = {0, 4, 1, 5, 6, 2, 3};
+            double seg[8] = {};
+            uint8_t got = 0;
+            uint64_t prev = a;
+            bool ok = true;
+            for (int i = 1; i < 7 && ok; i++)
+            {
+                const int k = ORDER[i];
+                const bool on = k == 3 || (k == 1 && b.mid) || (k == 2 && b.copy) || (k >= 4 && ((b.steps >> (k - 4)) & 1u));
+                if (!on)
+                    continue;
+                const uint64_t v = k == 3 ? e : t[k];
+                if (v < prev || v > e)
+                {
+                    ok = false;
+                    break;
+                }
+                seg[k] = (double)(v - prev) / 100000.0;
+                got = (uint8_t)(got | (1u << k));
+                prev = v;
+            }
+            for (int k = 0; k < 8 && ok; k++)
+                if ((got >> k) & 1u)
+                {
+                    G.seg[k] += seg[k];
+                    G.nseg[k]++;
+                }
+        }
     }
 }
 static double f4s_avg(double s, uint32_t n)
@@ -1071,11 +1141,24 @@ static void f4s_bg_line(uint64_t now)
         if (G.n == 0)
             continue;
         const uint32_t n = G.n < 2048u ? G.n : 2048u;
-        F4L("F4s: FG block ms (%s, the last %.0f s, %u active blocks): %.2f avg / %.2f min / %.2f p95 (%s %.2f, resolve "
+        F4L("F4s: FG block ms (%s, the last %.0f s, %u active blocks): %.2f avg / %.2f min / %.2f p95 (%s %.2f, %s "
             "%.2f, copy %.2f) | words avg %llu%s\n",
-            i ? "FSR3" : "MOTION", (double)TSC_NS(S.bg_t0, now) / 1e9, G.n, f4s_avg(G.sum, G.n), G.minv, f4s_p95(G.v, n),
-            i ? "field + OF" : "field", f4s_avg(G.f, G.nsplit), f4s_avg(G.r, G.nsplit), f4s_avg(G.c, G.ncopy),
+            i ? "FSR3" : "MOTION", (double)TSC_NS(S.bg_t0, now) / 1e9, G.n, f4s_avg(G.sum, G.n), G.minv,
+            f4s_p95(G.v, n), i ? "field + OF" : "field", f4s_avg(G.f, G.nsplit),
+            "resolve", f4s_avg(G.r, G.nsplit), f4s_avg(G.c, G.ncopy),
             (unsigned long long)(G.words / G.n), g_f4s_ts_bad ? " (some blocks without stamps: their words unknown)" : "");
+        /* F6g: FSR3's steps (A after group 5, B after the first 4K resolve, C after the last) - each the ms since the
+         * stamp before it */
+        if (i == 1 && (G.nseg[4] || G.nseg[5] || G.nseg[6]))
+            F4L("F4s: FSR3 steps ms (the last %.0f s, 1 block in 4): start (sharpening, MV, OF to L2, HUD) %.2f "
+                "(%u), pyramid up + OF %.2f (%u) | "
+                "resolve 1st %.2f (%u), the rest %.2f (%u), HUD mask %.2f (%u), copy %.2f (%u)\n",
+                (double)TSC_NS(S.bg_t0, now) / 1e9, f4s_avg(G.seg[4], G.nseg[4]), G.nseg[4],
+                f4s_avg(G.seg[1], G.nseg[1]), G.nseg[1], f4s_avg(G.seg[5], G.nseg[5]), G.nseg[5],
+                f4s_avg(G.seg[6], G.nseg[6]), G.nseg[6], f4s_avg(G.seg[2], G.nseg[2]), G.nseg[2],
+                f4s_avg(G.seg[3], G.nseg[3]), G.nseg[3]);
+        for (int k = 0; k < 8; k++)
+            G.seg[k] = 0.0, G.nseg[k] = 0;
         G.n = G.nsplit = G.ncopy = 0;
         G.sum = G.minv = G.f = G.r = G.c = 0.0;
         G.words = 0;
@@ -1197,18 +1280,20 @@ static uint32_t f4s_rec_end(uint32_t *buf, uint32_t n, uint64_t seq, bool shown)
         return n;
     }
     const uint32_t count = n - F4S_WAIT_WORDS - F4S_END_WORDS;
-    uint32_t pos[4] = {F4S_WAIT_WORDS, 0u, 0u, n - F4S_END_WORDS};
-    bool use[4] = {true, false, false, true};
-    for (int k = 0; k < 2; k++)
+    /* the line's slots: 0 after the wait, 1 RES, 2 COPY, 3 the end; F6g: 4..6 the steps A..C */
+    uint32_t pos[8] = {F4S_WAIT_WORDS, 0u, 0u, n - F4S_END_WORDS, 0u, 0u, 0u, 0u};
+    bool use[8] = {true, false, false, true, false, false, false, false};
+    for (int k = 0; k < 5; k++)
     {
         const uint32_t at = g_f4s_rec.at[k];
         if (at == 0u || at > count)
             continue;
         const uint32_t p = F4S_WAIT_WORDS + at;
+        const int slot = k < 2 ? 1 + k : 2 + k;
         if (p == n - F4S_END_WORDS || (buf[p] >> 30) == 3u) /* a type-3 packet starts there */
         {
-            pos[1 + k] = p;
-            use[1 + k] = true;
+            pos[slot] = p;
+            use[slot] = true;
         }
     }
     if (use[1] && use[2] && pos[1] > pos[2])
@@ -1218,10 +1303,19 @@ static uint32_t f4s_rec_end(uint32_t *buf, uint32_t n, uint64_t seq, bool shown)
     for (int i = 0; i < 8; i++)
         t[i] = 0;
     ps5vk_flush_cpu_cache((const void *)t, 64);
-    for (int k = 3; k >= 0; k--)
+    /* the packets in from the last position up (one put in moves only the words after it); at one position, the slot
+     * later in the line's order (0, A, RES, B, C, COPY, end) first, so it ends up after the others */
+    static const int RANK[8] = {0, 2, 5, 6, 1, 3, 4, 7};
+    bool put[8] = {};
+    for (;;)
     {
-        if (!use[k])
-            continue;
+        int k = -1;
+        for (int j = 0; j < 8; j++)
+            if (use[j] && !put[j] && (k < 0 || pos[j] > pos[k] || (pos[j] == pos[k] && RANK[j] > RANK[k])))
+                k = j;
+        if (k < 0)
+            break;
+        put[k] = true;
         uint32_t *const q = buf + pos[k];
         memmove(q + 8, q, (size_t)(n - pos[k]) * 4u);
         const uint64_t at = (uint64_t)(uintptr_t)f4s_ts(seq, (uint32_t)k);
@@ -1237,6 +1331,7 @@ static uint32_t f4s_rec_end(uint32_t *buf, uint32_t n, uint64_t seq, bool shown)
     b.words = n;
     b.mid = use[1];
     b.copy = use[2];
+    b.steps = (uint8_t)((use[4] ? 1u : 0u) | (use[5] ? 2u : 0u) | (use[6] ? 4u : 0u));
     b.active = use[1] && g_f4s_rec.active;
     f4s_fz_take(seq, b.gen, shown, b.active);
     /* the measure: warm-up blocks, then the window's blocks */
@@ -1270,18 +1365,45 @@ static uint32_t f4s_rec_end(uint32_t *buf, uint32_t n, uint64_t seq, bool shown)
 #if G6_FSR3
 /* FSR3's block: the diet store's head and tail around fsr3_record (one generated frame, output 0). The measure's (dry):
  * nothing for the present (gens 0) - the frame is written and not shown. The Generator row's (F4S_GEN_FSR3_LIVE): shown
- * when fsr3_record made one (false on the block that primes its history: that frame goes out real-only) */
+ * when fsr3_record made one (false on the block that primes its history: that frame goes out real-only).
+ * F5: two generated frames (outputs [0][0] at t 1/3, [0][1] at 2/3) for a live block on the x3 store - the worker hands
+ * 2 only then (f5_block_gens); checked again here, for the sets must exist.
+ * F5d (THIET-KE-F5D-X4.md S4): three (t 1/4, 2/4, 3/4, outputs [0][0..2]) for a live block on the x4 store with FSR3's
+ * third generation built (g_f5_x4_ready); asked for three without it, two as on the x3 store. The worker asks for three
+ * from S6 on: UNLOCK 120HZ on the x4 layout (f5_gens_cap, f5d_poll), the block's count from f5_block_gens - the same
+ * test as here, so the present thread shows exactly the outputs written */
 static bool f4s_fsr3_block(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, int gen)
 {
     f4q_diet_begin(seq);
-    (void)gens; /* F4: one generated frame at the most (gens is 1 here) */
-    const bool made = fsr3_record(cmd, seq, 1u, 0u);
+    uint32_t n = gens >= 2u && gen == F4S_GEN_FSR3_LIVE && __atomic_load_n(&g_f5_x3_ready, __ATOMIC_ACQUIRE) ? 2u : 1u;
+    if (n == 2u && gens == 3u && __atomic_load_n(&g_f5_x4_ready, __ATOMIC_ACQUIRE))
+        n = 3u;
+    static bool said = false, said4 = false;
+    if (n == 2u && !said)
+    {
+        said = true;
+        f4s_log("F5: live: FSR3 x3 - frame %llu is the first block with two generated frames (t 1/3 and 2/3, outputs "
+                "[0][0] and [0][1])\n",
+                (unsigned long long)seq);
+    }
+    if (n == 3u && !said4)
+    {
+        said4 = true;
+        f4s_log("F5: live: FSR3 x4 - frame %llu is the first block with three generated frames (t 1/4, 2/4 and 3/4, "
+                "outputs [0][0], [0][1] and [0][2])\n",
+                (unsigned long long)seq);
+    }
+    const bool made = fsr3_record(cmd, seq, n, 0u);
     f4q_diet_end(cmd, seq);
     return gen == F4S_GEN_FSR3_LIVE && made;
 }
 #endif
 
 #else /* !G6_FSR4_FG: no Frame gen beside FSR4 - no FG block */
+static uint32_t f5_gens_cap(void)
+{
+    return 0u;
+}
 static void f4s_mark(VkCommandBuffer, int, bool)
 {
 }

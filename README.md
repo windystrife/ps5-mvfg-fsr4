@@ -89,11 +89,14 @@ rendered by the game:
 - **Upscaling page:** FSR4-SOLIZ and FSR 4.1.2 sit in the Upscaler row; Output 1440P / 4K and Render 1440p / 1080p /
   720p change live, and the launch profiles PERF 1080P / PERF 720P start the game at that render.
 - **Frame generation:** MOTION or FSR3 runs beside FSR4, one generated frame after each real one in **UNLOCK FG 120HZ**
-  or **30→60** (FSR3 block ~1.9–2.4 ms). 40 LOCK 120HZ makes no generated frames in FSR4 builds: two do not fit beside
-  FSR4 in the base PS5's memory.
+  or **30→60** (FSR3 block ~1.9–2.4 ms). With Frame gen **ON**, 40 LOCK 120HZ makes no generated frames: two do not
+  fit beside FSR4's 4K pairs in the base PS5's memory. **ON X3** and **ON X4** make that room at Output 1440P
+  ([below](#multi-frame-generation-on-x3--on-x4)).
 - **Sharpness and Color & contrast** run as the last step of the FSR4 pass, before the game's post and tonemap, so the
   HUD keeps its colours: RCAS 0.30 ms, colour +0.05 ms on top.
-- **Capture rows** on the Upscaling page (*Capture comparison*, *render-switch test*, *frame gen set*) save the shown
+- **Game TAA under FSR4** (Upscaling page, experimental): SKIP leaves the game's own TAA out on frames FSR4 upscales
+  (about 1.4 ms of GPU). Its alpha stays old, and the TAA ghosts briefly when it runs again. Applies at once.
+- **Capture rows** on the Upscaling page (*Capture comparison*, *frame gen set*) save the shown
   pictures to `/data/ps5-fg-compare/` for comparisons like the ones on this page.
 
 Memory on a base PS5 is the hard limit: FSR4 holds one 286 MiB reservation for both models, MOTION's pool is 178 MiB, and
@@ -102,11 +105,56 @@ and that feature stays off.
 
 <p align="center"><img src="docs/readme/fsr4/menu-upscaling.jpg" alt="Grabbed on the console: the in-game menu's Upscaling page beside an orange Vapid pickup and a black 4x4 at sunset. Upscaler FSR4-SOLIZ, Output 1440P, Render resolution 1080P, Texture detail AUTO, the three capture rows; OnionHEN Mod's stats bar on top" width="88%"></p>
 
+### Multi frame generation: ON X3 / ON X4
+
+The main page's **Frame gen** row is **OFF / ON / ON X3 / ON X4**, read at the next launch. ON is x2 (one generated
+frame after each real one); **ON X3** allows up to two, **ON X4** up to three. FSR3 makes the extra frames (Generator
+FSR3); MOTION keeps one.
+
+- **Output 1440P only.** ON X3 and ON X4 hold Output at 1440P for the whole session: FSR4 leaves its 4K pairs out,
+  and that memory carries the extra generated frames. The Output row is greyed at 1440P and says so. **Output 4K is
+  x2 only:** pick Frame gen ON and restart the game for 4K with frame generation.
+- **UNLOCK FG 120HZ picks the count by the game's own frame rate**, so the screen gets all 120: x2 above 50 fps, x3
+  below 46.1, and with ON X4, x4 below 33.3 (back to x3 above 35.3). The limiter follows (60 / 40 / 30 real fps). A
+  step down that the game takes straight back (the GPU was the limit) waits 15 s before the next try, doubling up to
+  4 min. With ON X4, while the limiter is holding the game (x4 holds it at 30 fps) its own rate cannot be measured, so
+  a step down from there is a try made after 60 s at the count; one taken back waits 2 min, doubling up to 16 min.
+  **Below x4:** when x4 cannot hold 30 real fps either (its real frames 1 % or more late for ~8 s), the count falls
+  back to 30 real + 1 generated, each frame on screen 2 vblanks (an even 60), the limiter still at 30. A try back to
+  x4 comes once 30 has held there for 60 s; one that misses 30 again within 20 s waits 2 min, doubling up to 16 min.
+  A fixed X4 (Multiplier) stays x4.
+  With ON X3 / ON X4 the Mode row's first slot is **40→120**: 40 real + 2 generated, fixed.
+- **Multiplier** (main page, live): what UNLOCK FG 120HZ does with the count, with Generator FSR3. **DYNAMIC (BETA)**
+  picks it by the frame rate as above (beta: being tested for stability). **X2**, **X3** and **X4** hold it: X3 is 40 real fps + 2 generated, X4 is 30 real + 3 generated, whatever
+  the game's own rate (a game slower than that shows fewer than 120). X3 needs Frame gen ON X3 or ON X4, X4 needs ON X4;
+  without the layout X4 runs as x3 and both as x2. Picking X3 / X4 with Frame gen ON sets the Frame gen row to
+  ON X3 / ON X4 itself (the layout then comes at the next launch). With the Generator row on MOTION (picked,
+  even before the relaunch) the row reads X2, greyed: MOTION is x2 only. The generated frames are not free on the GPU (measured on a base
+  console at 1440p: about 4.3 ms for x3's two, 7.2 ms for x4's three, each real frame), so a fixed X3 can be the faster
+  choice where DYNAMIC keeps falling to x4.
+- **Memory:** FSR4's 1440p pairs take 168 MiB and the x3 pool 232 MiB; the game keeps ~148 MiB (measured). The x4 pool
+  is ~254 MiB (three outputs, three motion pyramids sharing their full-size level), so the game would keep ~126 MiB
+  (estimated from the console's own allocation sizes). Both are checked at launch against the 80 MiB the game must keep.
+- **When it does not fit:** ON X4 falls back to x3, then to x2 (Frame gen ON's layout, Output open again). The FSR4
+  log's `F5: x4 asked` / `F5: x3 asked` lines say how much was missing, and the Frame gen row's help says so in the
+  game. Without FSR3's third generated frame, the x4 layout runs x3.
+
+| Switch in `/data` | What it does |
+|---|---|
+| `ps5-fg-f4-x3` / `ps5-fg-f4-x4` | ON X3 / ON X4 (the menu writes them; each clears the other), next launch |
+| `ps5-fg-x3cap` | live: x3 at the most on the x4 layout, without a relaunch |
+| `ps5-fg-f5-pin3` / `ps5-fg-f5-pin4` | live: the Multiplier row's X3 / X4 (X2 is `ps5-fg-f5-nodyn`) |
+| `ps5-fg-f5-nodyn` / `ps5-fg-x2` | live: x2 in UNLOCK FG 120HZ, no dynamic count (`ps5-fg-x2` also sets one generated frame at 120 Hz when the session starts) |
+| `ps5-fg-f5-copyfirst-off` | live: the x4 layout's present (a block's images copied into free display buffers first, flipped after) back to one image copied and flipped at a time; `ps5-fg-f5-copyfirst` turns it on for x3. If the copier thread does not copy for 2 s, copy first turns itself off for the session (`F5d: copy first OFF for this session` in `ps5-worker.txt`) |
+
+**Status:** x3 has run on a base PS5 (December 2026). **x4 is new in this build and has not run on a console yet**; its
+numbers above are estimates. The capture rows do not take x4 blocks (four images is all they hold). The worker log
+(`ps5-worker.txt`) has a line for each dynamic change, e.g. `F5c: dynamic: x3 -> x4 (...)`, and
+`F5h: dynamic: x4 -> x2 at 30 (...)` for the fallback below x4.
+
 **Coming next:**
 
-- **Multi frame generation beside FSR4:** two or three generated frames after each real one (40 LOCK 120HZ, and a
-  new 30 → 120 mode). With Output kept at 1440P, FSR4 no longer holds its 4K pairs, which leaves room for the extra
-  generated frames; the base PS5's GPU time decides which of the two modes holds a steady 120.
+- **A fixed 30 → 120 mode** for ON X4 (30 real + 3 generated), beside the dynamic count in UNLOCK FG 120HZ.
 - **Lossless Scaling (LSFG) beside FSR4.**
 
 ### Recommended: OnionHEN Mod
@@ -143,18 +191,30 @@ Every change is saved at once and kept for the next launch.
 | Page | Rows |
 |---|---|
 | **Main** | Preset (`AUTO` / `QUALITY` / `PERFORMANCE` / yours), Mode (`40→120`, `60→120`, `30→60`, `UNLOCKED`, `OFF`), Generator, Sharpness, Color & contrast |
-| **Tuning** | HUD, UI masks, Scene changes, Character guard, LSFG flow scale, LSFG in HDR, Anti-Lag, Save as preset |
+| **Tuning** | HUD, UI masks, Scene changes, Character guard, LSFG flow scale, LSFG in HDR, Anti-Lag, Fan, Save as preset |
 | **Upscaling** | Upscaler, Output (1440p / 4K), Render resolution, Texture detail, Keep after restart, Graphics menu |
 | **Game patches** | Overlay, Motion blur, Skip intro logos, Dynamic weather, Story Mode Weather Fix, Field of view, Auto-launch, Your XML patches |
 
 A small banner in the top-right corner says when frame generation starts and when a resolution change is applied.
 
+**Fan** (Tuning, F5f, run on a console): the temperature the console's fan spins up at - `AUTO` (the console's own
+curve, 77 °C) or 70 / 65 / 60 / 55 / 50 °C. Lower is cooler and louder. The menu writes `/data/ps5-fg-fan-<C>`; the
+auto-launcher (or, without it, the payload while the game runs) writes the threshold to `/dev/icc_fan` every 2 s, as
+[OnionHEN Mod](#recommended-onionhen-mod)'s fan control does, and the console's own 77 °C once when it goes back to
+`AUTO`. Without such a switch nothing is written. Use one fan control at a time (not this and OnionHEN Mod's together).
+
 **Stats bar** (Game patches > Overlay > `STATS`): [OnionHEN Mod](#recommended-onionhen-mod)'s game monitor bar, in its
-colours and layout: FRAME / REAL / GEN fps, CPU temperature and use, GPU temperature and clock, fan duty, the render
+colours and layout: FRAME / REAL / GEN fps, CPU temperature and use, GPU temperature, clock and busy share, fan duty, the render
 size, draws and primitives a frame, the upscaler, APU power and the output format, centred at the top. It moves to the bottom centre while
 OnionHEN Mod's own bar is on at the top (read from its `config.ini`); `/data/ps5-fg-statbar-top` or `-bottom` pins it,
 and `/data/ps5-fg-statbar-old` brings back the small overlay in the top-left corner. A warm reading turns amber, a hot
 one red.
+
+The GPU's busy share (`GPU 61°C 2230MHz 63%`, FSR4 builds, F5f, not yet checked on a console) comes from the two GPU
+timestamps the module already puts in each frame and the CPU's times around them: each frame counts
+`min(span, label seen - submit) + FG block` against its whole period, over a second, so the time the GPU waits for the
+game (the frame limiter, Anti-Lag, a CPU-bound scene) is left out. It can only read high, never low, for this game's
+graphics work; other queues are not counted. No value until a second of frames has the timestamps.
 
 <p align="center"><img src="docs/readme/stats-bar.png" alt="The stats bar, drawn by the payload's own code over a game frame with sample readings: FRAME 49.5, REAL 34.6, GEN 14.9, CPU 66 °C 26 %, GPU 48 °C 2230 MHz, FAN 55 %, RENDER 1920x1080, DRAW 2572, PRIM 1.14M; second row UPS FSR4-SOLIZ 1080p to 1440p, APU 222 W, OUT SDR 8-BIT" width="100%"></p>
 
@@ -172,8 +232,8 @@ one red.
 **Install:**
 
 1. Download the latest **[release](https://github.com/Swordpdf/ps5-mvfg/releases/latest)**. Its notes say which file
-   to send. For FSR4-SOLIZ / FSR 4.1.2, take `ps5-fg-f4x.elf` from **[this fork's releases](https://github.com/windystrife/ps5-mvfg-fsr4/releases/latest)**
-   instead.
+   to send. For FSR4-SOLIZ / FSR 4.1.2 with x3 / x4 frame generation, take `ps5-fg-f7.elf` (F7) from
+   **[this fork's releases](https://github.com/windystrife/ps5-mvfg-fsr4/releases)** instead.
 2. Close the game, then send the `.elf` to port 9021. It stays in the background and catches every launch until the
    console restarts.
 3. Start the game and load your save. Frame generation starts once you are in the world, and the banner says
@@ -220,7 +280,7 @@ the payload writes is checked against the game's own bytes first and skipped if 
   switch off. If something still writes over the launch hook before the game uses it, the game's own function is put
   back and the game starts without frame generation instead of crashing (issue #2).
 - **Game graphics settings:** Upscaling > **Graphics menu** `ON` (next launch) adds the game's own hidden Graphics page
-  as the first tab, `MVFG`, of its Settings menu. With `/data/ps5-fg-patch-gfxprobe` (next launch) the payload notes
+  as the first tab, `Graphics Settings`, of its Settings menu. With `/data/ps5-fg-patch-gfxprobe` (next launch) the payload notes
   the settings as the game runs them in `/data/ps5-framegen-logs/ps5-gfxset.txt`, and each change you make there gets
   a before / after record: real fps, GPU time, draws (`/data/ps5-fg-gfxset-shots`: a screenshot after each). It only
   reads; stand still while changing a row and wait about 10 s.
@@ -249,7 +309,7 @@ the payload writes is checked against the game's own bytes first and skipped if 
 | Field of view | A 10-40 % wider third-person view; first person as shipped | ZiZc3, Kemerd |
 | Close game fix | No hang (CE-108255-1) closing the game after a save; on by default | Eizovoid |
 | Lighter shadows | Simpler shadows and fog (volumetrics): GPU time for frame generation. On by itself on a base PS5, off on a Pro; no menu row (`/data/ps5-fg-patch-lightgfx-off` leaves it out, `/data/ps5-fg-patch-lightgfx` puts it on a Pro); next launch. While it is on, the Graphics menu's sun shadow and volumetrics rows change nothing | Lilpez (LPZ Framegen), Roospi22 |
-| Graphics menu | The game's own hidden Graphics page as the first tab, `MVFG`, of its Settings menu: its video, advanced graphics and graphics settings, named. Off by default, experimental; next launch | OverkillLabs3 (the settings' names), ZiZc3 |
+| Graphics menu | The game's own hidden Graphics page as the first tab, `Graphics Settings`, of its Settings menu: its video, advanced graphics and graphics settings, named. Off by default, experimental; next launch | OverkillLabs3 (the settings' names), ZiZc3 |
 | GPU memory -1 GiB | Room for frame generation on a base PS5, or beside PSSR on a Pro (automatic) | Lilpez (the approach), artjsalina5 |
 | PSSR at 35 % | PSSR's own settings tuned for frame generation on a Pro | bsk193 |
 

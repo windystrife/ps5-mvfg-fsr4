@@ -195,14 +195,15 @@ static void f4v_stage_free(void)
 }
 
 /* ---- the present side (show(), present thread or the worker's direct_frame - never both at once) ---- */
-static void f4v_on_show(uint32_t b)
+/* layers: menu_frame_copy's layers in b (show(): the copy it just made; F5d's copy first: the copier's for b) */
+static void f4v_on_show(uint32_t b, uint32_t layers)
 {
     if (__atomic_load_n(&g_f4v.st, __ATOMIC_ACQUIRE) != F4V_ARMED || !f4v_kind_ok(g_f4v.want, g_f4v_ctx.kind))
         return;
     g_f4v.ctx = g_f4v_ctx;
     g_f4v.b = b;
     g_f4v.flip = g_vo_flips - 1u;
-    g_f4v.layers = g_menu_last_layers;
+    g_f4v.layers = layers;
     g_f4v.gw0 = g_guard_waits;
     g_f4v.gt0 = g_guard_timeouts;
     g_f4v.late0 = g_late_blocks;

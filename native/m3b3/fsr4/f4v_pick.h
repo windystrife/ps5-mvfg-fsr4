@@ -3,7 +3,9 @@
  *
  * f4v_next_buf: take_buffer's round robin over our 4 display buffers, skipping the one a screenshot has pinned
  * (pin 0..3; -1: none - then exactly the old step, b = rr, rr = rr + 1 mod 4). The pinned buffer is the one just
- * flipped, so it is never the next in line: the skip makes the ring 3 buffers until the writer lets it go.
+ * flipped, so with one image copied and flipped at a time it is never the next in line; with F5d's copy first (the
+ * round robin runs ahead of the flips, f5_pick.h f5p_take) it can be, and the skip passes over it. Either way the ring
+ * is 3 buffers until the writer lets it go.
  *
  * f4v_kind_ok: does a frame of this kind (0 real, 1 generated) answer the switch that armed the shot. */
 #pragma once

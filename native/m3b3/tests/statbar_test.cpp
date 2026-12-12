@@ -5,7 +5,8 @@
  * before rstat's first frame, so CPU / GPU / FAN / DRAW / PRIM / APU had no value. A field without a value is left out,
  * and the PERF fields around them (FRAME, REAL, GEN, RENDER, UPS, OUT) then joined one cell: 12 pieces in a cell of 8.
  * The 10th piece's width (UPS "OFF 1080p -> 1440p", 288.5 px) landed on the cell's count, and the next write went to
- * 0x318c103ac: SIGSEGV in menu_thread. This test draws the bar with every mix of fields present and absent. */
+ * 0x318c103ac: SIGSEGV in menu_thread. This test draws the bar with every mix of fields present and absent (F5f: GPU %
+ * too - three values in the GPU cell). */
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -42,7 +43,8 @@ enum
     B_UPS = 1u << 11,
     B_APU = 1u << 12,
     B_OUT = 1u << 13,
-    B_ALL = (1u << 14) - 1u
+    B_GPU_PCT = 1u << 14, /* F5f: GPU busy %, a second cont field under GPU */
+    B_ALL = (1u << 15) - 1u
 };
 
 static md_stats_view view(unsigned m, int bottom)
@@ -78,6 +80,8 @@ static md_stats_view view(unsigned m, int bottom)
         v.power_w = 131;
     if (m & B_OUT)
         v.hdr = 1;
+    if (m & B_GPU_PCT)
+        v.gpu_pct = 100; /* the widest */
     v.bottom = bottom != 0;
     return v;
 }
@@ -92,6 +96,15 @@ int main()
         const int rows = md_render_bar(g_cv, v);
         check(rows >= 1 && rows <= 3, "the console's case (no sensors, no DRAW / PRIM / APU) draws 1-3 rows", m, 1);
     }
+    /* F5f: GPU NN% alone (a cont field with no GPU label before it shows its own), and out-of-range values left out */
+    {
+        md_stats_view v = view(B_GPU_PCT, 0);
+        check(md_render_bar(g_cv, v) == 1, "GPU % alone: one row", B_GPU_PCT, 0);
+        v.gpu_pct = 101;
+        check(md_render_bar(g_cv, v) == 0, "GPU % over 100: not shown", B_GPU_PCT, 0);
+        v.gpu_pct = -1;
+        check(md_render_bar(g_cv, v) == 0, "GPU % unknown: not shown", B_GPU_PCT, 0);
+    }
     /* 2. every mix of fields, top and bottom */
     for (unsigned m = 0; m <= B_ALL; m++)
     {
@@ -102,6 +115,17 @@ int main()
         const bool any = (m & ~(unsigned)B_GEN0) != 0 || !v.fg_on;
         check(any ? rows >= 1 : rows == 0, "rows when values are there (none when there is none)", m, bottom);
         check(rows <= 3, "at most three rows (one tile row, 42 px each)", m, bottom);
+    }
+    /* F5h: GEN with x4's fallback after it ("30.0 (X2/30)"), every mix again */
+    for (unsigned m = 0; m <= B_ALL; m++)
+    {
+        const int bottom = (int)(m & 1u) ^ (int)((m >> 7) & 1u);
+        md_stats_view v = view(m, bottom);
+        v.f5h = true;
+        const int rows = md_render_bar(g_cv, v);
+        const bool any = (m & ~(unsigned)B_GEN0) != 0 || !v.fg_on;
+        check(any ? rows >= 1 : rows == 0, "F5h: rows when values are there", m, bottom);
+        check(rows <= 3, "F5h: at most three rows with GEN's (X2/30)", m, bottom);
     }
     if (g_fail)
     {

@@ -23,6 +23,10 @@
  * the NOP turns the timestamps off for the session (the label goes on as before). No wait packet, nothing written to
  * the game's memory, nothing allocated on its threads.
  *
+ * GPU BUSY % (F5f, rstat_gpu.h's header): the same frames with the CPU side's label-seen time and the first kick after
+ * the hook's return -> the stats bar's GPU NN% (rstat_busy_pct; menu.inc menu_bar_f4). Not a status-line key: OnionHEN
+ * Mod's reader of that line is not in this tree. No GPU command added for it.
+ *
  * /data/ps5-fg-norstat at the start: no kick ring, no timestamps, no walk, every key "-". /data/ps5-fsr4-nots: no
  * timestamps (gpu= gb= gfg= "-"). Logs (ps5-fsr4-f4.txt): one "rstat:" line a minute (walks, drops by reason, links,
  * words, us, chain ends, multi-CHAIN links; GPU frames, spans, the label wait's spread, flip -> kick) and the first
@@ -64,6 +68,7 @@ struct rs_shadow
     volatile uint64_t lbl_n; /* the worker's: written last */
     uint64_t t_lbl;
     uint8_t looked;
+    uint64_t t_kick; /* F5f: the first kick after the hook's return (0: none yet) - GPU BUSY's submit time */
 };
 static rs_shadow g_rs_sh[RS_GPU_FRAMES];
 static uint32_t g_rs_entry_lbl = 0; /* the flip thread's, between its entry and its return */
@@ -81,6 +86,14 @@ static void rstat_on_kick(uint64_t a)
 {
     if (!__atomic_load_n(&g_rs_on, __ATOMIC_ACQUIRE) || a == 0)
         return;
+    const uint64_t now = tsc();
+    {
+        /* F5f: GPU BUSY - the first kick after flip n's hook returned (rstat_gpu.h rs_submit_tsc checks it) */
+        const uint64_t fsq = __atomic_load_n(&g_flip_seq, __ATOMIC_ACQUIRE);
+        rs_shadow *const sh = &g_rs_sh[fsq % RS_GPU_FRAMES];
+        if (__atomic_load_n(&sh->n, __ATOMIC_ACQUIRE) == fsq && sh->t_kick == 0)
+            sh->t_kick = now;
+    }
     const dcbp_submit_desc *const s = (const dcbp_submit_desc *)(uintptr_t)a;
     const uint64_t wp = (uint64_t)(uintptr_t)s->words;
     const uint32_t wn = s->word_count;
@@ -92,7 +105,6 @@ static void rstat_on_kick(uint64_t a)
         g_rs_kicks_big++;
         return;
     }
-    const uint64_t now = tsc();
     const uint64_t fr = g_rs_flip_ret_tsc;
     if (fr != 0 && now > fr)
     {
@@ -187,6 +199,7 @@ static inline void rstat_flip_done(uint64_t n, bool e_ok, bool x_ok)
     s->limited = g_limited != g_rs_entry_limited;
     s->e_ok = e_ok;
     s->x_ok = x_ok;
+    s->t_kick = 0; /* F5f: rstat_on_kick sets it */
     __atomic_store_n(&s->n, n, __ATOMIC_RELEASE);
     __atomic_store_n(&g_rs_flip_ret_tsc, now, __ATOMIC_RELEASE);
 }
@@ -263,7 +276,16 @@ struct rs_state
     uint32_t m_frames, m_e, m_x, m_spans, m_bad, m_long, m_wait[5], m_bound, m_cls;
     uint32_t last_gpu, last_gfg, last_gb;
     bool last_gpu_ok, last_gfg_ok, last_gb_ok;
+    /* F5f: GPU BUSY */
+    uint32_t last_busy, m_busy_n, m_kick_used;
+    bool last_busy_ok;
 };
+/* F5f: the stats bar's GPU NN% (the status thread writes it once a second; -1: not known) */
+static volatile int g_rs_busy_pct = -1;
+static int rstat_busy_pct(void)
+{
+    return __atomic_load_n(&g_rs_busy_pct, __ATOMIC_ACQUIRE);
+}
 static rs_state g_rs;
 
 static void rstat_start(void)
@@ -491,6 +513,11 @@ static void rs_gpu_tick(void)
             {
                 r.have_wait = 1;
                 r.wait_ns = TSC_NS(t_ret, s->t_lbl);
+                /* F5f: GPU BUSY's latency - label seen minus the frame's submit (rstat_gpu.h) */
+                const uint64_t t_sub = rs_submit_tsc(t_ret, s->t_kick, s->t_lbl);
+                r.have_lat = 1;
+                r.lat_ns = TSC_NS(t_sub, s->t_lbl);
+                S.m_kick_used += t_sub != t_ret;
             }
         }
         r.e = r.has_e ? *rs_ts(n, 0) : 0u;
@@ -526,6 +553,9 @@ static void rs_gpu_tick(void)
     S.last_gpu = o.gpu_x100;
     S.last_gfg = o.gfg_x100;
     S.last_gb = o.gb_pct;
+    S.last_busy_ok = o.busy_ok;
+    S.last_busy = o.busy_pct;
+    S.m_busy_n += o.n_busy;
 }
 
 static void rs_minute_log(uint64_t now_t)
@@ -550,7 +580,8 @@ static void rs_minute_log(uint64_t now_t)
         "(not readable %llu), uconfig tables %llu (not readable %llu) | kicks seen %llu (not kept: %llu too big or "
         "empty) | GPU: frames %u (E in %u, X in %u, refused %llu, no room %llu%s), spans %u (out of order %u, over 200 "
         "ms %u), gpu %s gfg %s ms, GPU-bound %u of %u | label after the hook's return, frames that waited: <1 ms %u, "
-        "1-2 %u, 2-4 %u, 4-8 %u, >=8 %u | hook return -> next kick avg %llu us max %llu us (%llu)\n",
+        "1-2 %u, 2-4 %u, 4-8 %u, >=8 %u | hook return -> next kick avg %llu us max %llu us (%llu) | GPU busy %s %% "
+        "(the last second; frames with a latency %u, of them with a kick time %u)\n",
         S.m_walks, S.m_age_n, (unsigned long long)S.m_kicks_walked, (unsigned long long)(S.m_age_sum / an),
         (unsigned long long)(S.m_age_sum * 10u / an % 10u), S.m_kept, S.m_drop[RS_DROP_KICK], S.m_drop[RS_DROP_SHORT],
         S.m_drop[RS_DROP_BUDGET], S.m_drop[RS_DROP_TRUNC], S.m_drop[RS_DROP_UNREADABLE], S.m_drop[RS_DROP_RACED],
@@ -602,10 +633,20 @@ static void rs_minute_log(uint64_t now_t)
         }(),
         S.m_bound, S.m_cls, S.m_wait[0], S.m_wait[1], S.m_wait[2], S.m_wait[3], S.m_wait[4],
         (unsigned long long)(fk_n ? g_rs_fk_sum_ns / fk_n / 1000ull : 0ull), (unsigned long long)(g_rs_fk_max_ns / 1000ull),
-        (unsigned long long)fk_n);
+        (unsigned long long)fk_n,
+        [&] {
+            static char g[8];
+            if (S.last_busy_ok)
+                snprintf(g, sizeof(g), "%u", S.last_busy);
+            else
+                snprintf(g, sizeof(g), "-");
+            return (const char *)g;
+        }(),
+        S.m_busy_n, S.m_kick_used);
     const uint64_t t0 = now_t;
     memset(&S.m_walks, 0, (size_t)((uint8_t *)&S.m_links_max - (uint8_t *)&S.m_walks) + sizeof(S.m_links_max));
     S.m_frames = S.m_e = S.m_x = S.m_spans = S.m_bad = S.m_long = S.m_bound = S.m_cls = 0;
+    S.m_busy_n = S.m_kick_used = 0;
     memset(S.m_wait, 0, sizeof(S.m_wait));
     g_rs_fk_sum_ns = g_rs_fk_max_ns = g_rs_fk_n = 0;
     S.m_t0 = t0;
@@ -617,6 +658,7 @@ static void rstat_tick(char *out, size_t cap)
     rs_keys K = {};
     if (!__atomic_load_n(&g_rs_on, __ATOMIC_ACQUIRE))
     {
+        __atomic_store_n(&g_rs_busy_pct, -1, __ATOMIC_RELEASE);
         rs_format_keys(out, cap, &K);
         return;
     }
@@ -676,6 +718,8 @@ static void rstat_tick(char *out, size_t cap)
     K.gfg_x100 = S.last_gfg;
     K.gb_ok = S.last_gb_ok;
     K.gb_pct = S.last_gb;
+    /* F5f: the stats bar's GPU NN% only (the status line's keys stay as they are: OnionHEN Mod's reader) */
+    __atomic_store_n(&g_rs_busy_pct, S.last_busy_ok ? (int)S.last_busy : -1, __ATOMIC_RELEASE);
     rs_format_keys(out, cap, &K);
     rs_minute_log(now_t);
 }

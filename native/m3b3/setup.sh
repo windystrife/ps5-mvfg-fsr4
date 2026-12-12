@@ -150,6 +150,7 @@ if [ "${G6_FSR4_F4:-0}" = 1 ]; then
   cp "$M3/fsr4/fsr4_rstat.inc" /tmp/fsr4_rstat.inc  # the OnionHEN overlay's DRAWS / GPU TIME, after fsr4_f4s.inc
   cp "$M3/fsr4/fsr4_f4v.inc" /tmp/fsr4_f4v.inc  # F4v: the remote screenshot (the display buffer just flipped), after fsr4_rstat.inc
   cp "$M3/fsr4/f4v_pick.h" /tmp/f4v_pick.h  # ... take_buffer's skip of the pinned buffer (host-tested)
+  cp "$M3/fsr4/f5_pick.h" /tmp/f5_pick.h  # F5: Frame gen's memory tier beside FSR4, the generated frames a block carries (host-tested)
   cp "$M3/gfxset.inc" /tmp/gfxset.inc  # F4z: the game's graphics settings (the payload's probe) + A/B records, after fsr4_f4v.inc
   cp "$M3/gfxset_rows.h" /tmp/gfxset_rows.h  # ... its 108 rows (native/tools/gen_gfxset.py)
   cp "$M3/fsr4/rstat_pm4.h" /tmp/rstat_pm4.h  # ... the frame's chain walk (host-tested)
@@ -198,6 +199,7 @@ cp "$NATIVE/one/seriess_build.h" /tmp/seriess_build.h
 cp "$NATIVE/one/seriess_rows.h" /tmp/seriess_rows.h   # native/tools/gen_seriess.py
 cp "$NATIVE/one/gamegfx_file.h" /tmp/gamegfx_file.h
 cp "$NATIVE/one/ssk_build.h" /tmp/ssk_build.h   # F4z3: the Series X key test's word (gfxset.inc reads KEYHIT)
+cp "$NATIVE/one/fan_switch.h" /tmp/fan_switch.h   # F5f: the Fan row's values and switches (menu_draw.h; shared with sensors.inc)
 # mvfg_spv.h must be compiled from the mvfg.comp in the tree (2b0249f changed the shader without regenerating it, so
 # its builds kept running the older resolve): refuse a stale header instead of building with it
 mvfg_want=$(tr -d '\r' < "$M3/mvfg.comp" | (sha256sum 2>/dev/null || shasum -a 256) | cut -c1-16)
@@ -234,6 +236,15 @@ fi
 cp "$M3/padhook.inc" /tmp/padhook.inc     # remote camera control for unattended testing (final-1160)
 cp "$M3/antilag.inc" /tmp/antilag.inc     # Anti-Lag 2 / Reflex-style pre-input pacer (/data/ps5-fg-antilag)
 cp "$M3/$mvfg_hdr" /tmp/mvfg_spv.h       # its passes (gen_mvfg_spv_h.sh from mvfg.comp; F4i: the 1920x1080 ring's)
+# F6g: the copy into P in its own pipeline (fg_copy.comp -> fg_copy_spv.h, mvfg.inc f4q_copy_build): refused stale, as
+# the other headers
+fgc_want=$(tr -d '\r' < "$M3/fg_copy.comp" | (sha256sum 2>/dev/null || shasum -a 256) | cut -c1-16)
+fgc_have=$(sed -n 's/^#define FG_COPY_SRC_HASH "\([0-9a-f]*\)".*/\1/p' "$M3/fg_copy_spv.h")
+if [ "$fgc_have" != "$fgc_want" ]; then
+  echo "FAIL: fg_copy_spv.h is stale (built from fg_copy.comp ${fgc_have:-unknown}, the tree has $fgc_want): run native/m3b3/gen_fg_copy_spv_h.sh" >&2
+  exit 1
+fi
+cp "$M3/fg_copy_spv.h" /tmp/fg_copy_spv.h
 cp "$M3/mvview.inc" /tmp/mvview.inc       # the motion-vector view (included only with G6_MVVIEW=1)
 cp "$M3/upscale_live.inc" /tmp/upscale_live.inc # the live render resolution (included by mvview.inc)
 cp "$M3/lod_bias.inc" /tmp/lod_bias.inc # the texture LOD bias (included by mvview.inc)

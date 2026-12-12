@@ -247,7 +247,7 @@ Almost every visible defect sits in three places.
    with the world. The vignette shows as a lighter rectangle in the bottom corners, the edge band's content coming
    from further in, where the red is weaker. Subtitles show up two or three times.
 
-### 10.3 What was tried (all behind `/data/ps5-fg-fsr3-fillfix`, `fi_resolve.comp` bit 18 `fill_fix()`)
+### 10.3 What was tried (`fi_resolve.comp` bit 18 `fill_fix()`: on by default since F6e - upstream V0.10 TEST 3 -, `/data/ps5-fg-fsr3-nofillfix` turns it off live, on both stores; it was `/data/ps5-fg-fsr3-fillfix`, off by default, before)
 
 | Build | Change | Result on the console |
 |---|---|---|
@@ -283,3 +283,22 @@ and two fixes made things worse on the console. Hence the replay.
 
 Workflow and details are in [`native/tools/replay/README.md`](../native/tools/replay/README.md). Build a library of
 scenes once, then iterate on `fi_resolve.comp` against all of them and only send clean builds to the console.
+
+### 10.5 Upstream's later resolve work (F6e, ported from Swordpdf/ps5-mvfg)
+
+Each part is on by default; its switch turns it off live, on both stores (the diet store polls them in `f4s_poll`).
+
+| `fi_resolve.comp` bit | What (upstream commit) | Switch |
+|---|---|---|
+| 18 | #182 fill_fix, the car bumper fix (91036c2) | `/data/ps5-fg-fsr3-nofillfix` |
+| 21 | the shadow's edge: the warped sample nearer the same place's brightness (TEST 5H / 5J, ed16e10 / 86b8991) | `/data/ps5-fg-noshadowedge` (MOTION too) |
+| 22 / 23 | the exit band at speed carried past the edge with B's own gradient (TEST 5O3, e072fcc) / its debug tint | `/data/ps5-fg-noexitfix` / `/data/ps5-fg-exitdebug` (MOTION too) |
+| 24 / 25 / 26 | B's 4 px edge tolerance / the band's seam feather + brightness match / the match alone (TEST 5R, c8398e4) | `/data/ps5-fg-noedgetol` / `-noseamfeather` / `-nobandgain` (MOTION too) |
+| 27 | MOTION's shadow hold (r17 / r18) in this resolve (PR #145 via 02a1aaf) | `/data/ps5-fg-fsr3-noshadowhold` |
+| 28 | the blend re-lit around the car, in a car only (PR #145) | `/data/ps5-fg-fsr3-nocarrelight` |
+| 29 | the road behind the car at speed, the one-warp bands re-lit (PR #145) | `/data/ps5-fg-fsr3-nocarroad` |
+
+Not ported: #145's HUD panel rules (upstream bit 30 `hud_panels()`, the stats panel's grid in tag 227), opt-in upstream
+since TEST 5U. The SW HDR resolve (pass 16) is built the first time a block needs it, as upstream does; if that build
+fails the SW HDR mode shows no FSR3 frames, and a block whose sharpened pictures would need it reads the unsharpened
+ones through the HW views instead.

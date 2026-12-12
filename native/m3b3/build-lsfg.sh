@@ -9,6 +9,7 @@ HERE_ORBIS=${HERE_ORBIS:-$HOME/ps2wt/leave192/ps5/coreorbis}
 CC="$NAT/tooling/prospero-clang18"
 LLD=${LLD:-ld.lld-18}
 OBJCOPY=${OBJCOPY:-llvm-objcopy-18}
+AR=${AR:-llvm-ar-18}
 TOOL=${TOOL:-/tmp/g6mod/ps5-native-tool}
 # the driver archives: the owner's locally built drv-203 if present, else the repo's vendored copy (driver/prebuilt).
 # Override VK to point at your own build. (BUILD.md)
@@ -60,6 +61,13 @@ cp "$VK/lib/libpsbc_driver.ps5.a" "$O/driver/libpsbc_driver.ps5.a"
 for a in "$O/driver/libps5vk.ps5.a" "$O/driver/libpsbc_driver.ps5.a"; do
   "$OBJCOPY" --redefine-sym open=ps5fg_log_open --redefine-sym fopen=ps5fg_log_fopen "$a"
 done
+# F6e (upstream 7c0eac3, Swordpdf, V0.10 TEST 5U): Mesa's format unit-test table (util_format_test_cases, 2.9 MiB of
+# read-only data in u_format_tests): nothing in the module uses it, but the whole-archive link below pulls it in. Out of
+# the copy. An archive without it is left as it is.
+if "$AR" t "$O/driver/libpsbc_driver.ps5.a" | grep -x 'u_format_tests.ps5.o' > /dev/null; then
+  "$AR" d "$O/driver/libpsbc_driver.ps5.a" u_format_tests.ps5.o
+  echo "driver: Mesa's format unit-test table left out (u_format_tests.ps5.o)"
+fi
 # FSR4 F1c: the wave-ID fix (fsr4/fsr4_wavefix.inc, fsr4_code_flush). In ps5vk_compute.o alone, the flush that follows the
 # copy of a compute pipeline's machine code into its mapping becomes the module's fsr4_code_flush, which patches
 # the compiler's TG_SIZE wave-ID field (bits 20-24 -> 6-11) first and then flushes. Every build (lsfg_test.cpp
@@ -105,3 +113,33 @@ echo "=== native link ==="
 
 echo "=== built $O/mod-native.elf ==="
 ls -la "$O/mod-native.elf"
+# F6e (upstream 7c0eac3): the module and the region the launch hook reserves for it (m2r/reg_shared.h MOD_REGION_BYTES,
+# 32 MiB). On a console where the game takes its full 6236 MiB block (a Pro with GAME TAA or PSSR off, with the 11.40
+# shim) the hook makes that region and a 1 GiB pool; a module that does not fit leaves the region and is allocated late
+# (upstream TEST 5M to 5T, 0x2020000 to 0x2040000: frame generation never started there - m3b3c.c now keeps the hook's
+# pool in that case). The span the loader computes (m3b3c.c total_size): from the lowest PT_LOAD to the end of the
+# highest, rounded up to 16 KiB. A build past the region fails, except: ALLOW_BIG_MODULE=1, or an FSR4 build
+# (G6_FSR4_F4=1, or the older G6_FSR4_F1=1 of toolchain/fsr4/build-f1-wsl.sh) - its chains' weights alone are ~24 MiB, it has never fit (F6d: 0x2b1c000; the console's loader logs
+# total_size 0x2b04000 at F6b) and always loads late; on a base PS5 the hook makes no region at all ("region 0 bytes 0").
+python3 - "$O/mod-native.elf" <<'PYEOF'
+import os, struct, sys
+d = open(sys.argv[1], "rb").read()
+phoff, = struct.unpack_from("<Q", d, 0x20)
+phentsize, phnum = struct.unpack_from("<HH", d, 0x36)
+lo, hi = None, 0
+for k in range(phnum):
+    t, _, _, va, _, _, msz, _ = struct.unpack_from("<IIQQQQQQ", d, phoff + k * phentsize)
+    if t == 1:
+        lo = va if lo is None else min(lo, va)
+        hi = max(hi, va + msz)
+span = (hi - lo + 0x3fff) & ~0x3fff
+cap = 0x2000000
+if span <= cap:
+    print("module span %#x of the %#x region (%d KiB to spare)" % (span, cap, (cap - span) // 1024))
+elif os.environ.get("ALLOW_BIG_MODULE") == "1" or "1" in (os.environ.get("G6_FSR4_F4"), os.environ.get("G6_FSR4_F1")):
+    print("module span %#x: %d KiB past the %#x region - loaded late (%s)" % (span, (span - cap) // 1024, cap,
+          "ALLOW_BIG_MODULE=1" if os.environ.get("ALLOW_BIG_MODULE") == "1" else "FSR4 build"))
+else:
+    sys.exit("FAIL: module span %#x is past its 32 MiB region: on a Pro without PSSR frame generation would not start "
+             "(ALLOW_BIG_MODULE=1 builds it anyway)" % span)
+PYEOF

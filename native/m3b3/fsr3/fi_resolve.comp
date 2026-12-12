@@ -35,7 +35,10 @@ layout(push_constant) uniform PC
     uint flags;      // bit 0 = SW 2:10:10:10, bit 1 = copy, bit 2 = hud_mask, bit 3 = cut/stale,
                      // bit 4 = first, bit 5 = hud_extra, bit 6 = hud_always, bit 7 = is_10bit_display,
                      // bit 8 = disable OF fusion (live A/B), bit 12 = the exact UI masks, bit 13 = their debug tint,
-                     // bit 14 = UI motion (mvfg.comp PASS 12 ran this block: its tiles and lists are in Masks)
+                     // bit 14 = UI motion (mvfg.comp PASS 12 ran this block: its tiles and lists are in Masks); exit band: bit 21 =
+                     // shadow_edge(), 22 = no carry, 23 = its tint, 24 = no edge tolerance for B, 25 = no seam feather /
+                     // brightness match, 26 = no brightness match alone (TEST 5R); TEST 5S (PR #145): bit 27 =
+                     // shadow_hold(), 28 = car_relight(), 29 = car_road() (30, #145's hud_panels(), is not ported: F6e)
     uint level;
     uint num_levels;
     uint dir;        // generation index (0 or 1)
@@ -142,6 +145,43 @@ vec4 encode_px(vec3 c, float a)
 vec4 fetch_col(sampler2D s, ivec2 p, ivec2 hi)
 {
     return decode_px(texelFetch(s, clamp(p, ivec2(0), hi), 0));
+}
+
+/* TEST 5S (from Aznracer's PR #145; car_road() / car_relight() below): the car's own shadow on the road with one warp -
+ * that warp's road (it moves with the road's motion) at the real frames' brightness here (the shadow stays where the
+ * car is). Instead of the real frames here, whose road stood still inside the shadow: a road joint torn at its edge, the
+ * shadow "pulling away". lit_still: how screen-still the lighting at o is - the two real frames' local brightness (o
+ * and 4 points 10 px away) the same: the player's car's own shadow, which stays put on the screen while the road under
+ * it moves. 1 = still, 0 = it moves (tree shadows on the road, texture at speed). */
+float lit_still(ivec2 o, ivec2 hiPx)
+{
+    float la = 0.0, lb = 0.0;
+    for (int k = 0; k < 5; k++)
+    {
+        ivec2 d = ivec2(k == 1 ? 10 : (k == 2 ? -10 : 0), k == 3 ? 10 : (k == 4 ? -10 : 0));
+        ivec2 q = clamp(o + d, ivec2(0), hiPx);
+        la += dot(fetch_col(frameA, q, hiPx).rgb, vec3(0.299, 0.587, 0.114));
+        lb += dot(fetch_col(frameB, q, hiPx).rgb, vec3(0.299, 0.587, 0.114));
+    }
+    return 1.0 - smoothstep(0.06, 0.14, abs(la - lb) / (max(la, lb) + 40.0));
+}
+
+/* base re-lit to the real frames' brightness around o: 9 points (o, 4 at 6 px, 4 diagonal at 4 px - with 4 the ratio
+ * from moving road texture shimmered under the car's rear), ratio clamped to 0.25..3 (a dark car's shadow on sunlit
+ * asphalt needs the low end) */
+vec3 shade_mix(vec3 base, ivec2 o, vec3 u0, float t, float wB, vec2 qA, vec2 qB, vec2 invFsz, ivec2 hiPx)
+{
+    float lu = dot(u0, vec3(0.299, 0.587, 0.114)), lw = dot(base, vec3(0.299, 0.587, 0.114));
+    for (int k = 0; k < 8; k++)
+    {
+        vec2 d = k < 4 ? vec2(k == 0 ? 6.0 : (k == 1 ? -6.0 : 0.0), k == 2 ? 6.0 : (k == 3 ? -6.0 : 0.0))
+                       : vec2((k & 1) == 0 ? 4.0 : -4.0, k < 6 ? 4.0 : -4.0);
+        ivec2 q = clamp(o + ivec2(d), ivec2(0), hiPx);
+        lu += dot(mix(fetch_col(frameA, q, hiPx).rgb, fetch_col(frameB, q, hiPx).rgb, t), vec3(0.299, 0.587, 0.114));
+        lw += dot(mix(sample_col(frameA, qA + d, invFsz, hiPx).rgb, sample_col(frameB, qB + d, invFsz, hiPx).rgb, wB),
+                  vec3(0.299, 0.587, 0.114));
+    }
+    return base * clamp((lu + 10.0) / (lw + 10.0), 0.25, 3.0);
 }
 
 // 2D-structured static UI detector for 10-bit HDR: requires BOTH horizontal AND vertical static contrast
@@ -343,6 +383,36 @@ bool shadow_move() { return FSR3_SHADOW_MOVE != 0 && (pc.flags & 131072u) != 0u;
  *    resort branch does not take it back). B: its vector is the one scattered here, so tight; A: the frame before's
  *    motion, so looser. */
 bool fill_fix() { return (pc.flags & 262144u) != 0u; }
+/* V0.10 TEST 5H / 5J, bit 21 (fsr3.inc; /data/ps5-fg-noshadowedge turns it off): the shadow's edge */
+bool shadow_edge() { return (pc.flags & 2097152u) != 0u; }
+/* TEST 5S, from Aznracer's PR #145 (his bits 24 / 25 moved: 5R's exit band has 24..26). Each turned off live by its
+ * switch /data/ps5-fg-<name> (fsr3.inc):
+ *  bit 27 shadow_hold() (fsr3-noshadowhold): MOTION's shadow hold (mvfg.comp r17 / r18) in this resolve;
+ *  bit 28 car_relight() (fsr3-nocarrelight): the re-light of the blend in the box around the car - in a car only;
+ *  bit 29 car_road() (fsr3-nocarroad): the road behind the car at speed (holes with both frames' own motion, B allowed
+ *         there, B's samples on the car thrown out) and the one-warp bands re-lit (shade_mix) - never 5R's exit band.
+ * (#145's bit 30, hud_panels() - the phone / stats panels, the compass bar, box sources - is not ported: F6e) */
+bool shadow_hold() { return (pc.flags & 134217728u) != 0u; }
+bool car_relight() { return (pc.flags & 268435456u) != 0u; }
+bool car_road() { return (pc.flags & 536870912u) != 0u; }
+/* the player is in a car (owner, PR #145: the re-light is better driving, worse walking - on foot it re-lit the ground
+ * around the player, a box of delayed ground): a wide object that stays put on the screen in the lower middle - the
+ * chase camera's car - where a walking character covers a point or two of the row and the ground around it moves.
+ * Seven points from 35 % to 65 % of the width, at 62 % and 72 % of the height; five still ones in either row. The same
+ * 14 texels for every pixel (cached), read only where the re-light would apply. */
+bool in_car(ivec2 hiM)
+{
+    int n62 = 0, n72 = 0;
+    for (int j = 0; j < 7; ++j)
+    {
+        float x = float(pc.w) * (0.35 + 0.05 * float(j));
+        vec4 g1 = texelFetch(gameMvField, to_m720(vec2(x, float(pc.h) * 0.62), hiM), 0);
+        vec4 g2 = texelFetch(gameMvField, to_m720(vec2(x, float(pc.h) * 0.72), hiM), 0);
+        n62 += (g1.w > 1.5 && dot(g1.xy, g1.xy) < 16.0) ? 1 : 0;
+        n72 += (g2.w > 1.5 && dot(g2.xy, g2.xy) < 16.0) ? 1 : 0;
+    }
+    return n62 >= 5 || n72 >= 5;
+}
 /* the snap-to-a-real-frame motion cap. 600 px was a guard from before the vectors were known to be exact; at speed the
  * near road moves more, so it snapped two bottom wedges to the unwarped B frame, hard-edged against the warped screen-exit
  * band below them (capture fgcap-g2, 2026-12-03: the seam at row 1932). With fill_fix(): 1600 px (a cut is far beyond). */
@@ -380,6 +450,7 @@ bool same_surface_z(float zA0, float zB0, float zP)
  * 10 red      neither: B               11 dark red neither: A
  * 12 violet   neither: held (unwarped) 13 sky blue HUD (nearer real frame)
  * 14 cream    shadow on moving ground: ground warped, shadow kept (bit 17, in place of 3 / 7 / 9 / 12)
+ * 15 lime     the shadow's edge: the warped sample nearer the same place's brightness (bit 21, TEST 5J)
  * Holes (no forward-projected texel reached o) are striped darker. */
 bool dbg_on() { return (pc.flags & 2048u) != 0u; }
 /* branches, not a constant array: a dynamically indexed local array stays an OpVariable Function after spirv-opt,
@@ -400,6 +471,7 @@ vec3 dbg_col(int b)
     if (b == 11) return vec3(128.0, 0.0, 0.0);
     if (b == 12) return vec3(160.0, 0.0, 160.0);
     if (b == 14) return vec3(255.0, 255.0, 160.0);
+    if (b == 15) return vec3(160.0, 255.0, 0.0);
     return vec3(128.0, 192.0, 255.0);
 }
 /* bit 19 with bit 11 (the PC replay only, native/tools/replay: never set on the console): the branch itself, exactly -
@@ -595,10 +667,25 @@ void main()
      * are the frame before's motion: at speed they differ from the scattered field, a hard line along the band's inner
      * edge (tinted capture fgcap-g4t, 2026-12-03: rows 1980+ "A only" against the warped road above). */
     bool exitBand = false;
+    /* TEST 5O (MOTION's exit-band fix, mvfg.comp, ported; tester Chris: "the UI seems to peel away the faster I drive" -
+     * the band at the screen's bottom at speed, along the minimap too). Near road moves faster the lower it is, so one
+     * vector stretched the band, and its A samples were thrown out (the depth test against the seam's depth; the A-side
+     * velocity tests against this frame's motion while A's own vectors are the frame before's: 209 px against 472 at
+     * 178 km/h): the band showed the nearer real frame, unwarped. And B's own vector HERE (farther, slower road) found
+     * only the band's lower part; its upper part went to A's own vectors below (about half the motion: a lagging strip).
+     * Now (exitX): the band is every hole whose seam content (the scattered texel inward) would be off the screen in B;
+     * its motion is carried on past the edge with B's own gradient there, its depth is A's at the sample, and the A-side
+     * tests compare A's own vector with A's own motion predicted for this content. /data/ps5-fg-noexitfix
+     * (bit 22) leaves it out; exitdebug (bit 23) tints the holes. */
+    bool exitX = false;
+    vec2 mAx = vec2(0.0); /* exitX: A's own vector predicted for this content, 4K px */
+    vec2 seamB = vec2(0.0), seamA = vec2(0.0), seamM = vec2(0.0), seamA0 = vec2(0.0); /* exitX: the seam's content in B / A, its vector, A's own there (TEST 5R) */
+    const bool exitFix = (pc.flags & 4194304u) == 0u;
     if (fill_fix() && hole && hasPrevDepth && !mvCorruptPrv && dot(dmB0.xy, dmB0.xy) > 64.0)
     {
         const vec2 qBt = c - (1.0 - t) * dmB0.xy;
-        if (qBt.x < 0.0 || qBt.y < 0.0 || qBt.x >= fsz.x || qBt.y >= fsz.y)
+        const bool offB = qBt.x < 0.0 || qBt.y < 0.0 || qBt.x >= fsz.x || qBt.y >= fsz.y;
+        if (offB || exitFix)
         {
             const vec2 d = normalize(dmB0.xy) * 12.0;
             vec2 p = c;
@@ -610,14 +697,56 @@ void main()
                 const vec4 gn = texelFetch(gameMvField, to_m720(p, hiM), 0);
                 if (gn.w >= 1.5)
                 {
-                    const vec2 qf = c + t * gn.xy;
-                    if (qf.x >= 0.0 && qf.y >= 0.0 && qf.x < fsz.x && qf.y < fsz.y && dot(gn.xy, gn.xy) < mv_cap2())
+                    const vec2 me = gn.xy;
+                    const vec2 qf = c + t * me;
+                    const vec2 qBe = c - (1.0 - t) * me;
+                    if ((offB || qBe.x < 0.0 || qBe.y < 0.0 || qBe.x >= fsz.x || qBe.y >= fsz.y) &&
+                        qf.x >= 0.0 && qf.y >= 0.0 && qf.x < fsz.x && qf.y < fsz.y && dot(me, me) < mv_cap2())
                     {
-                        mGame = gn.xy;
+                        mGame = me;
                         m2 = dot(mGame, mGame);
                         zP = to_z(gn.z);
                         exitBand = true;
                         aOwn = true;
+                        if (exitFix && m2 > 64.0)
+                        {
+                            /* u: inward. The seam's content (at p) is at be in B and at sa in A; each frame's own
+                             * vectors 48 px further in give that frame's gradient along u */
+                            const vec2 u = normalize(me);
+                            const vec2 be = clamp(p - (1.0 - t) * me, vec2(0.5), fsz - 0.5);
+                            const vec2 bi = clamp(be + 48.0 * u, vec2(0.5), fsz - 0.5);
+                            const vec2 sa = clamp(p + t * me, vec2(0.5), fsz - 0.5);
+                            const vec2 ai = clamp(sa + 48.0 * u, vec2(0.5), fsz - 0.5);
+                            const float lb = dot(bi - be, u), la = dot(ai - sa, u);
+                            if (lb > 24.0 && la > 24.0)
+                            {
+                                /* B's vector grows by k a px outwards: this content's B position x solves
+                                 * x = c - (1 - t) (me + k s), s its distance out from be */
+                                const vec2 k = (texelFetch(dmCurr, to_m720(be, hiM), 0).xy -
+                                                texelFetch(dmCurr, to_m720(bi, hiM), 0).xy) / lb;
+                                const float den = 1.0 - (1.0 - t) * dot(k, u);
+                                if (den > 0.35)
+                                {
+                                    const float lm = sqrt(m2);
+                                    const float sx = clamp(dot(p - c, u) / den, 0.0, 1.5 * lm);
+                                    vec2 mx = me + k * sx;
+                                    if (dot(mx, mx) > 6.25 * m2)
+                                        mx = me;
+                                    const vec2 qx = c + t * mx;
+                                    if (qx.x >= 0.0 && qx.y >= 0.0 && qx.x < fsz.x && qx.y < fsz.y)
+                                    {
+                                        const vec2 a0 = texelFetch(dmPrev, to_m720(sa, hiM), 0).xy;
+                                        mAx = a0 + (a0 - texelFetch(dmPrev, to_m720(ai, hiM), 0).xy) / la *
+                                                       clamp(dot(sa - qx, u), 0.0, 1.5 * lm);
+                                        mGame = mx;
+                                        m2 = dot(mx, mx);
+                                        zP = to_z(texelFetch(dmPrev, to_m720(qx, hiM), 0).z);
+                                        exitX = true;
+                                        seamB = be; seamA = sa; seamM = me; seamA0 = a0;
+                                    }
+                                }
+                            }
+                        }
                     }
                     break;
                 }
@@ -657,11 +786,30 @@ void main()
         zP = min(zA0, zB0);
         hole = false;
         exitBand = false;
+        exitX = false;
         aOwn = true;
     }
     // 1. Bottom/side screen-exit hole recovery while driving fast (road exiting bottom strip)
+    /* TEST 5S (PR #145, car_road()): the road just behind the player's car is a hole (its texels in A were under the
+     * car and projected nowhere). With the hole's filled motion nearer than the road (the car's own) the recovery below
+     * did not run, and even when it did, B was never allowed in a hole: A's sample landed on the car (velocity-rejected)
+     * and the pixel was held unwarped - a slab of stale road under the bumper, growing with speed. Now both real frames'
+     * own road at o (same depth, any distance) gives the motion - mixed by t, the point at o at time t is between the
+     * two (B's alone lagged: the road speeds up toward the bottom) - and then B's sample is used. Never in 5R's exit
+     * band (exitX): its motion is carried past the screen's edge there, and the owner signed that band off. */
+    bool holeFixed = false;
     if (aOwn)
     {
+    }
+    else if (hole && car_road() && !exitX)
+    {
+        if (zA0 > zB0 * 0.85 - 0.10 && zA0 < zB0 * 1.18 + 0.15)
+        {
+            mGame = mix(dmA0.xy, dmB0.xy, t);
+            m2 = dot(mGame, mGame);
+            zP = 0.5 * (zA0 + zB0);
+            holeFixed = true;
+        }
     }
     else if (hole)
     {
@@ -706,7 +854,12 @@ void main()
     vec2 qA = c + t * mGame;
     vec2 qB = c - (1.0 - t) * mGame;
     bool inA = (qA.x >= 0.0 && qA.y >= 0.0 && qA.x < fsz.x && qA.y < fsz.y);
-    bool inB = (qB.x >= 0.0 && qB.y >= 0.0 && qB.x < fsz.x && qB.y < fsz.y);
+    /* TEST 5R (MOTION's TEST 5Q2): a pixel a B texel was scattered to (not a hole) whose B sample lands just past the
+     * screen's edge - B's last rows at the exit band's top at speed - reads B's edge row (the read clamps); off the
+     * screen it was visible in neither frame and showed A or the held colour: a 1 px line along the band's top.
+     * 4 px. /data/ps5-fg-noedgetol (bit 24) turns it off. */
+    const float tolB = (!hole && (pc.flags & 16777216u) == 0u) ? 4.0 : 0.0;
+    bool inB = (qB.x >= -tolB && qB.y >= -tolB && qB.x < fsz.x + tolB && qB.y < fsz.y + tolB);
 
     bool visA = inA;
     bool haloA = false;
@@ -728,13 +881,16 @@ void main()
         // 2026-12-01 (debug capture 13592..13594, police car at speed): evaluated whether or not the depth test above
         // passed. Where the bumper is 6-10 % nearer than the road, the depth test failed first, velRejA stayed false,
         // and the last-resort branch's looser 10 % test took the bumper back: a bumper-coloured slab on the road.
-        if (!mvCorruptPrv && m2 > 64.0 && dot(dmA0.xy, mGame) > 0.25 * m2 && dot(dmA.xy, mGame) < 0.20 * m2)
+        /* exitX (TEST 5O): A's own vectors are the frame before's - against A's own motion predicted for this content */
+        const vec2 mRef = exitX ? mAx : mGame;
+        const float r2 = dot(mRef, mRef);
+        if (!mvCorruptPrv && m2 > 64.0 && dot(dmA0.xy, mRef) > 0.25 * r2 && dot(dmA.xy, mRef) < 0.20 * r2)
         {
             visA = false;
             velRejA = true;
         }
         if (fill_fix() && visA && (!aOwn || exitBand) && !mvCorruptPrv && m2 > 16.0 &&
-            length(dmA.xy - mGame) > 0.35 * sqrt(m2) + 8.0)
+            length(dmA.xy - mRef) > 0.35 * sqrt(r2) + 8.0)
         {
             visA = false;
             velRejA = true;
@@ -746,12 +902,12 @@ void main()
          * texels at any field size (the top of this file) */
         if (fill_fix() && exitBand && !velRejA && !mvCorruptPrv && m2 > 16.0)
         {
-            const float lim = 0.35 * sqrt(m2) + 8.0;
-            bool other = length(dmA.xy - mGame) > lim;
+            const float lim = 0.35 * sqrt(r2) + 8.0;
+            bool other = length(dmA.xy - mRef) > lim;
             for (int k = 0; k < 4 && !other; ++k)
             {
                 const ivec2 dk = ivec2(k == 0 ? 2 : (k == 1 ? -2 : 0), k == 2 ? 2 : (k == 3 ? -2 : 0));
-                other = length(texelFetch(dmPrev, clamp(ra + dk, ivec2(0), hiM), 0).xy - mGame) > lim;
+                other = length(texelFetch(dmPrev, clamp(ra + dk, ivec2(0), hiM), 0).xy - mRef) > lim;
             }
             if (other)
             {
@@ -766,7 +922,7 @@ void main()
         }
     }
 
-    bool visB = !hole && inB;
+    bool visB = (!hole || holeFixed) && inB;
     bool haloB = false;
     if (visB)
     {
@@ -776,6 +932,10 @@ void main()
         float zBf = to_z(dmB.w);
         bool skyCompatB = (zP > 150.0 && zBf > 150.0 && zBn > 100.0);
         visB = (zBn > zP * 0.92 - 0.08) && ((zBn < zP * 1.42 + 1.6) || skyCompatB);
+        /* TEST 5S (PR #145, car_road()): B's sample on the screen-stationary car while o moves with the road - the same
+         * velocity check as A's; it drew a dark line of the bumper's underside on the road under it */
+        if (car_road() && m2 > 64.0 && dot(dmB0.xy, mGame) > 0.25 * m2 && dot(dmB.xy, mGame) < 0.20 * m2)
+            visB = false;
         if (fill_fix() && visB && m2 > 16.0 && length(dmB.xy - mGame) > 0.25 * sqrt(m2) + 6.0)
         {
             visB = false;
@@ -843,7 +1003,10 @@ void main()
     float dw = max3(abs(cA - cB));
     vec3 u0 = mix(pxA0.rgb, pxB0.rgb, t);
     vec3 near0 = (t < 0.5) ? pxA0.rgb : pxB0.rgb;
-    vec3 holdCol = (du < 10.0) ? u0 : near0;
+    /* TEST 5S (PR #145, car_road()): under the bumper neither frame has the road (A: under the car, B: already off the
+     * screen) and the pixel is held - the choice between the blend and the nearer frame went pixel by pixel on du over
+     * asphalt, a speckle of sharp and doubled road that flickered. While moving, always the nearer real frame. */
+    vec3 holdCol = (du < 10.0 && (!car_road() || m2 < 16.0)) ? u0 : near0;
 
     bool sameSurfO = same_surface_z(zA0, zB0, zP);
 
@@ -917,20 +1080,66 @@ void main()
         }
     }
 
+    /* TEST 5S (PR #145, shadow_hold(); owner there: driving fast, MOTION's car shadow looks better than FSR3's):
+     * MOTION's shadow hold, mvfg.comp r17 / r18. The pixel itself stays put in A and B (under 24) while what was warped
+     * onto it is unlike it: both samples unlike each other (r17), or the lone visible one unlike the pixel in A and in
+     * B (r18) - the road's motion carried onto the car's shadow, which is not in the motion vectors. Such a pixel is
+     * held: A and B at its own place, crossfaded by t (MOTION's path with 10-bit buffers). */
+    bool tHeld = false;
+    if (shadow_hold() && !hudBoth && !panelA && !panelB && (visA || visB) && m2 > 4.0 && du < 24.0)
+    {
+        float tol = min(71.0, max(25.0, 0.75 * du));
+        float err;
+        if (visA && visB)
+        {
+            err = dw;
+            tol = min(71.0, tol + min(30.0, max(0.0, 0.5 * sqrt(m2) - 6.0)));
+        }
+        else
+        {
+            vec3 lone = visA ? cA : cB;
+            err = min(max3(abs(lone - pxA0.rgb)), max3(abs(lone - pxB0.rgb)));
+        }
+        tHeld = err > tol && err > du;
+    }
+
     float blendThr = is_10bit() ? 20.0 : 24.0;
     float snapThr  = is_10bit() ? 44.0 : 52.0;
     float ofMaxDiff = is_10bit() ? 9.0 : 12.0;
 
     vec3 outRgb;
+    float shadeK = 1.0;  /* TEST 5S car_road(): how much of the re-lit colour (the bottom band's fade at its sides) */
+    float shadeW = -1.0; /* TEST 5S: >= 0: the branch's warp re-lit by shade_mix below (B's weight; 0 = A only) */
     int shSrc = -1; /* shadow_move(): the warped ground in outRgb came from 0 = A at qA, 1 = B at qB, 2 = both mixed */
     if (hudBoth || (panelA && panelB))
     {
         outRgb = near0;
         dbg = 13;
     }
+    else if (tHeld)
+    {
+        outRgb = u0;
+        dbg = 12;
+    }
     else if (visA && visB)
     {
-        if (dw <= blendThr)
+        /* V0.10 TEST 5J (bit 21, /data/ps5-fg-noshadowedge = off): the box around the car at speed (owner,
+         * 2026-12-06; captures guard5-fsr3-real-064853, debug view guard5-fsr3-dbg-065053: branch 3 in a band along
+         * the shadow's edge). The car's shadow stays put on the screen while the road runs under it; near its edge
+         * one warped sample is in the shadow and the other in the light - in a band as wide as the road moves in a
+         * frame, and at the band's far side on the shadow's soft edge (MOTION's captures edge5-motion-071453: a dotted
+         * echo of the outline behind the shadow). The same place barely changes: its brightness is the light the point
+         * arriving here has at time t; the warped sample whose brightness is clearly the nearer to it shows that point
+         * under that light - it alone, moving with the road (debug view: lime). */
+        const vec3 Y = vec3(0.299, 0.587, 0.114);
+        float lU = dot(u0, Y), eA = abs(dot(cA, Y) - lU), eB = abs(dot(cB, Y) - lU);
+        if (shadow_edge() && sameSurfO && du < 24.0 && dw > 20.0 && max(eA, eB) > 20.0 &&
+            min(eA, eB) < 0.4 * max(eA, eB))
+        {
+            outRgb = eA < eB ? cA : cB;
+            dbg = 15;
+        }
+        else if (dw <= blendThr)
         {
             outRgb = mix(cA, cB, t);
             dbg = 2;
@@ -942,13 +1151,21 @@ void main()
         {
             float dAu = max3(abs(cA - u0));
             float dBu = max3(abs(cB - u0));
+            dbg = 3;
             if (shadow_move())
                 outRgb = mix(cA, cB, t), shSrc = 2;
+            else if (car_road() && zP < 20.0)
+            {
+                /* TEST 5S (PR #145): near - the car's own shadow on the road. Neither a per-pixel pick of the warp
+                 * closer to the real frames (speckle) nor the real frames here (the road's texture stood still inside
+                 * the shadow): the road warped with its motion, at the real frames' brightness here (below) */
+                outRgb = mix(cA, cB, t);
+                shadeW = t;
+            }
             else if (min(dAu, dBu) < max(du * 1.5, 16.0))
                 outRgb = (dAu < dBu) ? cA : cB;
             else
                 outRgb = holdCol;
-            dbg = 3;
         }
         else
         {
@@ -1008,11 +1225,18 @@ void main()
     else if (visA)
     {
         float dAu = max3(abs(cA - u0));
-        if ((inB || (o.y > int(pc.h) - 360 && zP < 12.0)) &&
+        /* TEST 5S (PR #145, car_road()): the bottom rows' A-only band only under the player's car (its own shadow),
+         * faded out from 600 to 900 px off centre - across the whole width it held the road there from the real frames,
+         * whose tree shadows move with the road: a lighter band with a hard top edge that flickered. The warp re-lit
+         * instead of the real frames. */
+        float exitW = car_road() ? 1.0 - smoothstep(600.0, 900.0, abs(float(o.x) - 0.5 * float(pc.w))) : 1.0;
+        if ((inB || (o.y > int(pc.h) - 360 && zP < 12.0 && exitW > 0.0)) &&
             zP < 24.0 && m2 > 16.0 && du < 24.0 && dAu > 22.0 && du < 0.40 * dAu && sameSurfO)
         {
             if (shadow_move())
                 outRgb = cA, shSrc = 0;
+            else if (car_road())
+                outRgb = cA, shadeW = 0.0, shadeK = inB ? 1.0 : exitW;
             else
                 outRgb = holdCol;
             dbg = 7;
@@ -1027,6 +1251,8 @@ void main()
         {
             if (shadow_move())
                 outRgb = cB, shSrc = 1;
+            else if (car_road())
+                outRgb = cB, shadeW = 1.0; /* TEST 5S: B's warp re-lit, not the real frames */
             else
                 outRgb = holdCol;
             dbg = 9;
@@ -1042,7 +1268,9 @@ void main()
             float dBu = max3(abs(cB - u0));
             bool shadowHold = inA && zP < 24.0 && m2 > 16.0 && du < 24.0 && dBu > 18.0 && du < 0.45 * dBu && sameSurfO;
             bool okB = !mvRejB && ((zB > zP * 0.90 - 0.1) || (zP > 150.0 && zB > 150.0));
-            outRgb = (!shadowHold && okB) ? cB : holdCol;
+            outRgb = ((!shadowHold || car_road()) && okB) ? cB : holdCol;
+            if (car_road() && okB && shadowHold)
+                shadeW = 1.0; /* TEST 5S: B's warp re-lit, not the real frames */
             dbg = (!shadowHold && okB) ? 10 : 12;
             if (shadowHold && okB && shadow_move())
                 outRgb = cB, shSrc = 1;
@@ -1066,6 +1294,64 @@ void main()
         }
     }
 
+    /* TEST 5S (PR #145, car_road()): the one-warp bands along the bottom and sides at speed (debug: A only, B only)
+     * dragged the car's own shadow with the road - a dark bar beside / under the car, a lighter slab where the shadow
+     * left. Re-lit too, near the camera and while moving - not 5R's exit band (exitX holes), which matches its own
+     * brightness below. car_relight(): the blend around the car (the rear wing's shadow beside the car moves with the
+     * car, the road under it with the world: shown twice, half dark), only in a car and only where the blend's
+     * brightness differs from the real frames' at o. Every re-light only as far as the lighting at o is screen-still
+     * (lit_still): shadows that move with the road are never re-lit from the real frames. */
+    if (car_road() && shadeW < 0.0 && (dbg == 6 || dbg == 8) && m2 > 16.0 && zP < 30.0 && !(exitX && hole))
+        shadeW = dbg == 6 ? 0.0 : 1.0;
+    if (car_relight() && shadeW < 0.0 && dbg == 2 && m2 > 4.0 && zP < 30.0 && o.y > int(pc.h) * 2 / 5 &&
+        abs(o.x - int(pc.w) / 2) < 1200 && abs(dot(outRgb - u0, vec3(0.299, 0.587, 0.114))) > 10.0 && in_car(hiM))
+        shadeW = t;
+    if (shadeW >= 0.0)
+    {
+        float k = shadeK * lit_still(o, hiPx);
+        if (k > 0.0)
+            outRgb = mix(outRgb, shade_mix(outRgb, o, u0, t, shadeW, qA, qB, invFsz, hiPx), k);
+    }
+
+    /* TEST 5R (MOTION's TEST 5Q5 + 5Q3): the exit band's brightness matched and its seam feathered. The band is A's
+     * sample, from higher up the screen than the rows above it take theirs (B's from lower, or a mix), and the road
+     * there gets brighter towards the bottom: MOTION's band ran 2-4 luma darker than the rows above it (owner: "both
+     * the horizontal and vertical parts have slightly different brightness"; on the fix: "Gone"). The band adds what
+     * the rows at its seam add over A: the seam's content in B minus in A, weighted by the B share this resolve gives
+     * those rows (the plain blend's t up to blendThr, towards the nearer frame up to snapThr), over 10 taps along and
+     * into the seam (taps whose own vector says another object left out; at least 4; each channel within 12). Then
+     * over 12 px inside the band B's edge row comes in, up to half at the seam. Only where the band shows A's sample
+     * (debug ids 6 and 11). /data/ps5-fg-noseamfeather (bit 25) turns both off, nobandgain (bit 26) the
+     * brightness match alone. */
+    if ((pc.flags & 33554432u) == 0u && exitX && hole && !hudBoth && (dbg == 6 || dbg == 11))
+    {
+        if ((pc.flags & 67108864u) == 0u && dot(seamM, seamM) > 64.0)
+        {
+            const vec2 u = normalize(seamM); /* inward */
+            const vec2 tn = vec2(-u.y, u.x);
+            const float lm = length(seamM), la0 = length(seamA0);
+            vec3 acc = vec3(0.0);
+            float n = 0.0;
+            for (int i = 0; i < 10; ++i)
+            {
+                const vec2 d = tn * (6.0 * float(i % 5) - 12.0) + u * (8.0 * float(i / 5));
+                const vec2 pb = clamp(seamB + d, vec2(0.5), fsz - 0.5), pa = clamp(seamA + d, vec2(0.5), fsz - 0.5);
+                if (length(texelFetch(dmCurr, to_m720(pb, hiM), 0).xy - seamM) > 0.25 * lm + 6.0 ||
+                    length(texelFetch(dmPrev, to_m720(pa, hiM), 0).xy - seamA0) > 0.35 * la0 + 8.0)
+                    continue;
+                const vec3 a = sample_col(frameA, pa, invFsz, hiPx).rgb, b = sample_col(frameB, pb, invFsz, hiPx).rgb;
+                const float k = clamp((max3(abs(a - b)) - blendThr) * (1.0 / (snapThr - blendThr)), 0.0, 1.0);
+                acc += mix(t, (t < 0.5) ? 0.0 : 1.0, k) * (b - a);
+                n += 1.0;
+            }
+            if (n >= 4.0)
+                outRgb = max(outRgb + clamp(acc / n, vec3(-12.0), vec3(12.0)), vec3(0.0));
+        }
+        const vec2 off = max(-qB, qB - (fsz - 1.0)); /* how far B's sample is past the edge, per axis */
+        const float w = 0.5 * clamp(1.0 - max(max(off.x, off.y), 0.0) / 12.0, 0.0, 1.0);
+        if (w > 0.0)
+            outRgb = mix(outRgb, sample_col(frameB, clamp(qB, vec2(0.5), fsz - 0.5), invFsz, hiPx).rgb, w);
+    }
     /* TEST 5S (PR #145; F4y Y5): screen-still text (subtitles) where a warp was drawn - held. Bit 15 (on unless
      * /data/ps5-fg-fsr3-nostilltext); one call site: inlined, six made the shader half again as big */
     if ((pc.flags & 32768u) != 0u && (dbg == 3 || (dbg >= 6 && dbg <= 10)) && du < 3.5 && still_ui(o, hiPx))
@@ -1216,5 +1502,12 @@ void main()
             tint *= 0.45;
         outRgb = dbg_ids() ? vec3(float(dbg) * 16.0, hole ? 255.0 : 0.0, 0.0) : mix(outRgb, tint, 0.5);
     }
+    /* TEST 5O's exit band made visible (bit 23, /data/ps5-fg-exitdebug, as MOTION's), holes only: green -
+     * carried on past the edge, A's sample kept; yellow - carried on, A's sample thrown out; orange - the band without
+     * the carry; blue - another hole */
+    if ((pc.flags & 8388608u) != 0u && hole)
+        outRgb = mix(outRgb, (exitX ? (visA ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 1.0, 0.0)) : exitBand ? vec3(1.0, 0.5, 0.0)
+                                                                                             : vec3(0.0, 0.4, 1.0)) *
+                                 (is_10bit() ? 166.0 : 255.0), 0.35);
     imageStore(outImg, o, encode_px(outRgb, pxB0.a));
 }

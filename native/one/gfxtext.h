@@ -8,7 +8,7 @@ static const struct gx_text {
     uint32_t hash;
     const char *text;
 } GX_TEXT[] = {
-    {0x8107a1bcu, "MVFG"}, /* the tab's title (ours: GX_TAB_TITLE; owner, 2026-12-09: "name the menu MVFG instead of graphics") */
+    {0x8107a1bcu, "Graphics Settings"}, /* the tab's title (ours: GX_TAB_TITLE; owner, 2026-12-11: "Graphics Settings", not MVFG as on 12-09) */
     {0x28a43c76u, "Video"}, /* the section of the video settings' rows (their struct's own attribute, getter 0x8b19230) */
     {0xe195934bu, "Advanced Graphics"}, /* the section of the advanced graphics rows (their struct's, getter 0x8b191f0) */
     {0x9a46cdb1u, "Graphics"}, /* the section of the fwGraphicsSettings rows */

@@ -20,6 +20,7 @@
  * The GPU checks the tags itself: a frame whose snapshot never ran is shown as itself, not guessed. */
 
 #include "mvfg_spv.h"
+#include "fg_copy_spv.h" /* F6g: the diet store's copy into P (f4q_copy_build) */
 
 /* the ring and the images: the largest render (2560x1440, a 1440p launch; the game never renders above its launch
  * size). The live size (the motion texture's own descriptor, each block) is what the passes run at.
@@ -65,6 +66,9 @@
 #define FG_TAG_UISTAT 64 /* 64..223: its brightness sums, 5 floats per invocation (HDR's check) */
 #define FG_TAG_MVC 224 /* 224..226: #153's 3-slot motion-corruption counters (PASS 0 / fi_mv_prep) - its 24..26 are
                        * UI motion's on main */
+#define FG_TAG_DRIVE 228 /* TEST 5V (#230): pass 7's travel cue - 228 the block and the latch r18's shadow hold reads,
+                          * 229 / 230 that block's counts (mvfg.comp DRIVE_TAG); 240..243 the resolves' / hole checks'
+                          * last block (mvfg.comp TAG_SEEN, written only so the tags are read through the vector cache) */
 
 struct fg_push
 {
@@ -93,6 +97,11 @@ static volatile bool g_fg_guard_on = true;
  * LSFG only. On unless /data/ps5-fg-noheadfix (live, for A/B) */
 static volatile bool g_fg_headfix_on = true;
 #define FG_GUARD_HEADFIX (1u << 14)
+/* V0.10 TEST 5H / 5J (upstream ed16e10 / 86b8991, Swordpdf; F6e): the shadow's edge (the box around the car at speed,
+ * owner 2026-12-06): near a screen-still shadow's edge (MOTION's r5 hold, its soft-edge echo) the warped sample whose
+ * brightness is clearly the nearer to the same place's (TEST 5H mixed the two). MOTION hud_mask bit 16. On unless
+ * /data/ps5-fg-noshadowedge (live) */
+static volatile bool g_fg_shadow_edge = true;
 static uint64_t g_fg_guard_blocks = 0;
 /* the hybrid (FSR3's picture with LSFG's UI pixels) is gone (owner, 2026-12-03): the exact UI masks keep every
  * generator's UI; mvfg.comp pass 9 is the LSFG Guard (#153) now */
@@ -207,6 +216,46 @@ static volatile uint32_t g_fg_prof = 0;
 static volatile bool g_es_on = true; /* the early snapshot (below); /data/ps5-fg-noearlysnap turns it off */
 static volatile bool g_fg_blend2 = false; /* /data/ps5-fg-blend2: both-visible pixels blended from the two real frames (bit 5) */
 static volatile bool g_fg_no_uiover = false; /* /data/ps5-fg-nouiover: without the UI-over-the-generated-world rule (mvfg.comp, bit 9) */
+/* F6e: upstream's MOTION resolve bundle (Swordpdf/ps5-mvfg f3e2fc8 .. 13e23e1; bsilva, Swordpdf, emoose), each part on by
+ * default with a live switch that leaves it out (mvfg.comp hud_mask bits 16..28):
+ * /data/ps5-fg-motion-nofillfix: MOTION without #182's fill_fix (Arctco's FSR3 rules ported to mvfg.comp's resolve:
+ * holes by A's own vectors, samples of another object thrown out, still places kept; hud_mask bit 19) */
+static volatile bool g_fg_no_fillfix = false;
+/* /data/ps5-fg-notemporal: without the temporal check (mvfg.comp r17, hud_mask bit 20) */
+static volatile bool g_fg_no_temporal = false;
+/* /data/ps5-fg-noexitfix: without TEST 5O's exit-band fix (mvfg.comp, hud_mask bit 21): the band at the screen's edge
+ * whose B sample is off the screen - at speed the bottom of the screen - takes the scattered texel's vector again, the
+ * seam's depth, and r5 / fill_fix (2) against this frame's motion */
+static volatile bool g_fg_no_exitfix = false;
+/* /data/ps5-fg-exitdebug: TEST 5O's exit band tinted by the rule that drew it (mvfg.comp, hud_mask bit 22) */
+static volatile bool g_fg_exit_debug = false;
+/* /data/ps5-fg-noedgetol: TEST 5Q2's edge tolerance for B's sample off (mvfg.comp, hud_mask bit 24) */
+static volatile bool g_fg_no_edgetol = false;
+/* /data/ps5-fg-noseamfeather: TEST 5Q3/5Q5's exit-band seam off - feather and brightness match (mvfg.comp, hud_mask bit 25) */
+static volatile bool g_fg_no_seamfeather = false;
+/* /data/ps5-fg-nobandgain: TEST 5Q5's exit-band brightness match alone off (mvfg.comp, hud_mask bit 26) */
+static volatile bool g_fg_no_bandgain = false;
+/* /data/ps5-fg-nominimapring: r17/r18 skip nearhud's whole bottom-left corner again (x < 850, y > 1600), not only the
+ * minimap panel and 40 px around it (car-edges: a box beside the minimap at speed; mvfg.comp, hud_mask bit 27) */
+static volatile bool g_fg_no_minimapring = false;
+/* /data/ps5-fg-nearhudskip: with A's and B's own exact UI masks, the exit band's off-screen rule, the motion check and
+ * the band's seam work skip nearhud's corner (x < 850, y > 1600) and the top 300 rows again, as before TEST 5Y (a box
+ * beside the minimap at speed, its edge at x = 850; mvfg.comp, hud_mask bit 28). With a borrowed mask (F4y) they skip
+ * them anyway. */
+static volatile bool g_fg_nearhud_skip = false;
+/* /data/ps5-fg-noshadowhold: without r18, the same check where one sample alone is visible (the chase camera's shadow
+ * under the bumper; mvfg.comp, hud_mask bit 17) - its rounds (the 4-tap means, the UI-over rule left out where r17 /
+ * r18 held the pixel) included */
+static volatile bool g_fg_no_shadowhold = false;
+/* TEST 5V (#230): r18's shadow hold runs only while pass 7's cue has the player travelling over the ground (a car at
+ * speed), not on foot, where it doubled the character's outline. /data/ps5-fg-holdalways (hud_mask bit 23, live) keeps
+ * it on everywhere; /data/ps5-fg-drivelog (live) writes the cue's counts to the worker log every 60 blocks (a /data
+ * write on the present thread: for measuring only). Without pass 7 (the HUD rules off) the hold stays on. */
+static volatile bool g_fg_hold_always = false;
+static volatile bool g_fg_drive_log = false;
+/* /data/ps5-fg-nostillmean: no still-pixel mean and no r5 unwarped blend where the UI is known (bumper-holes r4:
+ * tearing and ghosting on the road at speed, at some softness; off by default upstream too; mvfg.comp, hud_mask bit 18) */
+static volatile bool g_fg_no_still_mean = false;
 static uint64_t g_fg_size_skips = 0; /* blocks not generated: the game's render size is not this build's */
 /* cost switches (2026-12-02: r18 left 0.1 ms of a 25 ms frame spare where the creator's main left 5.8): each of our
  * additions can be left out live, to measure what it costs. /data/ps5-fg-test-nop8: no pass 8 (the hole motion
@@ -244,7 +293,9 @@ static VkPipelineLayout g_fg_playout[FG_PASSES] = {};
 static VkDescriptorSetLayout g_fg_dsl[FG_PASSES] = {};
 static VkDescriptorPool g_fg_pool = VK_NULL_HANDLE;
 static VkDescriptorSet g_fg_set_snap, g_fg_set_prep, g_fg_set_scatter, g_fg_set_scatter2;
-static VkDescriptorSet g_fg_set_down[2][FG_LEVELS], g_fg_set_up[2][FG_LEVELS];
+/* [pyramid][level]; pyramid 2 (F5d, the x4 store): its up sets for levels 1..8 only - FSR3's third generated frame
+ * (fsr3.inc), never MOTION (no down sets, nothing at level 0) */
+static VkDescriptorSet g_fg_set_down[3][FG_LEVELS], g_fg_set_up[3][FG_LEVELS];
 static VkDescriptorSet g_fg_set_hole[2]; /* pass 10 (the hole motion check), per generated frame */
 static VkDescriptorSet g_fg_set_resolve[3][2][2]; /* [frame count % 3][generation][output set] */
 /* the same sets with the sharpened real frames in place of the ring's (post_rcas.inc, "sharpened once"): made with
@@ -264,6 +315,15 @@ static inline VkDescriptorSet fg_resolve_set(uint32_t r, uint32_t g, uint32_t t)
  * 8th (FSR4 4 + mvview 3); LSFG's own views are never installed beside MOTION. */
 static VkImageView g_f4q_gview = VK_NULL_HANDLE;
 static VkDescriptorSet g_f4q_set_copy = VK_NULL_HANDLE;
+/* F6g: that copy in a pipeline of its own (fg_copy.comp: 352 words against pass 6's ~46 000 - pass 6's registers held
+ * the copy to fewer waves in flight: 0.30 ms on the console before F6e grew pass 6, 0.51 after, the F4s minute lines),
+ * set {game, P}. Not made (or /data/ps5-fg-oldcopy, live): pass 6 in copy mode, as before */
+static VkPipeline g_f4q_copy_pipe = VK_NULL_HANDLE;
+static VkPipelineLayout g_f4q_copy_pl = VK_NULL_HANDLE;
+static VkDescriptorSetLayout g_f4q_copy_dsl = VK_NULL_HANDLE;
+static VkDescriptorPool g_f4q_copy_pool = VK_NULL_HANDLE;
+static VkDescriptorSet g_f4q_copy_set = VK_NULL_HANDLE;
+static volatile bool g_f4q_oldcopy = false;
 static uint64_t g_f4q_copies = 0, g_f4q_noprev = 0;
 static void lh_words(uintptr_t addr, uint32_t fmt, uint32_t w[8]); /* lsfg_hdr.inc (included after this file) */
 /* F4s (fsr4/fsr4_f4s.inc, THIET-KE-F4S-FSR31-FG.md 3.3): GPU timestamps around the inline FG block. The generator says
@@ -272,7 +332,13 @@ static void lh_words(uintptr_t addr, uint32_t fmt, uint32_t w[8]); /* lsfg_hdr.i
 enum
 {
     F4S_MARK_RES = 0,
-    F4S_MARK_COPY = 1
+    F4S_MARK_COPY = 1,
+    /* F6g: steps inside the block (slots 4..6 of its line; the line reads 0, A, RES, B, C, COPY, end) - FSR3: A after
+     * group 5 (MV + OF down to L2 + the HUD), B after the first generated frame's 4K resolve, C after the last.
+     * Taken in the shown FSR3 blocks, one in four (fsr4_f4s.inc) */
+    F4S_MARK_A = 2,
+    F4S_MARK_B = 3,
+    F4S_MARK_C = 4
 };
 #if G6_FSR4_F4
 static void f4s_mark(VkCommandBuffer cmd, int which, bool active);
@@ -280,7 +346,10 @@ static void f4s_mark(VkCommandBuffer cmd, int which, bool active);
 static inline void f4s_mark(VkCommandBuffer, int, bool) {}
 #endif
 static VkImageView g_fg_dil = VK_NULL_HANDLE;
-static VkImageView g_fg_lvl[2][FG_LEVELS + 1] = {};
+/* [pyramid][level]. Pyramid 2 is made on the x4 store only (F5d S3, mvfg_init): levels 1..9 its own, level 0 pyramid
+ * 0's (null in every other layout) */
+static VkImageView g_fg_lvl[3][FG_LEVELS + 1] = {};
+static bool g_fg_x4_pyr = false; /* F5d: pyramid 2 and its up sets are there (fsr3.inc's x4 sets need them) */
 static uint32_t g_fg_lvl_w[FG_LEVELS + 1], g_fg_lvl_h[FG_LEVELS + 1];
 /* g_fg_tags (16 words, shared by MOTION / LSFG's Guard, FSR3 and post_rcas). MOTION's passes 0 / 8 (also run for
  * LSFG's Guard, lsfg_guard_record) and FSR3's passes never run in the same frame: lsfg_guard_record is skipped while
@@ -552,6 +621,105 @@ struct fg_writer
     void commit(VkDevice device) { vkUpdateDescriptorSets(device, n, w, 0, nullptr); }
 };
 
+/* F6g: the copy's pipeline and its one set {the game's raw view, P} (sampler: MOTION's, texelFetch ignores it). Any
+ * step refused: what was made is destroyed and the copy stays pass 6's (logged). Called from mvfg_init (the compiler's
+ * arena: fsr4_f4.inc's lsfg_heap_scope around it) */
+static void f4q_copy_build(VkDevice device, VkImageView p)
+{
+    const VkDescriptorType CS = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, ST = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    VkDescriptorSetLayoutBinding b[2] = {};
+    for (uint32_t i = 0; i < 2; i++)
+    {
+        b[i].binding = i;
+        b[i].descriptorType = i == 0 ? CS : ST;
+        b[i].descriptorCount = 1;
+        b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo lci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    lci.bindingCount = 2;
+    lci.pBindings = b;
+    VkPipelineLayoutCreateInfo pci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pci.setLayoutCount = 1;
+    pci.pSetLayouts = &g_f4q_copy_dsl;
+    VkShaderModuleCreateInfo smi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    smi.codeSize = g_fg_copy_spv_words * 4u;
+    smi.pCode = g_fg_copy_spv;
+    VkShaderModule module = VK_NULL_HANDLE;
+    VkDescriptorPoolSize ps[2] = {{CS, 1}, {ST, 1}};
+    VkDescriptorPoolCreateInfo dci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    dci.maxSets = 1;
+    dci.poolSizeCount = 2;
+    dci.pPoolSizes = ps;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    const char *step = nullptr; /* the step refused */
+    if (!g_fg_sampler || !p || !g_f4q_gview)
+        step = "an input (MOTION's sampler, P or the game's raw view)";
+    else if (vkCreateDescriptorSetLayout(device, &lci, nullptr, &g_f4q_copy_dsl) != VK_SUCCESS)
+        step = "the set layout";
+    else if (vkCreatePipelineLayout(device, &pci, nullptr, &g_f4q_copy_pl) != VK_SUCCESS)
+        step = "the pipeline layout";
+    else if (vkCreateShaderModule(device, &smi, nullptr, &module) != VK_SUCCESS)
+        step = "the shader module";
+    else
+    {
+        VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        ci.stage.module = module;
+        ci.stage.pName = "main";
+        ci.layout = g_f4q_copy_pl;
+        if (vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &pipe) != VK_SUCCESS)
+            step = "the pipeline";
+        else if (vkCreateDescriptorPool(device, &dci, nullptr, &g_f4q_copy_pool) != VK_SUCCESS)
+            step = "the descriptor pool";
+        else
+        {
+            VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            ai.descriptorPool = g_f4q_copy_pool;
+            ai.descriptorSetCount = 1;
+            ai.pSetLayouts = &g_f4q_copy_dsl;
+            if (vkAllocateDescriptorSets(device, &ai, &set) != VK_SUCCESS || !set)
+                step = "the set";
+        }
+    }
+    if (module)
+        vkDestroyShaderModule(device, module, nullptr);
+    const bool ok = step == nullptr;
+    if (ok)
+    {
+        fg_writer w;
+        w.begin(set);
+        w.image(CS, g_f4q_gview, g_fg_sampler); /* binding 0: the game's frame (raw words installed per block) */
+        w.image(ST, p);                          /* binding 1: P */
+        w.commit(device);
+        g_f4q_copy_set = set;
+        g_f4q_copy_pipe = pipe;
+    }
+    else
+    {
+        if (pipe)
+            vkDestroyPipeline(device, pipe, nullptr);
+        if (g_f4q_copy_pool)
+            vkDestroyDescriptorPool(device, g_f4q_copy_pool, nullptr);
+        if (g_f4q_copy_pl)
+            vkDestroyPipelineLayout(device, g_f4q_copy_pl, nullptr);
+        if (g_f4q_copy_dsl)
+            vkDestroyDescriptorSetLayout(device, g_f4q_copy_dsl, nullptr);
+        g_f4q_copy_pool = VK_NULL_HANDLE;
+        g_f4q_copy_pl = VK_NULL_HANDLE;
+        g_f4q_copy_dsl = VK_NULL_HANDLE;
+    }
+    if (ok)
+        flog("/data/ps5-framegen-logs/ps5-worker.txt",
+             "mvfg: F6g - the copy into P in its own pipeline (fg_copy.comp, %u words; /data/ps5-fg-oldcopy: pass 6 "
+             "again, live)\n",
+             (unsigned)g_fg_copy_spv_words);
+    else
+        flog("/data/ps5-framegen-logs/ps5-worker.txt", "mvfg: F6g - the copy into P stays pass 6's (copy mode): %s was refused\n",
+             step);
+}
+
 extern "C" void lsfg_heap_dump(const char *title); /* heap.cpp: the chunks and blocks into /data/ps5-heap.txt */
 extern "C" void lsfg_heap_scope(int delta);        /* heap.cpp: +1 / -1 around building pipelines (its arena) */
 static void mvfg_init(VkDevice device, VmaAllocator allocator)
@@ -633,17 +801,41 @@ static void mvfg_init(VkDevice device, VmaAllocator allocator)
     g_fg_masks = fg_buffer(allocator, FG_MASK_BYTES, false, nullptr); /* phase 2: ~6 MB */
     g_fg_dil = fg_image(device, allocator, FG_RW, FG_RH);
     bool res = g_fg_snap && g_fg_keys && g_fg_tags && tags_mapped && g_fg_dil && g_fg_masks;
+#if G6_FSR4_F4
+    static_assert(F5_X4_PYRAMIDS == 3u && F5_X4_SHARE_L0,
+                  "f5_pick.h sizes the x4 store's pool for the pyramids made below: three, level 0 shared");
+#endif
+    bool x4_pyr = g_f5_x4; /* F5d: pyramid 2, all of it (FSR3's third generated frame) */
     for (int l = 0; l <= FG_LEVELS; l++)
     {
         g_fg_lvl_w[l] = l == 0 ? FG_RW : (g_fg_lvl_w[l - 1] + 1) / 2;
         g_fg_lvl_h[l] = l == 0 ? FG_RH : (g_fg_lvl_h[l - 1] + 1) / 2;
-        for (int h = 0; h < 2; h++)
+        for (int h = 0; h < 3; h++)
         {
             /* F4q C0: the diet store's F4 build generates one frame at the most (gens <= 1), so the second generated
              * frame's pyramid is never read: it shares the first's views. Pass 1 writes both level-0 bindings with the
-             * same zeros; pass 3 writes the second only when ntimes > 1 (mvfg.comp) - one image under both is safe */
-            g_fg_lvl[h][l] = h == 1 && g_f4q_diet ? g_fg_lvl[0][l] : fg_image(device, allocator, g_fg_lvl_w[l], g_fg_lvl_h[l]);
-            res = res && g_fg_lvl[h][l];
+             * same zeros; pass 3 writes the second only when ntimes > 1 (mvfg.comp) - one image under both is safe.
+             * F5: the x3 layout carries two (FSR3, fsr3.inc): the second pyramid is its own, as outside the diet store.
+             * F5d S3 (THIET-KE-F5D-X4.md 4, option B): the x4 layout carries three, the second's and the third's level
+             * 0 being the first's image - FSR3 reads levels 1..9 only (mv_prep / swrite write level 1, down4 1 -> 9, pass
+             * 5's up sets l = 8..1, the resolve reads level 1) and MOTION's blocks there carry one generated frame (the
+             * C0 reasons above). Pyramid 2 is made on the x4 layout only; one of its images refused leaves FSR3 at x3
+             * (g_fg_x4_pyr), MOTION as it is. The order - level by level, pyramid by pyramid - is f5_pick.h
+             * f5_fg_pool's, which sized the pool */
+            if (h == 2 && !g_f5_x4)
+                continue;
+            VkImageView v = VK_NULL_HANDLE;
+            if (h == 1 && g_f4q_diet && !g_f5_x3)
+                v = g_fg_lvl[0][l];
+            else if (h > 0 && l == 0 && g_f5_x4)
+                v = g_fg_lvl[0][0];
+            else
+                v = fg_image(device, allocator, g_fg_lvl_w[l], g_fg_lvl_h[l]);
+            g_fg_lvl[h][l] = v;
+            if (h < 2)
+                res = res && v;
+            else
+                x4_pyr = x4_pyr && v;
         }
     }
     if (tags_mapped)
@@ -740,6 +932,27 @@ static void mvfg_init(VkDevice device, VmaAllocator allocator)
             w.commit(device);
             sets = sets && g_fg_set_down[h][l] && g_fg_set_up[h][l];
         }
+    /* F5d S3: pyramid 2's up sets, levels 1..8 (FSR3 runs pass 5 from l = 8 down to 1 for each generated frame; it
+     * builds levels 2..9 with its own down4). Not needed by MOTION: a set missing leaves FSR3 at x3, MOTION as it is.
+     * The pool's 92 sets / 128 storage images hold them: on the x4 store 54 sets, 101 storage images in all */
+    for (int l = 1; l < FG_LEVELS && x4_pyr; l++)
+    {
+        g_fg_set_up[2][l] = alloc_set(5);
+        if (!g_fg_set_up[2][l])
+        {
+            x4_pyr = false;
+            break;
+        }
+        w.begin(g_fg_set_up[2][l]);
+        w.image(ST, g_fg_lvl[2][l]);
+        w.image(ST, g_fg_lvl[2][l + 1]);
+        w.commit(device);
+    }
+    g_fg_x4_pyr = x4_pyr;
+    if (g_f5_x4)
+        flog(L, "mvfg: F5 x4 store - pyramid 2 (levels 1..%d its own, level 0 pyramid 0's %p as pyramid 1's is) and its "
+                "%d up sets -> %s\n",
+             FG_LEVELS, (void *)g_fg_lvl[0][0], FG_LEVELS - 1, x4_pyr ? "ok" : "FAILED (FSR3 stays x3)");
     for (int h = 0; h < 2; h++)
     {
         g_fg_set_hole[h] = alloc_set(10);
@@ -788,6 +1001,7 @@ static void mvfg_init(VkDevice device, VmaAllocator allocator)
                 for (int target = 0; target < 2; target++)
                     g_fg_set_resolve[r][0][target] = d;
             g_f4q_set_copy = c;
+            f4q_copy_build(device, p);
         }
         else
             sets = false;
@@ -992,6 +1206,28 @@ static void mvfg_after_chain(uint64_t seq, bool ran)
         return;
     volatile uint32_t *const t = (volatile uint32_t *)g_fg_tags_mapped;
     const char *const L = "/data/ps5-framegen-logs/ps5-worker.txt";
+    /* TEST 5V (#230): the travel cue's counts, summed over 60 blocks (drivelog) */
+    if (g_fg_drive_log && ran)
+    {
+        static uint32_t n, sums[5], held, seen, zsum, fresh;
+        ps5vk_flush_cpu_cache(g_fg_tags_mapped, FG_TAGS_BYTES);
+        const uint32_t a = t[FG_TAG_DRIVE], b = t[FG_TAG_DRIVE + 1], c = t[FG_TAG_DRIVE + 2];
+        const uint32_t nv = b & 255u, n24 = b >> 24;
+        sums[0] += nv, sums[1] += (b >> 8) & 255u, sums[2] += (b >> 16) & 255u, sums[3] += n24, sums[4] += c & 255u;
+        fresh += (a >> 8) == ((uint32_t)seq & 0xffffffu);
+        held += (a & 63u) != 0u;
+        seen += nv >= 3u && 2u * n24 >= nv;
+        zsum += c >> 8;
+        if (++n >= 60)
+        {
+            flog(L, "drive cue: block %llu | of 60 blocks: cue fresh %u, travel seen %u, hold on %u | pairs %u, at 0.08 m "
+                    "%u, 0.16 m %u, 0.20 m %u, 0.40 m %u | player at %u cm | hold %s\n",
+                 (unsigned long long)seq, fresh, seen, held, sums[0], sums[1], sums[2], sums[3], sums[4], zsum / 60u,
+                 g_fg_no_shadowhold ? "OFF (noshadowhold)" : g_fg_hold_always ? "everywhere (holdalways)" : "by the cue");
+            n = held = seen = zsum = fresh = 0;
+            memset(sums, 0, sizeof(sums));
+        }
+    }
     /* diagnostics: the first 3 of each reason, with the tags, and a summary every 9600 frames (~80 s at 120 Hz): a
      * /data write can take 100-200 ms (#93), and this is the present thread */
     auto skip = [&](int why) {
@@ -1481,6 +1717,18 @@ static void mvfg_poll(void)
         }
     }
     {
+        const bool edge = !sw_on("/data/ps5-fg-noshadowedge");
+        static bool logged = false;
+        if (edge != g_fg_shadow_edge || !logged)
+        {
+            g_fg_shadow_edge = edge;
+            logged = true;
+            flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: shadow edge fix %s\n",
+                 edge ? "on, TEST 5J (MOTION: the road moves under a still shadow's edge; /data/ps5-fg-noshadowedge = off)"
+                      : "off: the old hold (/data/ps5-fg-noshadowedge)");
+        }
+    }
+    {
         bool hdr = g_fg_hdr;
         const char *how = "found from the game's buffer";
         uint64_t fmt = 0;
@@ -1630,7 +1878,45 @@ static void mvfg_poll(void)
                      b ? "OFF" : "on", c ? "FLOOR" : "full");
             g_fg_test_nop8 = a, g_fg_test_nofill = b, g_fg_test_lite = c;
             g_fg_no_uiover = sw_on("/data/ps5-fg-nouiover");
+            g_fg_no_temporal = sw_on("/data/ps5-fg-notemporal");
+            {
+                const bool x = sw_on("/data/ps5-fg-noexitfix");
+                if (x != g_fg_no_exitfix)
+                    flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: MOTION exit-band fix %s\n",
+                         x ? "OFF (/data/ps5-fg-noexitfix)" : "on (the band at speed warped on)");
+                g_fg_no_exitfix = x;
+            }
+            g_fg_exit_debug = sw_on("/data/ps5-fg-exitdebug");
+            {
+                const bool x = sw_on("/data/ps5-fg-oldcopy");
+                if (x != g_f4q_oldcopy && g_f4q_copy_pipe)
+                    flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: F6g copy into P %s\n",
+                         x ? "in pass 6 again (/data/ps5-fg-oldcopy)" : "in its own pipeline (fg_copy.comp)");
+                __atomic_store_n(&g_f4q_oldcopy, x, __ATOMIC_RELAXED);
+            }
+            {
+                const bool x = sw_on("/data/ps5-fg-noedgetol");
+                if (x != g_fg_no_edgetol)
+                    flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: MOTION edge tolerance %s\n",
+                         x ? "OFF (/data/ps5-fg-noedgetol)" : "on (B's sample up to 4 px past the edge)");
+                g_fg_no_edgetol = x;
+            }
+            g_fg_no_seamfeather = sw_on("/data/ps5-fg-noseamfeather");
+            g_fg_no_bandgain = sw_on("/data/ps5-fg-nobandgain");
+            g_fg_no_minimapring = sw_on("/data/ps5-fg-nominimapring");
+            g_fg_nearhud_skip = sw_on("/data/ps5-fg-nearhudskip");
+            g_fg_no_shadowhold = sw_on("/data/ps5-fg-noshadowhold");
+            {
+                const bool x = sw_on("/data/ps5-fg-holdalways");
+                if (x != g_fg_hold_always)
+                    flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: MOTION shadow hold %s\n",
+                         x ? "everywhere (/data/ps5-fg-holdalways)" : "only while the player travels (on foot: off)");
+                g_fg_hold_always = x;
+            }
+            g_fg_drive_log = sw_on("/data/ps5-fg-drivelog");
+            g_fg_no_still_mean = sw_on("/data/ps5-fg-nostillmean");
             g_fg_blend2 = sw_on("/data/ps5-fg-blend2");
+            g_fg_no_fillfix = sw_on("/data/ps5-fg-motion-nofillfix");
             const bool es = !sw_on("/data/ps5-fg-noearlysnap");
             if (es != g_es_on)
                 flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: early snapshot %s\n", es ? "on" : "OFF (/data/ps5-fg-noearlysnap)");
@@ -2123,7 +2409,21 @@ static bool mvfg_record_body(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, u
     const bool boxes = g_fg_hud_extra && (g_fg_hdr || g_fg_no_uiover);
     pc.hud_mask = (g_fg_hud_mask ? 1u : 0u) | (g_fg_hdr ? 2u : 0u) | (boxes ? 4u : 0u) | (g_fg_hud_always ? 16u : 0u) |
                   (g_fg_test_nofill ? 64u : 0u) | (g_fg_test_lite ? 128u : 0u) | (g_fg_test_novis ? 256u : 0u) |
-                  (g_fg_no_uiover ? 8192u : 0u) /* bit 13 (#164 had 9; #138 uses 9 for its masks) */ | (g_fg_blend2 ? 32u : 0u);
+                  (g_fg_no_uiover ? 8192u : 0u) /* bit 13 (#164 had 9; #138 uses 9 for its masks) */ | (g_fg_blend2 ? 32u : 0u) |
+                  /* F6e (upstream's MOTION resolve bundle): 14 = Guard head fix, 15 = ARC_HUD (FSR3), 31 = F4y's borrowed mask */
+                  (g_fg_shadow_edge ? 65536u : 0u) /* bit 16: TEST 5H / 5J, the shadow's edge (r5) */ |
+                  (g_fg_no_shadowhold ? 131072u : 0u) /* bit 17: no r18 (one visible sample) */ |
+                  (g_fg_no_still_mean ? 262144u : 0u) /* bit 18: no still-pixel mean / r5 blend where the UI is known */ |
+                  (g_fg_no_fillfix ? 524288u : 0u) /* bit 19: no fill_fix (#182) */ |
+                  (g_fg_no_temporal ? 1048576u : 0u) /* bit 20: no temporal check (r17) */ |
+                  (g_fg_no_exitfix ? 2097152u : 0u) /* bit 21: no exit-band fix (TEST 5O) */ |
+                  (g_fg_exit_debug ? 4194304u : 0u) /* bit 22: the exit band tinted (TEST 5O) */ |
+                  (g_fg_hold_always ? 8388608u : 0u) /* bit 23: r18's hold without the travel cue (TEST 5V, #230) */ |
+                  (g_fg_no_edgetol ? 16777216u : 0u) /* bit 24: no edge tolerance for B's sample (TEST 5Q2) */ |
+                  (g_fg_no_seamfeather ? 33554432u : 0u) /* bit 25: the exit band's seam not feathered (TEST 5Q3) */ |
+                  (g_fg_no_bandgain ? 67108864u : 0u) /* bit 26: the exit band's brightness not matched (TEST 5Q5) */ |
+                  (g_fg_no_minimapring ? 134217728u : 0u) /* bit 27: r17/r18 skip nearhud's whole corner */ |
+                  (g_fg_nearhud_skip ? 268435456u : 0u) /* bit 28: the band / car rules skip nearhud's corner with own masks too (5Y) */;
     /* did the game run its upscaler (new motion) since the last block? */
     const uint64_t calls = g_mv_calls;
     const uint64_t new_calls = calls - g_fg_calls_seen;
@@ -2276,7 +2576,16 @@ static void f4q_diet_end(VkCommandBuffer cmd, uint64_t seq)
     pc.ntimes = 1u;
     pc.t = 0.5f;
     pc.hud_mask = 8u; /* bit 3: copy mode - imageStore(out = P, texelFetch(frameB = the game's frame)) */
-    fg_dispatch(cmd, 6, g_f4q_set_copy, pc, FG_OW, FG_OH);
+    if (g_f4q_copy_pipe && !__atomic_load_n(&g_f4q_oldcopy, __ATOMIC_RELAXED))
+    {
+        /* F6g: the same texel for texel in fg_copy.comp (no push constants; pass 6's tag store at (0, 0) is left out:
+         * TAG_SEEN is written only so pass 6 reads the tags through the vector cache, nothing reads it) */
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_f4q_copy_pipe);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_f4q_copy_pl, 0, 1, &g_f4q_copy_set, 0, nullptr);
+        vkCmdDispatch(cmd, (FG_OW + 7u) / 8u, (FG_OH + 7u) / 8u, 1);
+    }
+    else
+        fg_dispatch(cmd, 6, g_f4q_set_copy, pc, FG_OW, FG_OH);
     __atomic_store_n(&g_f4q_pseq[seq % 3u], seq, __ATOMIC_RELEASE);
     if (g_f4q_copies++ == 0)
         flog("/data/ps5-framegen-logs/ps5-worker.txt",

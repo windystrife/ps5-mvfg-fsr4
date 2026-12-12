@@ -405,6 +405,100 @@ static void test_gpu()
     rs_gpu_second(g.data(), (uint32_t)g.size(), &o);
     CHECK(o.gb_ok && o.n_cls == 8 && o.n_bound == 2 && o.gb_pct == 25u, "2 of 8 frames GPU bound");
 }
+/* F5f: GPU busy %. Frames of span_ms (E_N - X_(N-1)) and gfg_ms (X_N - E_N), the CPU's label-seen - submit lat_ms
+ * (< 0: not known) */
+static std::vector<rs_frame> busy_frames(int n, double span_ms, double gfg_ms, double lat_ms, bool has_x = true)
+{
+    std::vector<rs_frame> f;
+    uint64_t t = 2000000000ull;
+    for (int i = 0; i < n; i++)
+    {
+        const uint64_t e = t + (uint64_t)(span_ms * 100000.0 + 0.5);
+        const uint64_t x = e + (uint64_t)(gfg_ms * 100000.0 + 0.5);
+        rs_frame r = fr(500u + (uint64_t)i, e, has_x ? x : 0u, has_x);
+        if (lat_ms >= 0.0)
+            r.have_lat = 1, r.lat_ns = (uint64_t)(lat_ms * 1000000.0 + 0.5);
+        f.push_back(r);
+        t = has_x ? x : e;
+    }
+    return f;
+}
+static void test_gpu_busy()
+{
+    rs_gpu_out o;
+    /* GPU-bound: the next frame was in before the GPU was free - label seen later than a span after the submit */
+    auto f = busy_frames(30, 24.0, 7.0, 30.0);
+    rs_gpu_second(f.data(), (uint32_t)f.size(), &o);
+    CHECK(o.busy_ok && o.n_busy == 29 && o.busy_pct == 100u, "GPU-bound: 100 %");
+    CHECK(o.gpu_ok && o.gpu_x100 == 2400u && o.gfg_x100 == 700u, "gpu= / gfg= unchanged by the busy share");
+    /* the console's x4 case (limiter at 30 fps): gpu=26.1 ms gfg=7.0 ms of a 33.4 ms frame. The span holds the limiter's
+     * wait; the GPU's own time on the game's frame (lat, 14 ms assumed) does not: (14 + 7) / 33.1 */
+    f = busy_frames(30, 26.1, 7.0, 14.0);
+    rs_gpu_second(f.data(), (uint32_t)f.size(), &o);
+    printf("  x4 limiter-held, lat 14 ms: busy %u %% (spans %u.%02u ms, gfg %u.%02u ms)\n", o.busy_pct, o.gpu_x100 / 100u,
+           o.gpu_x100 % 100u, o.gfg_x100 / 100u, o.gfg_x100 % 100u);
+    CHECK(o.busy_ok && o.busy_pct == 63u, "x4 limiter-held: 63 %, not the span's 100 %");
+    CHECK(o.gpu_x100 + o.gfg_x100 == 3310u, "... while span + gfg is the whole period");
+    /* the same with a looser label (seen 6 ms late): still well below 100 %, and only ever higher (an upper bound) */
+    f = busy_frames(30, 26.1, 7.0, 20.0);
+    rs_gpu_second(f.data(), (uint32_t)f.size(), &o);
+    CHECK(o.busy_ok && o.busy_pct == 82u, "x4, lat 20 ms: 27 / 33.1 = 82 %");
+    {
+        uint32_t last = 0;
+        bool mono = true;
+        for (double lat = 0.0; lat <= 40.0; lat += 0.5)
+        {
+            f = busy_frames(10, 26.1, 7.0, lat);
+            rs_gpu_second(f.data(), (uint32_t)f.size(), &o);
+            mono = mono && o.busy_ok && o.busy_pct >= last;
+            last = o.busy_pct;
+        }
+        CHECK(mono && last == 100u, "busy only grows with lat, and stops at 100 % once lat >= the span");
+    }
+    /* CPU-bound: the GPU idles waiting for the next frame; 8 ms of work + a 2 ms FG block in a 22 ms period */
+    f = busy_frames(30, 20.0, 2.0, 8.0);
+    rs_gpu_second(f.data(), (uint32_t)f.size(), &o);
+    CHECK(o.busy_ok && o.busy_pct == 45u, "CPU-bound: 10 / 22 = 45 %");
+    /* no FG block (frame generation off): wall = the span alone */
+    f = busy_frames(30, 25.0, 0.0, 10.0, false);
+    rs_gpu_second(f.data(), (uint32_t)f.size(), &o);
+    CHECK(o.busy_ok && o.busy_pct == 40u, "no FG block: 10 / 25 = 40 %");
+    /* missing timestamps: no E -> no span -> no value */
+    f = busy_frames(30, 24.0, 7.0, 10.0);
+    for (auto &x : f)
+        x.has_e = 0, x.e = 0;
+    rs_gpu_second(f.data(), (uint32_t)f.size(), &o);
+    CHECK(!o.busy_ok && o.n_busy == 0 && !o.gpu_ok, "no timestamps: no value");
+    /* stale E (64 frames old, before the previous end): no value */
+    f = busy_frames(30, 24.0, 7.0, 10.0);
+    for (auto &x : f)
+        x.e = 7u;
+    rs_gpu_second(f.data(), (uint32_t)f.size(), &o);
+    CHECK(!o.busy_ok, "stale timestamps: no value");
+    /* no latency (the worker never saw the labels): spans but no busy share */
+    f = busy_frames(30, 24.0, 7.0, -1.0);
+    rs_gpu_second(f.data(), (uint32_t)f.size(), &o);
+    CHECK(o.gpu_ok && !o.busy_ok && o.n_busy == 0, "no label times: gpu= yes, busy no");
+    /* an X that went in but reads stale: that frame is left out of the busy share, the rest count */
+    f = busy_frames(30, 24.0, 7.0, 10.0);
+    f[10].x = 3u;
+    rs_gpu_second(f.data(), (uint32_t)f.size(), &o);
+    CHECK(o.busy_ok && o.n_busy == 27 && o.busy_pct == 55u, "a bad X: its frame and the next left out (17 / 31)");
+    /* fewer than RS_GPU_MIN frames: no value; RS_GPU_MIN of them: a value */
+    f = busy_frames((int)RS_GPU_MIN, 24.0, 7.0, 10.0); /* f[0] is context: RS_GPU_MIN - 1 */
+    rs_gpu_second(f.data(), (uint32_t)f.size(), &o);
+    CHECK(!o.busy_ok && o.n_busy == RS_GPU_MIN - 1u, "3 frames: no value");
+    f = busy_frames((int)RS_GPU_MIN + 1, 24.0, 7.0, 10.0);
+    rs_gpu_second(f.data(), (uint32_t)f.size(), &o);
+    CHECK(o.busy_ok && o.n_busy == RS_GPU_MIN, "4 frames: a value");
+    /* the submit time: the first kick after the hook's return, if it came before the label was seen */
+    CHECK(rs_submit_tsc(1000, 1200, 5000) == 1200, "kick after the return: the kick");
+    CHECK(rs_submit_tsc(1000, 0, 5000) == 1000, "no kick kept: the return");
+    CHECK(rs_submit_tsc(1000, 900, 5000) == 1000, "a kick before the return: not this frame's");
+    CHECK(rs_submit_tsc(1000, 5000, 5000) == 1000 && rs_submit_tsc(1000, 6000, 5000) == 1000,
+          "a kick at / after the label was seen: not the one that carried it");
+    CHECK(rs_ns_ticks(14000000ull) == 1400000ull, "14 ms = 1.4 M ticks at 100 MHz");
+}
 /* a chain by hand: the kick, then bufs in order (each gets its CHAIN to the next; the last one to 0) */
 struct chain
 {
@@ -619,14 +713,15 @@ static void test_keys()
     k.papx = 200;
     rs_format_keys(b, sizeof(b), &k);
     CHECK(strstr(b, " prims=4000000000 papx=100 "), "held at the design's ceilings");
-    /* the whole status line fits the writer's 400 bytes with the longest values */
-    char line[400];
+    /* the whole status line fits the writer's 420 bytes with the longest values (F5h: dyn= at the end) */
+    char line[420];
     const int n = snprintf(line, sizeof(line),
                            "v=1 seq=18446744073709551615 fg=1 eng=fsr3 gens=1 base=4294967295 out=4294967295 "
                            "real=4294967295 total=4294967295 hz=4294967295 hdr=1 ul=-2 ups=fsr4full rin=65535x65535 "
-                           "rout=65535x65535%s\n",
-                           " draws=4294967295 dapx=100 prims=4000000000 papx=100 gpu=4294967295 gb=100 gfg=4294967295");
-    CHECK(n > 0 && n < (int)sizeof(line), "the longest line fits 400");
+                           "rout=65535x65535%s dyn=%s\n",
+                           " draws=4294967295 dapx=100 prims=4000000000 papx=100 gpu=4294967295 gb=100 gfg=4294967295",
+                           "x4294967295");
+    CHECK(n > 0 && n < (int)sizeof(line), "the longest line fits 420");
 }
 
 int main()
@@ -641,6 +736,7 @@ int main()
     test_prims();
     test_pick();
     test_gpu();
+    test_gpu_busy();
     test_keys();
     printf("rstat_walk_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;

@@ -4,7 +4,10 @@
  * Included by the auto-launcher (native/auto/ps5fg_auto.c, a thread) and by the one payload (ps5fg.c, after the module
  * is loaded, when no auto-launcher runs). The calls and their use follow PrefBar (X1NONs/PrefBar, GPL-3.0); CPU use =
  * 100 % minus each core's idle-thread (SceIdleCpu0..7) share. */
+#include <sys/ioctl.h>
 #include <sys/stat.h>
+
+#include "fan_switch.h" /* F5f: the Fan row's switches and the rewrite loop's plan (host-tested) */
 
 #define STATS_FLAG "/data/ps5-fg-stats"
 #define SENSORS_PATH "/data/ps5-framegen-logs/ps5-fg-sensors.txt"
@@ -157,4 +160,71 @@ static void sensors_sample(char *diag, size_t dcap) {
              "power rc %#x -> %s",
              (unsigned)rc_ct, (unsigned)rc_st, (unsigned)rc_fan, (unsigned)rc_use, g_ms_idle_mask, (unsigned)rc_clk,
              (unsigned)rc_pw, line);
+}
+
+/* ---- F5f: the custom fan (the menu's Fan row, fan_switch.h). The module writes /data/ps5-fg-fan-<C>; this process
+ * (privileged: the game's sandbox may not open the device) reads those switches every FAN_REWRITE_S and writes the
+ * threshold to /dev/icc_fan each time while one is picked (the firmware puts its own curve back), FAN_AUTO_C once when
+ * the pick goes back to AUTO. No switch: nothing is ever written, as before F5f. One writer at a time: the
+ * auto-launcher when it runs, else the one payload (ps5fg.c sensors_loop, while the game runs). ---- */
+static struct fan_hold g_fan = {-1, 0, 0.0};
+__attribute__((unused)) static int fan_switch_on(const char *name, void *ctx) {
+    (void)ctx;
+    char p[64];
+    struct stat st;
+    snprintf(p, sizeof(p), "/data/ps5-fg-%s", name);
+    return stat(p, &st) == 0;
+}
+/* the ioctl (OnionHEN Mod's daemon_fan.cpp technique): 0 = written, else errno */
+__attribute__((unused)) static int fan_write(int celsius) {
+    const int fd = open(FAN_DEV, O_RDONLY, 0);
+    if (fd < 0)
+        return errno ? errno : -1;
+    unsigned char data[FAN_BUF] = {0};
+    data[5] = (unsigned char)fan_clamp(celsius);
+    const int rc = ioctl(fd, (unsigned long)FAN_IOCTL, data);
+    const int e = errno;
+    close(fd);
+    return rc < 0 ? (e ? e : -1) : 0;
+}
+/* one step, about once a second: 1 with msg set when a line is to be logged (start, change, the first failure,
+ * restore) */
+__attribute__((unused)) static int fan_step(char *msg, size_t cap) {
+    int c = -1, ev = FAN_EV_NONE;
+    if (!fan_plan(&g_fan, fan_celsius(fan_from_switches(fan_switch_on, NULL)), sensors_now_s(), &c, &ev))
+        return 0;
+    const int err = fan_write(c);
+    const int say_fail = fan_result(&g_fan, err == 0);
+    if (ev == FAN_EV_START || ev == FAN_EV_CHANGE) {
+        snprintf(msg, cap, "fan: %s - threshold %d C (fan spins up from there), written again every %.0f s%s%s\n",
+                 ev == FAN_EV_START ? "custom fan on (the menu's Fan row)" : "custom fan changed", c, FAN_REWRITE_S,
+                 err ? " - the write FAILED: " : "", err ? strerror(err) : "");
+        return 1;
+    }
+    if (ev == FAN_EV_RESTORE) {
+        snprintf(msg, cap, "fan: back to AUTO - the firmware's own threshold (%d C) written once%s%s\n", c,
+                 err ? " - the write FAILED: " : "", err ? strerror(err) : "");
+        return 1;
+    }
+    if (say_fail) {
+        snprintf(msg, cap, "fan: writing threshold %d C to %s failed: %s (said once; tried again every %.0f s)\n", c,
+                 FAN_DEV, strerror(err), FAN_REWRITE_S);
+        return 1;
+    }
+    return 0;
+}
+/* this process stops holding: the firmware's own threshold back once (a held one is put back by the firmware anyway,
+ * shortly). 1 with msg set when something was written */
+__attribute__((unused)) static int fan_release(char *msg, size_t cap) {
+    if (g_fan.held < 0)
+        return 0;
+    g_fan.held = -1;
+    const int err = fan_write(FAN_AUTO_C);
+    snprintf(msg, cap, "fan: this process stops - the firmware's own threshold (%d C) written once%s%s\n", FAN_AUTO_C,
+             err ? " - the write FAILED: " : "", err ? strerror(err) : "");
+    return 1;
+}
+/* another process holds it now (the auto-launcher started): forget ours without writing (no blip to 77 C) */
+__attribute__((unused)) static void fan_forget(void) {
+    fan_hold_init(&g_fan);
 }

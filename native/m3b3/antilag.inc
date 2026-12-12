@@ -48,6 +48,7 @@ static uint64_t g_al_sleeps = 0;
 static uint64_t g_al_sleep_total_ns = 0;
 static uint64_t g_al_gpu_limited = 0;
 static uint64_t g_al_fps_limited = 0;
+static volatile uint64_t g_al_fps_sleep_ns = 0; /* F5c: the sleeps the limiter's deadline asked for (f5d_poll) */
 static uint64_t g_al_early_gpu_wakes = 0;
 static uint64_t g_al_bubbles = 0;
 
@@ -215,7 +216,10 @@ static void antilag_on_pad_pre(int32_t handle, bool menu_open)
         if (gpu_binding)
             g_al_gpu_limited++;
         else
+        {
             g_al_fps_limited++;
+            g_al_fps_sleep_ns = g_al_fps_sleep_ns + slept_ns;
+        }
     }
     else
     {

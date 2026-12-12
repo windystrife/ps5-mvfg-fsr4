@@ -2,11 +2,19 @@
 # Compile mvfg.comp once per pass (-DPASS=0..13) and write mvfg_spv.h (g_mvfg_spv[pass] / g_mvfg_spv_words[pass]).
 # F4i: MVFG_RW=1920 MVFG_RH=1080 MVFG_OUT=mvfg_spv_f4i.h -> the same passes at a 1920x1080 ring (MOTION beside FSR4).
 # The header names its ring (MVFG_SPV_RW / MVFG_SPV_RH); mvfg.inc sizes its buffers and images from that.
+# F5h: and FSR3's vector field PASS 13 (UI motion) reads (MVFG_SPV_UIMO_DMW / _DMH): 960x540 with the 1920x1080 ring (the
+# diet store's fsr3_spv_f4s.h, which also gets UIMO_3T: FSR3's x4 blocks), else 1280x720 (fsr3_spv.h); fsr3.inc checks it.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RW=${MVFG_RW:-2560}
 RH=${MVFG_RH:-1440}
 OUT=${MVFG_OUT:-mvfg_spv.h}
+if [ "$RW" = 1920 ]; then DMW=960; DMH=540; T3=1; else DMW=1280; DMH=720; T3=0; fi
+DMW=${MVFG_UIMO_DMW:-$DMW}
+DMH=${MVFG_UIMO_DMH:-$DMH}
+UIMO_DEFS=""
+[ "$DMW" = 1280 ] && [ "$DMH" = 720 ] || UIMO_DEFS="-DUIMO_DMW=$DMW -DUIMO_DMH=$DMH"
+[ "$T3" = 1 ] && UIMO_DEFS="$UIMO_DEFS -DUIMO_3T=1"
 # Keep each run isolated. Stage the header beside its destination for an atomic rename.
 work_dir="$(mktemp -d "$HERE/.mvfg-spv.XXXXXX")"
 trap 'rm -rf "$work_dir"' EXIT
@@ -16,7 +24,7 @@ trap 'exit 143' TERM
 for p in 0 1 2 3 4 5 6 7 8 9 10 11 12 13; do # 10: the hole check (#164), 11: the UI mask (#138), 12 / 13: UI motion (#163)
   output="$work_dir/mvfg$p.spv"
   log="$work_dir/mvfg$p.log"
-  glslangValidator -V --target-env vulkan1.1 -DPASS=$p -DMVFG_RW=${RW}u -DMVFG_RH=${RH}u ${MVFG_DEFS:-} -o "$output.raw" "$HERE/mvfg.comp" > "$log" || { cat "$log"; exit 1; }
+  glslangValidator -V --target-env vulkan1.1 -DPASS=$p -DMVFG_RW=${RW}u -DMVFG_RH=${RH}u $UIMO_DEFS ${MVFG_DEFS:-} -o "$output.raw" "$HERE/mvfg.comp" > "$log" || { cat "$log"; exit 1; }
   # Optimised like FSR3's (gen_fsr3_spv_h.sh). Unoptimised, the resolve keeps 200+ function-scope variables
   # and the console's compiler crashed on them once the shader grew (PS5 Pro 13.60: SIGSEGV in nir_opt_copy_prop_vars ->
   # invalidate_copies_for_cf_node -> nir_get_deref_path -> _mesa_hash_table_next_entry on a NULL table, then the game's
@@ -25,7 +33,7 @@ for p in 0 1 2 3 4 5 6 7 8 9 10 11 12 13; do # 10: the hole check (#164), 11: th
   spirv-opt -Os --strip-debug --target-env=vulkan1.1 "$output.raw" -o "$output"
   spirv-val --target-env vulkan1.1 "$output"
 done
-python3 - "$work_dir" "$HERE/mvfg.comp" "$RW" "$RH" <<'EOF'
+python3 - "$work_dir" "$HERE/mvfg.comp" "$RW" "$RH" "$DMW" "$DMH" <<'EOF'
 import hashlib, struct, sys
 from pathlib import Path
 
@@ -37,6 +45,8 @@ with (work_dir / 'mvfg_spv.h').open('w') as f:
     f.write(f'#define MVFG_SRC_HASH "{src}" /* mvfg.comp */\n')
     f.write(f'#define MVFG_SPV_RW {int(sys.argv[3])}u /* the ring these passes were compiled for (mvfg.comp RW x RH) */\n')
     f.write(f'#define MVFG_SPV_RH {int(sys.argv[4])}u\n')
+    f.write(f'#define MVFG_SPV_UIMO_DMW {int(sys.argv[5])}u /* FSR3\'s vector field PASS 13 reads (mvfg.comp UIMO_DMW x UIMO_DMH) */\n')
+    f.write(f'#define MVFG_SPV_UIMO_DMH {int(sys.argv[6])}u\n')
     sizes = []
     for p in range(14):
         b = (work_dir / f"mvfg{p}.spv").read_bytes()

@@ -54,6 +54,9 @@ static uint32_t g_menu_values_applied = 0;
 static volatile uint32_t g_f4k_req = 0, g_f4k_req_fg = 0, g_f4k_last_seq = 0;
 static volatile uint32_t g_f4r_kit_req = 0; /* F4r: the render-switch test's presses */
 static char g_f4k_last[3][160] = {"", "", ""}; /* the rows' last results: comparison, frame gen set, render-switch test */
+/* F6g: the Frame gen row's layout before a press turned it OFF (1 ON, 2 ON X3, 3 ON X4): ON comes back at it */
+static int g_f4fg_last_on = 1;
+static uint32_t f5_gens_cap(void); /* fsr4/fsr4_f4s.inc (F5): the generated frames a real one may carry */
 #endif
 static bool g_menu_was_open = false;
 static uint64_t g_menu_orig_pad = 0;
@@ -903,6 +906,18 @@ static void mgg_write_pending(void)
     __atomic_store_n(&g_gg_writing, 0, __ATOMIC_RELEASE);
 }
 
+#if G6_FSR4_F4
+/* F6g: what the Frame gen row shows while ON - the status line's gens (fsr4_f4.inc) + 1; 0 with none generated now.
+ * It changes on its own (DYNAMIC, the Mode's hold): the worker's menu poll redraws the rows when it does */
+static int menu_f4fg_mult(void)
+{
+    if (!__atomic_load_n(&g_f4fg_on, __ATOMIC_ACQUIRE))
+        return 0;
+    const uint32_t c = f5_gens_cap(), cap = c > 1u ? c : 1u, g = __atomic_load_n(&g_gens, __ATOMIC_RELAXED);
+    const uint32_t gn = g > cap ? cap : g;
+    return gn >= 1u ? (int)gn + 1 : 0;
+}
+#endif
 static void menu_refresh(void)
 {
     mp_builtins();
@@ -921,7 +936,10 @@ static void menu_refresh(void)
     g_ival[IT_UPSCALER] = menu_upscaler_now(); /* PSSR: shows what runs */
     /* the Upscaling rows show the picks while they can change; greyed, what runs (the Output) or the launch render */
     const int out_now = menu_out_now();
-    const bool taa = MENU_UPS_LIVE(g_ival[IT_UPSCALER]), out_off = !taa || !menu_out_live();
+    /* F5 / F5d: the x3 / x4 layout runs - FSR4 left its 4K pairs out at module start, Output is held at 1440P (it is
+     * never live then anyway: f4n_after_fg's F4N_Y_NO) */
+    const bool x34 = __atomic_load_n(&g_f4fg_on, __ATOMIC_ACQUIRE) && g_f5_x3;
+    const bool taa = MENU_UPS_LIVE(g_ival[IT_UPSCALER]), out_off = !taa || !menu_out_live() || x34;
     g_ival[IT_OUTPUT] = !out_off ? g_out_pick : out_now == OUT_4K ? OUT_4K : OUT_1440;
     const int top = menu_render_top();
     g_render_top_shown = top;
@@ -950,10 +968,16 @@ static void menu_refresh(void)
                      : menu_ul_ready() && !menu_out_live() ? MD_OUT_NOLIVE_HELP
                                                               : MD_OUT_OFF_HELP;
     s.f4fg_now = __atomic_load_n(&g_f4fg_on, __ATOMIC_ACQUIRE); /* F4i */
+    s.f5_x3 = s.f4fg_now && g_f5_x3;                            /* F5: on the x3 layout */
+    s.f5_x4 = s.f4fg_now && g_f5_x4;                            /* F5d: on the x4 layout */
+    s.f5_x4_short = g_f5_x4_asked && !g_f5_x4; /* F5d: ON X4 at this launch, the x4 layout did not fit */
+#if G6_FSR4_F4
+    s.f4fg_mult = menu_f4fg_mult(); /* F6g */
+#endif
     {
         const int y = __atomic_load_n(&g_f4n_yield, __ATOMIC_ACQUIRE); /* F4n */
         s.out_yield = y;
-        s.f4fg_yield = __atomic_load_n(&g_f4n_gave, __ATOMIC_ACQUIRE) && g_ival[IT_F4FG] == 1;
+        s.f4fg_yield = __atomic_load_n(&g_f4n_gave, __ATOMIC_ACQUIRE) && g_ival[IT_F4FG] >= 1;
         s.out_gate = __atomic_load_n(&g_f4q_gate, __ATOMIC_ACQUIRE); /* F4q */
         s.out_step_fail = __atomic_load_n(&g_f4q_step_fail, __ATOMIC_ACQUIRE);
     }
@@ -1254,10 +1278,9 @@ static bool menu_hz_wanted(void)
     const int m = g_ival[IT_MODE];
     return m == MODE_OTHER ? flag_on("patch-120hz") : m == MODE_40_120 || m == MODE_60_120;
 }
-/* the rows' values from the switches as they are */
-static void menu_read_switches(void)
+/* the rows' values from the switches as they are (at launch, and each time the menu opens: menu_poll) */
+static void menu_read_values(void)
 {
-    mx_load();
     g_ival[IT_MODE] = menu_mode_from_switches();
 #if G6_FSR3
     g_ival[IT_GEN] = flag_on("fsr3") ? GEN_FSR3 : flag_on("lsfg") ? GEN_LSFG : GEN_MOTION;
@@ -1275,6 +1298,12 @@ static void menu_read_switches(void)
     g_ival[IT_FLOW] = flag_on("flow100") ? 3 : flag_on("flow75") ? 2 : flag_on("flow50") ? 1 : 0;
     g_ival[IT_LSFGHDR] = flag_on("lsfg-hdr") ? 1 : 0;
     g_ival[IT_ANTILAG] = flag_on("antilag") ? 1 : 0;
+    /* F5f: the custom fan (fan_switch.h: the lowest threshold there wins; none = AUTO) */
+    g_ival[IT_FAN] = fan_from_switches([](const char *name, void *) { return flag_on(name) ? 1 : 0; }, nullptr);
+#if G6_FSR4_F4
+    /* F5g: the Multiplier row (x4 wins over x3, as f5_pin_n; X2 is F5c's /data/ps5-fg-f5-nodyn) */
+    g_ival[IT_FGMULT] = flag_on("f5-pin4") ? 3 : flag_on("f5-pin3") ? 2 : flag_on("f5-nodyn") ? 1 : 0;
+#endif
     g_ival[IT_ULKEEP] = flag_on("upscale-keep") ? 1 : 0;
     g_ival[IT_OVERLAY] = (flag_on("stats") ? OVL_STATS : 0) | (flag_on("patch-fpscounter") ? OVL_GAME : 0);
     /* blur: off by default since F4z (upstream's TEST 5X, native/one/patches.inc); ON = /data/ps5-fg-patch-noblur-off */
@@ -1298,7 +1327,9 @@ static void menu_read_switches(void)
     if (g_ival[IT_RES] == 0)
         g_ival[IT_RES] = flag_on("profile-1080") ? 4 : flag_on("profile-720") ? 5 : 0;
     g_ival[IT_F4LUP] = flag_on("launch-upscale") ? 1 : 0;
-    g_ival[IT_F4FG] = flag_on("f4-fg") ? 1 : 0; /* F4i: MOTION beside FSR4 at the next launch */
+    /* F4i: MOTION beside FSR4 at the next launch; F5: ON X3 = that with the x3 layout asked (f4-x3 alone asks nothing);
+     * F5d: ON X4 = that with the x4 layout asked (it falls to x3, then x2, when it does not fit) */
+    g_ival[IT_F4FG] = flag_on("f4-fg") ? (flag_on("f4-x4") ? 3 : flag_on("f4-x3") ? 2 : 1) : 0;
 #endif
     g_ival[IT_AUTO] = flag_on("noauto") ? 1 : 0; /* ON unless /data/ps5-fg-noauto (native/auto) */
     /* the output: 4K only with GAME TAA and /data/ps5-fg-output-4k (upscale_live.inc switches it through the game's
@@ -1317,6 +1348,12 @@ static void menu_read_switches(void)
     g_out_pick = flag_on("output-4k") ? OUT_4K : OUT_1440;
     g_render_size = flag_on("render-720") ? 2 : flag_on("render-1080") ? 1 : 0; /* MD_RENDER_VALS */
     g_ival[IT_LODBIAS] = flag_on("lodbias-auto") ? 1 : 0; /* lod_bias.inc reads it live */
+}
+/* at launch: the XML patch list, the rows' values, the player's own presets */
+static void menu_read_switches(void)
+{
+    mx_load();
+    menu_read_values();
     mp_load_user();
 }
 /* the worker: the switches from the rows' values (a row showing OTHER / MIXED leaves its switches alone) */
@@ -1368,6 +1405,16 @@ static void menu_write_switches(void)
     flag_set("flow100", g_ival[IT_FLOW] == 3);
     flag_set("lsfg-hdr", g_ival[IT_LSFGHDR] == 1);
     flag_set("antilag", g_ival[IT_ANTILAG] == 1); /* live: antilag_poll reads /data/ps5-fg-antilag */
+    for (int i = 1; i < FAN_NVALS; i++) /* F5f: one at a time; the payload / launcher reads them every 2 s */
+    {
+        char fsw[16];
+        flag_set(fan_switch(fsw, sizeof(fsw), i), g_ival[IT_FAN] == i);
+    }
+#if G6_FSR4_F4
+    flag_set("f5-nodyn", g_ival[IT_FGMULT] == 1); /* F5g: live - poll_live_switches reads them where the dynamic count runs */
+    flag_set("f5-pin3", g_ival[IT_FGMULT] == 2);
+    flag_set("f5-pin4", g_ival[IT_FGMULT] == 3);
+#endif
     flag_set("upscale-keep", g_ival[IT_ULKEEP] == 1); /* read at the next launch (ul_start_native) */
     flag_set("stats", (g_ival[IT_OVERLAY] & OVL_STATS) != 0); /* at once (the menu thread follows the value) */
     /* the game patches: the one payload applies them at the next launch (native/one/patches.inc). GPU memory and the
@@ -1408,7 +1455,16 @@ static void menu_write_switches(void)
     flag_set("profile-1080", g_ival[IT_RES] == 4); /* F4g */
     flag_set("profile-720", g_ival[IT_RES] == 5);
     flag_set("launch-upscale", g_ival[IT_F4LUP] == 1);
-    flag_set("f4-fg", g_ival[IT_F4FG] == 1); /* F4i: read at module start (fsr4/fsr4_f4.inc f4_defer) */
+    /* F6f (owner 12-12: Frame gen ON X3 and Multiplier X3 were two rows for one wish): Multiplier X3 / X4 with Frame
+     * gen ON asks for the x3 / x4 layout itself - the Frame gen row raised to ON X3 / ON X4, at the next launch as
+     * that row always was. FSR3 only (the Multiplier row is greyed at X2 on MOTION). F6g (the row reads OFF / ON
+     * now, so nothing else takes the layout down): X2 asks for the x2 layout, unless Mode 40->120 (x3); DYNAMIC leaves
+     * it - md_f4fg_layout (menu_draw.h, host-tested) */
+    g_ival[IT_F4FG] = md_f4fg_layout(g_ival[IT_F4FG], g_ival[IT_GEN] == GEN_FSR3, g_ival[IT_FGMULT],
+                                     g_ival[IT_MODE] == MODE_40_120);
+    flag_set("f4-fg", g_ival[IT_F4FG] >= 1); /* F4i: read at module start (fsr4/fsr4_f4.inc f4_defer) */
+    flag_set("f4-x3", g_ival[IT_F4FG] == 2); /* F5: the x3 layout, read there too (f4q_diet_decide) */
+    flag_set("f4-x4", g_ival[IT_F4FG] == 3); /* F5d: the x4 layout (ON X4 clears f4-x3, ON X3 clears f4-x4) */
 #else
     /* no Launch resolution row any more: the game launches at its own size, RENDER RESOLUTION picks the render live */
     g_ival[IT_RES] = 0;
@@ -1681,6 +1737,14 @@ static void menu_input(uint32_t b, uint64_t now)
     int next = cur < 0 || cur >= n ? (d > 0 ? 0 : n - 1) : (cur + n + d) % n; /* from OTHER / CUSTOM: an end */
     if (G6_FSR4_F4 && id == IT_GEN && next == GEN_LSFG) /* F4s step 4: no LSFG beside FSR4 - MOTION <-> FSR3 */
         next = (next + n + d) % n;
+#if G6_FSR4_F4
+    if (id == IT_F4FG) /* F6g (owner 12-12): OFF / ON only - ON comes back at the layout it had */
+    {
+        if (cur >= 1)
+            g_f4fg_last_on = cur;
+        next = md_f4fg_press(cur, g_f4fg_last_on);
+    }
+#endif
     if (id == IT_PRESET)
         mp_apply(next);
     else
@@ -2071,6 +2135,8 @@ struct menu_bar_f4
     int draws, dapx;                  /* draws= / dapx= (-1: -) */
     long long prims;                  /* prims= (-1: -) */
     int papx;                         /* papx= (-1: -) */
+    int gpu_pct;                      /* F5f: GPU busy % (fsr4_rstat.inc; -1: not known) - not in the status line */
+    bool f5h;                         /* F5h: x4's fallback runs (the status line's dyn=x2-30) */
 };
 static menu_bar_f4 g_bar_f4[2];
 static volatile uint32_t g_bar_f4_seq = 0; /* the slot last written: seq & 1 (0: none yet) */
@@ -2102,6 +2168,8 @@ static void menu_bar_fill(md_stats_view &v)
         v.rin_w = b.rin_w, v.rin_h = b.rin_h, v.rout_w = b.rout_w, v.rout_h = b.rout_h;
         v.draws = b.draws, v.dapx = b.dapx;
         v.prims = b.prims, v.papx = b.papx;
+        v.gpu_pct = b.gpu_pct;
+        v.f5h = b.f5h;
     }
     v.hdr = menu_hdr_now() ? 1 : 0;
 }
@@ -2494,7 +2562,7 @@ static void menu_install(void)
     mgg_read_live(g_gg.live);
     flog("/data/ps5-framegen-logs/ps5-worker.txt",
          "menu: game graphics: %s (at this launch %s), preset %d, the piece %s (passes %u, %d of %d game values known, "
-         "table %s), Lighter shadows %s, MVFG tab %s, own choices %d%s\n",
+         "table %s), Lighter shadows %s, Graphics tab %s, own choices %d%s\n",
          g_gg.on ? "ON" : "OFF", g_gg.on_start ? "ON" : "OFF", g_gg.preset,
          g_gg.live.off ? "off (-off)" : g_gg.live.installed ? "in" : g_gg.any_start ? "NOT in (see ps5-fg-loader.txt)" : "not wanted",
          g_gg.live.runs, __builtin_popcountll(g_gg.live.game_known.w[0]) + __builtin_popcountll(g_gg.live.game_known.w[1]),
@@ -2579,6 +2647,21 @@ static void menu_poll(void)
              "menu: %s (opens %llu, pad reads %llu, masked %llu, pictures %llu, frames %llu; handle:reads%s)\n",
              open ? "opened" : "closed", (unsigned long long)g_menu_opens, (unsigned long long)g_menu_pad_calls,
              (unsigned long long)g_menu_masked, (unsigned long long)g_mrenders, (unsigned long long)g_mblends, pads);
+        /* F6e (upstream 8d4b78c, Swordpdf): opened - the rows from the switches as they are now. Before, the menu kept
+         * what it read at launch, and its next save put that back over a switch changed from outside it (upstream,
+         * 2026-12-07: FSR3 set over FTP, then a Sharpness change in the menu - its save wrote generator MOTION and turned
+         * FSR3 off). Under the pad hook's lock, and not while a press is still on its way to the switches (that one
+         * wins, as before). The XML patch list and the player's presets are still read once, at launch. */
+        if (open)
+        {
+            mpad_lock();
+            if (g_menu_values == g_menu_values_applied)
+            {
+                menu_read_values();
+                menu_refresh();
+            }
+            mpad_unlock();
+        }
     }
     /* 120 Hz output switched on from the menu: the call at once, the refresh measured again 2 s later (the generated
      * frames per real one follow it). Back to AUTO: the output stays as it is until the next launch. */
@@ -2617,7 +2700,9 @@ static void menu_poll(void)
     const uint32_t sizes = menu_ups_sizes_key(); /* the render / output running now (the rows' "Now:" help) */
 #if G6_FSR4_F4
     static uint32_t f4k_seen = 0; /* F4k: a row's "Last: ..." changed; F4s step 4: FSR3's state (the Generator row) */
-    const uint32_t f4k = __atomic_load_n(&g_f4k_last_seq, __ATOMIC_ACQUIRE) * 8u + (uint32_t)f4s_menu_state();
+    const uint32_t f4k = __atomic_load_n(&g_f4k_last_seq, __ATOMIC_ACQUIRE) * 8u + (uint32_t)f4s_menu_state()
+                         ^ ((uint32_t)menu_f4fg_mult() << 20) /* F6g: the Frame gen row's live ON X2 / X3 / X4 */
+        ;
 #else
     const uint32_t f4k = 0, f4k_seen = 0;
 #endif

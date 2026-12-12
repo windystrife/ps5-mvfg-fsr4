@@ -191,14 +191,18 @@ int main(void) {
                                        "ps5-fg-uimaskdebug",  "ps5-fg-capture",       "ps5-fg-dcbdump",
                                        "ps5-mv-calib",        "ps5-fg-allow-weather-fix", "ps5-fg-test-copy",
                                        "ps5-fg-test-stage3",  "ps5-fg-test-cavemove", "ps5-fg-profile-s30",
-                                       "ps5-fg-profile-s27"};
+                                       "ps5-fg-profile-s27",  "ps5-fg-noshadowedge",  "ps5-fg-noshadowhold",
+                                       "ps5-fg-nostillmean",  "ps5-fg-motion-nofillfix", "ps5-fg-notemporal",
+                                       "ps5-fg-nominimapring", "ps5-fg-holdalways",   "ps5-fg-drivelog",
+                                       "ps5-fg-fsr3-noshadowhold", "ps5-fg-fsr3-nocarrelight", "ps5-fg-fsr3-nocarroad"};
     static const char *const STAY[] = {"ps5-fg-testpad",      "ps5-fg-nopssr",        "ps5-fg-keep-pssr",
                                        "ps5-fg-fsr3-fillfix", "ps5-fg-hdr",           "ps5-fg-sdr",
                                        "ps5-fg-profile-balanced", "ps5-fg-profile-default", "ps5-fg-profile-s",
                                        "ps5-fg-profile-s3x",  "ps5-fg-xml-0c65f701",  "ps5-fg-patch-closefix-off",
                                        "ps5-fg-patch-pssr-off", "ps5-fg-mvfg",        "ps5-fg-rcas-med",
                                        "ps5-fg-presets",      "ps5-fg-test",          "ps5-fg-nouimask",
-                                       "ps5-fg-noguard",      "ps5-lsfg",             "ps5-framegen-logs/keep"};
+                                       "ps5-fg-noguard",      "ps5-lsfg",             "ps5-framegen-logs/keep",
+                                       "ps5-fg-fsr3-nofillfix"};
     for (size_t i = 0; i < sizeof(GONE) / sizeof(GONE[0]); i++)
         mk(GONE[i]);
     for (size_t i = 0; i < sizeof(STAY) / sizeof(STAY[0]); i++)

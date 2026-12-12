@@ -580,7 +580,14 @@ static void *sensors_loop(void *arg) {
                 misses ? "counting misses (5 in a row end the readings)" : "it is still there, the readings go on");
         }
         sleep_ms(1000);
-        if (!sensors_wanted() || sensors_launcher_running()) {
+        /* F5f: the custom fan - held by this payload only while no auto-launcher runs (that one holds it then) */
+        const int launcher = sensors_launcher_running();
+        char fmsg[192];
+        if (launcher)
+            fan_forget();
+        else if (fan_step(fmsg, sizeof(fmsg)))
+            out("%s", fmsg);
+        if (!sensors_wanted() || launcher) {
             sensors_reset();
             continue;
         }
@@ -591,6 +598,11 @@ static void *sensors_loop(void *arg) {
     }
     out("stats overlay: the game closed - the sensor readings stop%s%s%s\n", why[0] ? " (first miss: " : "", why,
         why[0] ? ")" : "");
+    {
+        char fmsg[192];
+        if (!sensors_launcher_running() && fan_release(fmsg, sizeof(fmsg))) /* F5f: this payload exits next */
+            out("%s", fmsg);
+    }
     return NULL;
 }
 /* right after a good module load, so the overlay has its readings from the start (a thread: the registration watch

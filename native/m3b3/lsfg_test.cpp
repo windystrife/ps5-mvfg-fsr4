@@ -297,6 +297,23 @@ static bool g_f4q_diet = false;
 static uintptr_t g_f4q_gsrc = 0;
 static bool g_f4q_prev_ok = false;
 static uint64_t g_f4q_pseq[3] = {~0ull, ~0ull, ~0ull};
+/* F5 (THIET-KE-F5-X3-FSR3.md): the x3 layout - the diet store with two outputs by generation and both of MOTION's
+ * pyramids, FSR4 with its 1440p pairs only (Output held at 1440P). g_f5_x3: decided at module start with g_f4q_diet
+ * (which is then true too: every diet path runs as it does for x2), asked by /data/ps5-fg-f4-x3. g_f5_x3_ready: FSR3
+ * has its second generation's resolve sets on that store (fsr3.inc fsr3_init, the frame worker) - only then may a block
+ * carry two generated frames (fsr4/fsr4_f4s.inc f5_gens_cap) */
+static bool g_f5_x3 = false;
+static volatile bool g_f5_x3_ready = false;
+/* F5d (THIET-KE-F5D-X4.md): the x4 layout - the x3 layout (g_f5_x3 is true with it) and a third output by generation,
+ * asked by /data/ps5-fg-f4-x4, decided at module start with g_f4q_diet (fsr4_f4.inc f4q_diet_decide). g_f5_x4_ready
+ * (S4): FSR3 has the third generated frame's passes, images and sets on that store (fsr3.inc fsr3_init: MOTION's third
+ * pyramid, of_ab2, the FSR3_X4 passes) - only then may a block carry three (fsr4/fsr4_f4s.inc f4s_fsr3_block); false,
+ * the x4 store runs x3 */
+static bool g_f5_x4 = false;
+static volatile bool g_f5_x4_ready = false;
+/* F5d S7: /data/ps5-fg-f4-x4 was there at module start and tried (f4q_diet_decide) - with g_f5_x4 false the x4 layout
+ * did not fit (the FSR4 log's "F5: x4 asked" line says why): the menu's Frame gen row at ON X4 says so (menu.inc) */
+static bool g_f5_x4_asked = false;
 /* F4j: UNLOCK FG 120HZ (Mode 60 -> 120 with MOTION beside FSR4, the base below 60): the generated frame's phase follows
  * the real frame rate - t = 1 - vblank / (EMA of the game's flip intervals), 0.5 .. 0.75 - because it is shown one
  * vblank before the next real frame, not halfway. Set by poll_live_switches (adapt), measured by flip_hook

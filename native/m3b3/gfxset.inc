@@ -7,7 +7,7 @@
  * own definitions) and writes /data/ps5-framegen-logs/ps5-gfxset.txt:
  *   - the object, its first word (a vtable in the image: the settings manager) and that table's first 12 slots, then
  *     every member with its definition's default - once;
- *   - every change of a member (the owner changes rows in the MVFG Settings tab);
+ *   - every change of a member (the owner changes rows in the Graphics Settings tab);
  *   - the reader's calls in 10 s (about the frame count: it runs every frame; 0 but at a change: on events);
  *   - P3: one A/B record per change, or per group of changes less than 10 s apart: the 5 s before the first against
  *     seconds 3..6 after the last - real fps and frame ms, GPU ms and busy %, draws, the bound guessed from them, and

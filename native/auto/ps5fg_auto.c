@@ -282,13 +282,19 @@ static void nap(unsigned s) {
 
 #include "../one/sensors.inc" /* the stats overlay's readings (shared with the one payload, ps5fg.c) */
 
-/* the readings, once a second while the overlay is on and the game runs */
+/* the readings, once a second while the overlay is on and the game runs; F5f: the custom fan, the game running or not
+ * (sensors.inc fan_step: nothing at all without a /data/ps5-fg-fan-<C> switch) */
 static void *sensors_thread(void *arg) {
     (void)arg;
     sensors_resolve();
     int logged = 0;
     for (;;) {
         sleep(1);
+        {
+            char fmsg[192];
+            if (fan_step(fmsg, sizeof(fmsg)))
+                logf_("%s", fmsg);
+        }
         if (!sensors_wanted() || find_game() <= 0) {
             sensors_reset();
             continue;

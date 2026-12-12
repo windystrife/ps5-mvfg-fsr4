@@ -26,6 +26,12 @@
 #else
 #include "gamegfx_file.h"
 #endif
+/* F5f: the Fan row's values and switches, shared with the payload's rewrite loop (native/one/sensors.inc) */
+#if __has_include("../one/fan_switch.h")
+#include "../one/fan_switch.h"
+#else
+#include "fan_switch.h"
+#endif
 
 #define MD_W 1024
 #define MD_H 1152
@@ -102,8 +108,12 @@ enum
                   * chapter; /data/ps5-fg-patch-weather-story, next launch; one weather patch at a time with
                   * IT_WEATHER) */
     IT_GFXTAB,   /* upscaling (F4z, from upstream V0.10 TEST 5V): the game's hidden Graphics page as the first tab of its
-                  * Settings menu, MVFG (/data/ps5-fg-patch-gfxtab, gfxtab.inc, next launch) */
+                  * Settings menu, Graphics Settings (/data/ps5-fg-patch-gfxtab, gfxtab.inc, next launch) */
     IT_GAMEGFX,  /* upscaling (F4z2 part B): an action row -> the Game graphics page (page 5; md_build_gg_pages) */
+    IT_FAN,      /* tuning (F5f): the custom fan threshold, AUTO / 70..50 C (/data/ps5-fg-fan-<C>, fan_switch.h; the
+                  * payload / auto-launcher writes it to the fan controller, sensors.inc) */
+    IT_FGMULT,   /* main, F4 builds (F5g): the generated-frame count in UNLOCK FG 120HZ on the x3 / x4 layout, live -
+                  * DYNAMIC (by the frame rate) / X2 (/data/ps5-fg-f5-nodyn) / X3 (-f5-pin3) / X4 (-f5-pin4) */
     IT_COUNT
 };
 /* the rows' values (a row's last name, past the ones a press steps through, is shown only: switches set by hand that
@@ -290,7 +300,8 @@ static const md_item MD_IT[IT_COUNT] = {
      "Test. SKIP: the game’s TAA is not computed under FSR4.\nAlpha stays old; TAA ghosts briefly after. At once."},
     {"▦", "Launch upscale", 2, {"OFF", "TO 1440P"},
      "TO 1440P: 1260P / 1188P / 1116P render into a 1440p\noutput, so FSR4 can run (untested). At the next launch."},
-    {"✦", "Frame gen", 2, {"OFF", "ON"}, ""}, /* F4i; help: MD_F4FG_HELP (md_page_set) */
+    /* F4i; F5: ON X3; F5d: ON X4; help: MD_F4FG_HELP / MD_F5_X3_HELP / MD_F5_X4_HELP (md_page_set) */
+    {"✦", "Frame gen", 4, {"OFF", "ON", "ON X3", "ON X4"}, ""},
     {"◉", "Capture comparison", 0, {}, /* F4k; help: the last run's result once there is one (md_page_set) */
      "Stand still. Shoots each upscaler in turn (~30 s),\nthen restores your pick. Files: /data/ps5-fg-compare."},
     {"◉", "Capture frame gen set", 0, {},
@@ -308,10 +319,18 @@ static const md_item MD_IT[IT_COUNT] = {
     {"☀", "Story Mode Weather Fix", 2, {"OFF", "ON"},
      "The season follows the story chapter, not winter all\ngame (VI-Patch’s fix). Next launch; Dynamic weather off."},
     {"☰", "Graphics menu", 2, {"OFF", "ON"},
-     "The game’s hidden Graphics page as a first tab, MVFG,\nin its Settings menu. Experimental. Applies next launch."},
+     "The game’s hidden Graphics page as the first tab of its\nSettings menu. Experimental. Applies next launch."},
     {"▦", "Game graphics", 0, {}, /* F4z2 part B: help from md_build_gg_pages (the page's state) */
      "The game’s own graphics settings, each one lower than\nits own value if you like (kittygasm’s keys). Next launch."},
+    /* F5f: values k_fan_names (fan_switch.h); AUTO writes nothing unless a threshold was held */
+    {"≋", "Fan", FAN_NVALS, {"AUTO", "70°C", "65°C", "60°C", "55°C", "50°C"},
+     "Lower: the fan spins up earlier - cooler and louder.\nAUTO: the console’s own, 77 C. Held by launcher/payload."},
+    /* F5g: live; X3 / X4 need the x3 / x4 layout (Frame gen ON X3 / ON X4) - without it X4 is x3, and both are x2.
+     * F6f: picking X3 / X4 with Frame gen ON (Generator FSR3) raises Frame gen to ON X3 / ON X4 (menu.inc) */
+    {"✦", "Multiplier", 4, {"DYNAMIC (BETA)", "X2", "X3", "X4"},
+     "UNLOCK FG 120HZ, FSR3. DYNAMIC (beta): by frame rate.\nX3: 40 real fps, X4: 30. X2 / X3 / X4: its layout next launch."},
 };
+static_assert(FAN_NVALS == 6, "the Fan row's values are k_fan_names");
 /* the Render resolution row's values, the highest first: the row starts at the one the game launched with */
 static const char *const MD_RENDER_VALS[3] = {"1440P", "1080P", "720P"};
 /* the help of the rows whose values differ most: one a value */
@@ -348,6 +367,30 @@ static const char *const MD_COLOR_F4_OFF_HELP =
 #endif
 /* F4i: the Frame gen row's help - [its value][MOTION runs beside FSR4 this session] - and, while it runs, the Mode
  * row's names and help (one generated frame a real frame; none in 40 -> 120: two do not fit beside FSR4) */
+/* F6g (owner 12-12): the row reads OFF / ON - its value keeps the layout (1 ON, 2 ON X3, 3 ON X4: the switches, the
+ * help below; the Multiplier row raises it for FSR3, menu.inc) and every ON value shows what runs now: [f4fg_mult] */
+static const char *const MD_F4FG_ON_NAMES[5] = {"ON", "ON", "ON X2", "ON X3", "ON X4"};
+/* a press: OFF from any ON; from OFF, ON at the layout it had (last_on 1..3), else 1 */
+static inline int md_f4fg_press(int cur, int last_on)
+{
+    return cur >= 1 ? 0 : last_on >= 1 && last_on <= 3 ? last_on : 1;
+}
+/* the layout the Multiplier row asks for (menu.inc menu_write_switches, the next launch): with Frame gen ON (f4fg 1..3)
+ * and Generator FSR3 - X4 (mult 3) ON X4; X3 (2) at least ON X3 (ON X4 can run x3); F6g: X2 (1) plain ON (the x2
+ * layout: Output 4K's pairs back) unless Mode 40->120, which runs on the x3 layout; DYNAMIC (0) leaves it. MOTION
+ * (the row greyed at X2) and OFF leave it too */
+static inline int md_f4fg_layout(int f4fg, bool fsr3, int mult, bool mode_40_120)
+{
+    if (f4fg < 1 || f4fg > 3 || !fsr3)
+        return f4fg;
+    if (mult == 3)
+        return 3;
+    if (mult == 2)
+        return f4fg < 2 ? 2 : f4fg;
+    if (mult == 1 && !mode_40_120)
+        return 1;
+    return f4fg;
+}
 static const char *const MD_F4FG_HELP[2][2] = {
     {"MOTION frame generation beside FSR4, 30→60. ON: at the\nnext launch, with PERF 1080P / PERF 720P.",
      "OFF at the next launch: real frames only then.\nIt runs this session until the game closes."},
@@ -364,6 +407,28 @@ static const char *const MD_MODE_FG_HELP[6] = {
     "No generated frames at a 60 Hz output. With Frame gen:\nMode UNLOCK FG 120HZ. No 30 fps cap, at once.",
     "No generated frames. The game’s own 30 fps.\nThe frame rate: at the next launch.",
     "Your /data switches make a mix no mode stands for.\nLeft / right picks a mode."};
+/* F5 (THIET-KE-F5-X3-FSR3.md S6): the Frame gen row at ON X3 (/data/ps5-fg-f4-x3, next launch) - [the x3 layout runs
+ * this session] - and, while it runs, the Mode row's first slot: upstream's 40→120 (40 real + 2 generated), by FSR3.
+ * Without x3 that slot keeps its name 40 LOCK 120HZ: the lock at 40 on a 120 Hz screen, no generated frames */
+static const char *const MD_F5_X3_HELP[2] = {
+    "x3 at the next launch: UNLOCK 120HZ picks x2 or x3 by the\nframe rate (FSR3), 40→120 is x3. Output stays 1440P.",
+    "x3 runs (Generator FSR3): UNLOCK 120HZ picks x2 or x3 by\nthe frame rate, 40→120 is x3. Output stays 1440P."};
+static const char *const MD_F5_MODE_NAME = "40→120";
+static const char *const MD_F5_MODE_HELP =
+    "40 real fps, 2 generated after each (Generator FSR3):\n120 Hz output. With MOTION: 40 real fps, none generated.";
+/* F5d (THIET-KE-F5D-X4.md S7): the Frame gen row at ON X4 (/data/ps5-fg-f4-x4, next launch; it clears ON X3's switch
+ * and ON X3 clears it) - [0] at the next launch; [1] the x4 layout runs this session; [2] ON X4 was there at this
+ * launch and did not fit in memory (x3, else x2 runs: the FSR4 log's "F5: x4 asked" line says how much was missing);
+ * [3] Output 4K runs now - x2 only there (the owner's rule, 12-11): ON X4 holds Output at 1440P from the next launch.
+ * While x4 runs, the Mode row's UNLOCK slot: x2, x3 or x4 by the frame rate (f5_dyn_step with n_max 4, FSR3); its
+ * 40→120 slot stays x3 */
+static const char *const MD_F5_X4_HELP[4] = {
+    "x4 at the next launch: UNLOCK 120HZ picks x2, x3 or\nx4 by the frame rate (FSR3). Output stays 1440P.",
+    "x4 runs (Generator FSR3): UNLOCK 120HZ picks x2, x3\nor x4 by the frame rate, 40→120 is x3. Output 1440P.",
+    "x4 did not fit in memory this launch: x3 or x2 runs\n(the FSR4 log says why). It tries again next launch.",
+    "Output 4K is x2 only. ON X4 holds Output at 1440P\nfrom the next launch: then x2, x3 or x4 (UNLOCK 120HZ)."};
+static const char *const MD_F5_X4_UNLOCK_HELP =
+    "x2, x3 or x4 by the frame rate (Generator FSR3): 60,\n40 or 30 real fps + 1, 2 or 3; 30 + 1 if x4 is late.";
 static const char *const MD_GEN_HELP[3] = {
     "The game’s own motion vectors: the sharpest picture.\nThe character guard (Tuning) keeps the player clean.",
     "Lossless Scaling’s frame generation: the cleanest HUD\nand menus. Its flow scale (Tuning) sets its cost.",
@@ -384,6 +449,9 @@ static const char *const MD_GEN_F4_LSFG_HELP =
     "LSFG is not in the FSR4 build: MOTION runs.\nLeft / right picks MOTION or FSR3.";
 static const char *const MD_GEN_F4_OFF_HELP =
     "Frame gen does not run this session (Frame gen row).\nThe generator is picked while it runs.";
+/* F6f: the Multiplier row while the Generator row is on MOTION (x2 only) */
+static const char *const MD_FGMULT_X2_HELP =
+    "MOTION is x2 only: 1 generated after each real frame.\nPick Generator FSR3 for DYNAMIC / X3 / X4.";
 #endif
 static const char *const MD_HUD_HELP[4] = {
     "The minimap and HUD from the real frame while they\nare seen, their rectangles kept sharp.",
@@ -414,6 +482,11 @@ static const char *const MD_OUT_NOLIVE_HELP =
 static const char *const MD_OUT_NOLIVE_HELP =
     "4K output needs the game’s own 1440p launch:\nrestart the game (the menu set it back to 1440p).";
 #endif
+/* F5 / F5d (THIET-KE-F5D-X4.md 2): the x3 or x4 layout runs (Frame gen ON X3 / ON X4; FSR4 builds only - md_state.f5_x3
+ * is never set elsewhere) - FSR4 holds its 1440p pairs only, the Output row is greyed at 1440P this session. Output 4K
+ * is x2 only: Frame gen ON (x2) opens it again at the next launch, OFF is not needed (MD_OUT_NOLIVE_HELP's way) */
+static const char *const MD_OUT_X34_HELP =
+    "Frame gen x3 / x4 runs: Output stays 1440P. 4K is\nx2 only: Frame gen ON (main page), then restart.";
 /* ... PSSR runs */
 static const char *const MD_OUT_PSSR_HELP = "PSSR upscales to the game’s own output.\nShown only.";
 /* F4n (THIET-KE-F4N-4K-FG.md): the Output row while Frame gen asked at launch can give way to 4K - [0] at 1440P (MOTION
@@ -449,6 +522,11 @@ struct md_state
     /* when set (menu.inc, with what runs now): the Upscaler and Render rows' help, the greyed Output row's help */
     const char *ups_help = nullptr, *render_help = nullptr, *out_off_help = nullptr;
     bool f4fg_now = false; /* F4i: MOTION runs beside FSR4 this session (menu.inc: g_f4fg_on) */
+    bool f5_x3 = false;    /* F5: and on the x3 layout (menu.inc: g_f5_x3) - the Mode row's first slot is 40→120 */
+    bool f5_x4 = false;    /* F5d: and on the x4 layout (menu.inc: g_f5_x4; f5_x3 is true with it) */
+    bool f5_x4_short = false; /* F5d: ON X4 was there at this launch and did not fit (menu.inc: g_f5_x4_asked) */
+    int f4fg_mult = 0; /* F6g: the frames on screen a real one makes now - 2, 3 or 4 (menu.inc, as the status line's
+                        * gens + 1); 0: no generated frames now */
     int out_yield = 0;       /* F4n: g_f4n_yield (0 none, 1 can give way to 4K, 2 stopping, 3 done, 4 waits: F4q) */
     int out_gate = 0;        /* F4q: g_f4q_gate (0 idle, 1 the render step, 2 waits for the kernel, 3 open) */
     bool out_step_fail = false; /* F4q: the render step did not come (Output went back to 1440P) */
@@ -489,10 +567,29 @@ static void md_page_set(int page, const int *ids, int n, const md_state &s)
                 it.help = MD_MODE_FG_HELP[v >= 0 && v <= MODE_OTHER ? v : 0];
                 for (int j = 0; j < 6; j++)
                     it.vals[j] = MD_MODE_FG_NAMES[j];
+                if (s.f5_x3) /* F5: two generated frames fit - the slot is upstream's 40→120 again */
+                {
+                    it.vals[MODE_40_120] = MD_F5_MODE_NAME;
+                    if (v == MODE_40_120)
+                        it.help = MD_F5_MODE_HELP;
+                }
+                if (s.f5_x4 && v == MODE_60_120) /* F5d: UNLOCK picks x2 / x3 / x4 */
+                    it.help = MD_F5_X4_UNLOCK_HELP;
             }
         }
         else if (id == IT_F4FG)
-            it.help = s.f4fg_yield ? MD_F4FG_YIELD_HELP : MD_F4FG_HELP[v == 1 ? 1 : 0][s.f4fg_now ? 1 : 0];
+        {
+            /* F6g: ON, ON X3 and ON X4 all read as what runs now (OFF stays OFF) */
+            for (int j = 1; j < it.nvals && j < MD_MAX_VALS; j++)
+                it.vals[j] = MD_F4FG_ON_NAMES[s.f4fg_mult >= 0 && s.f4fg_mult <= 4 ? s.f4fg_mult : 0];
+            it.help = s.f4fg_yield ? MD_F4FG_YIELD_HELP
+                      : v == 3    ? MD_F5_X4_HELP[s.f5_x4                ? 1 /* F5d: ON X4 runs */
+                                                   : s.f5_x4_short        ? 2 /* ...did not fit this launch */
+                                                   : s.out_now == OUT_4K ? 3 /* ...Output 4K: x2 only */
+                                                                          : 0]
+                      : v == 2 ? MD_F5_X3_HELP[s.f5_x3 && !s.f5_x4 ? 1 : 0] /* F5: ON X3 (x4 runs: the next launch's) */
+                               : MD_F4FG_HELP[v == 1 ? 1 : 0][s.f4fg_now ? 1 : 0];
+        }
         else if (id == IT_F4K_CMP && s.f4k_help)
             it.help = s.f4k_help;
         else if (id == IT_F4R_KIT) /* F4r */
@@ -528,6 +625,15 @@ static void md_page_set(int page, const int *ids, int n, const md_state &s)
                       : v == GEN_LSFG ? MD_GEN_F4_LSFG_HELP
                                       : MD_GEN_F4_MOTION_HELP;
         }
+        /* F6f (owner 12-12): DYNAMIC / X3 / X4 are FSR3's, so every value reads X2, greyed, while the Generator row is
+         * on MOTION - a pick for the next launch too */
+        else if (id == IT_FGMULT && s.v[IT_GEN] != GEN_FSR3)
+        {
+            it.greyed = true;
+            for (int j = 0; j < it.nvals && j < MD_MAX_VALS; j++)
+                it.vals[j] = "X2";
+            it.help = MD_FGMULT_X2_HELP;
+        }
 #else
         else if (id == IT_GEN)
             it.help = MD_GEN_HELP[v >= 0 && v <= GEN_FSR3 ? v : 0];
@@ -540,7 +646,9 @@ static void md_page_set(int page, const int *ids, int n, const md_state &s)
         {
             const int o = v == OUT_4K ? OUT_4K : OUT_1440;
             it.help = MD_OUT_HELP[o][s.out_now >= 0 && s.out_now != o];
-            if (s.out_off)
+            if (s.f5_x3 && s.out_off_help != MD_OUT_PSSR_HELP) /* F5 / F5d: x3 / x4 run with Output 1440P only */
+                it.greyed = true, it.help = MD_OUT_X34_HELP;
+            else if (s.out_off)
                 it.greyed = true, it.help = s.out_off_help ? s.out_off_help : MD_OUT_OFF_HELP;
             else if (o == OUT_4K && (s.out_gate == 2 || s.out_yield == 4)) /* F4q: waits for the kernel */
                 it.help = MD_OUT_YIELD_HELP[2];
@@ -596,7 +704,9 @@ static void md_build_pages(const md_state &s)
 #if G6_FSR4_F4
     /* F4i: an FSR4 build's Frame gen row (MOTION beside FSR4, next launch); F4s step 4: the Generator row under it -
      * MOTION / FSR3, live */
-    static const int MAIN[] = {IT_PRESET, IT_MODE, IT_F4FG, IT_GEN, IT_RCAS, IT_COLOR, IT_TUNING, IT_UPSCALE, IT_PATCHES};
+    /* F5g: the Multiplier row under Frame gen - ten rows (MD_MAX_ITEMS) */
+    static const int MAIN[] = {IT_PRESET, IT_MODE,   IT_F4FG,    IT_FGMULT, IT_GEN,
+                               IT_RCAS,   IT_COLOR,  IT_TUNING,  IT_UPSCALE, IT_PATCHES};
     /* F4 builds keep the Launch resolution row and its launch upscale (F4g) under it - v0.9's main dropped the row
      * (below); FSR4's launch pairs need it until a live render switch is known clean (F4r). Ten rows (MD_MAX_ITEMS) */
     static const int PATCHES[] = {IT_RES,     IT_F4LUP,  IT_OVERLAY, IT_BLUR, IT_SKIPINTRO,
@@ -624,6 +734,7 @@ static void md_build_pages(const md_state &s)
     if (gen == GEN_LSFG && s.hdr)
         tuning[n++] = IT_LSFGHDR;
     tuning[n++] = IT_ANTILAG;
+    tuning[n++] = IT_FAN; /* F5f: at most 9 rows here (LSFG in HDR: 8 before it) */
     tuning[n++] = IT_SAVE;
     md_page_set(0, MAIN, (int)(sizeof(MAIN) / sizeof(MAIN[0])), s);
     md_page_set(1, tuning, n, s);
@@ -641,11 +752,13 @@ static void md_build_pages(const md_state &s)
     up[m++] = IT_ULKEEP;
     up[m++] = IT_GFXTAB; /* F4z: the game's Graphics page in its Settings menu (next launch) */
     up[m++] = IT_GAMEGFX; /* F4z2 part B: -> the Game graphics page (7 + 3 = 10 rows at most here) */
-    /* F4k: the comparison capture's action rows; F4r: the render-switch test. The F4c / F4e / F4f test rows (FSR4
-     * jitter, FSR4 exposure, Game TAA under FSR4) left the page at the merge of v0.9 to make room for Texture detail and
-     * Keep after restart: their defaults stay, and their switches (/data/ps5-fg-fsr4-jit-*, -exp-step, -skip-taa) work */
+    /* F4k: the comparison capture's action rows. The F4c / F4e test rows (FSR4 jitter, FSR4 exposure) left the page at
+     * the merge of v0.9 to make room for Texture detail and Keep after restart: their defaults stay, and their switches
+     * (/data/ps5-fg-fsr4-jit-*, -exp-step) work. F5e (owner, 2026-12-11): Game TAA under FSR4 (F4f, RUN / SKIP,
+     * /data/ps5-fg-fsr4-skip-taa) is back on the page so its state shows; it takes the place of F4r's render-switch
+     * test row (IT_F4R_KIT, a three-minute developer capture: the page holds MD_MAX_ITEMS rows) */
     if (G6_FSR4_F4 && m + 3 <= MD_MAX_ITEMS)
-        up[m++] = IT_F4K_CMP, up[m++] = IT_F4R_KIT, up[m++] = IT_F4K_FG;
+        up[m++] = IT_F4TAA, up[m++] = IT_F4K_CMP, up[m++] = IT_F4K_FG;
     md_page_set(4, up, m, s);
 }
 /* the row an item is on (-1: not on that page now) */
@@ -732,7 +845,7 @@ struct md_gg
     bool on_start;  /* gamegfx */
     bool any_start; /* gamegfx, seriess or seriess-low, without -off: the piece should be in */
     bool lightgfx;  /* Lighter shadows at this launch (patches.inc's rule): two rows held */
-    bool gfxtab;    /* the game's MVFG tab at this launch (patch-gfxtab) */
+    bool gfxtab;    /* the game's Graphics Settings tab at this launch (patch-gfxtab) */
     bool keytest;   /* /data/ps5-fg-test-preset-key-s: every row only notes (seriess.inc n4) */
     ss_bits skip;   /* /data/ps5-fg-seriess-skip.txt's bits */
     bool file_big;  /* /data/ps5-fg-game-graphics.txt over GG_MAX_BYTES */
@@ -784,7 +897,7 @@ static const char *const MD_GG_PRESET_PRO_HELP = "A PS5 Pro keeps the game’s v
 /* a row's second line */
 static const char *const MD_GG_L2_NEXT = "Applies at the next launch.";
 static const char *const MD_GG_L2_CHILD = "Applies at the next launch. Not proven on this console.";
-static const char *const MD_GG_L2_TAB = "Next launch here; at once in the game’s MVFG tab.";
+static const char *const MD_GG_L2_TAB = "Next launch here; at once in the game’s Graphics tab.";
 static const char *const MD_GG_L2_SUN = "MEDIUM is the cheapest (1280); LOW is 1536.";
 static const char *const MD_GG_L2_KEPT = "Kept: the game’s own value is already lower.";
 static const char *const MD_GG_L2_BACK = "The game changed it back; again at the next launch.";
@@ -835,7 +948,7 @@ static int md_gg_bit_of(const char *name)
             return k_ss_rows[i].bit;
     return -1;
 }
-/* the rows the game's MVFG tab does not have (gfxtab.inc: gfxrows.json's titled rows are every page row but these) */
+/* the rows the game's Graphics Settings tab does not have (gfxtab.inc: gfxrows.json's titled rows are every page row but these) */
 static bool md_gg_in_tab(int bit) /* F4z3: the full list's rows are not in the tab either */
 {
     if (bit < 0 || bit >= SS_NROWS)
@@ -1741,6 +1854,8 @@ struct md_stats_view
     int draws = -1, dapx = -1;              /* draw packets a frame; dapx: % of multi-draw packets (a floor then) */
     long long prims = -1;                   /* primitives sent a frame (prims=, before culling); -1: unknown */
     int papx = -1;                          /* % of the draws whose primitives were guessed (papx=) */
+    int gpu_pct = -1;                       /* F5f: GPU busy % over ~1 s (rstat_gpu.h, an upper bound); < 0: unknown */
+    bool f5h = false;                       /* F5h: x4's fallback runs - GEN reads "(X2/30)" after its number */
     int hdr = -1;                           /* OUT: 1 HDR 10-bit, 0 SDR 8-bit */
     bool bottom = false;                    /* the rows against the screen's bottom edge */
 };
@@ -1861,6 +1976,7 @@ enum
     MBF_CPU_PCT,
     MBF_GPU_C,
     MBF_GPU_MHZ,
+    MBF_GPU_PCT, /* F5f: GPU busy %, a second cont value under GPU (CPU 66°C 26% | GPU 61°C 2230MHz 63%) */
     MBF_FAN,
     MBF_RENDER,
     MBF_DRAW,
@@ -1872,7 +1988,8 @@ enum
 };
 static const mb_field k_mb_fields[MBF_COUNT] = {
     {"FRAME", MB_PERF, false}, {"REAL", MB_PERF, false},  {"GEN", MB_PERF, false},    {"CPU", MB_CPU, false},
-    {"CPU", MB_CPU, true},     {"GPU", MB_GPU, false},    {"GPU", MB_GPU, true},      {"FAN", MB_PWR, false},
+    {"CPU", MB_CPU, true},     {"GPU", MB_GPU, false},    {"GPU", MB_GPU, true},      {"GPU", MB_GPU, true},
+    {"FAN", MB_PWR, false},
     {"RENDER", MB_PERF, false}, {"DRAW", MB_GPU, false},  {"PRIM", MB_GPU, false},    {"UPS", MB_PERF, false},
     {"APU", MB_PWR, false},    {"OUT", MB_PERF, false}};
 #define MB_ARROW "\xE2\x86\x92"
@@ -1926,6 +2043,15 @@ static bool mb_ups(char *b, size_t n, const md_stats_view &v)
         put(snprintf(b + len, n - len, "%s", ul));
     return len > 0;
 }
+#define MB_BG_A (96.f / 255.f) /* the band's black: 38 % (it was 180/255 = 71 % until F5e) */
+/* a piece of the bar's text over the lighter band: a soft black shadow 2 px down and right, then the text */
+static void mb_text(uint16_t *cv, float x, float y, const char *s, md_rgb k)
+{
+    g_md_text_a = 0.6f;
+    md_text(cv, MF_STAT, x + 2.f, y + 2.f, s, md_rgb{0, 0, 0}, 0.f);
+    g_md_text_a = 1.f;
+    md_text(cv, MF_STAT, x, y, s, k, 0.f);
+}
 /* the rows it took (0: nothing to show) */
 static int md_render_bar(uint16_t *cv, const md_stats_view &v)
 {
@@ -1951,12 +2077,14 @@ static int md_render_bar(uint16_t *cv, const md_stats_view &v)
         snprintf(put(MBF_REAL, WHITE), 64, "%d", v.real_fps);
     /* GEN: FRAME - REAL as the two round (format_gen), "0.0" while frame generation is off */
     const unsigned gt = tt > rt ? tt - rt : 0u;
+    /* F5h: the dynamic count's x4 fallback (30 real + 1 generated, 2 vblanks each) - MF_STAT has no '+' */
+    const char *const gx = v.f5h && v.fg_on ? " (X2/30)" : "";
     if (v.f4 && !v.fg_on)
         snprintf(put(MBF_GEN, WHITE), 64, "0.0");
     else if (rt && tt)
-        snprintf(put(MBF_GEN, WHITE), 64, "%u.%u", gt / 10u, gt % 10u);
+        snprintf(put(MBF_GEN, WHITE), 64, "%u.%u%s", gt / 10u, gt % 10u, gx);
     else if (v.total_fps >= 0 && v.real_fps >= 0)
-        snprintf(put(MBF_GEN, WHITE), 64, "%d", v.total_fps - v.real_fps);
+        snprintf(put(MBF_GEN, WHITE), 64, "%d%s", v.total_fps - v.real_fps, gx);
     if (v.cpu_c >= 0)
         snprintf(put(MBF_CPU_C, md_level_col(v.cpu_c, 70, 85)), 64, "%d°C", v.cpu_c);
     if (v.cpu_pct >= 0)
@@ -1965,6 +2093,8 @@ static int md_render_bar(uint16_t *cv, const md_stats_view &v)
         snprintf(put(MBF_GPU_C, md_level_col(v.gpu_c, 70, 85)), 64, "%d°C", v.gpu_c);
     if (v.gpu_mhz > 0)
         snprintf(put(MBF_GPU_MHZ, WHITE), 64, "%dMHz", v.gpu_mhz);
+    if (v.gpu_pct >= 0 && v.gpu_pct <= 100) /* F5f */
+        snprintf(put(MBF_GPU_PCT, WHITE), 64, "%d%%", v.gpu_pct);
     if (v.fan_pct >= 0)
         snprintf(put(MBF_FAN, md_level_col(v.fan_pct, 70, 90)), 64, "%d%%", v.fan_pct);
     if (v.rin_w && v.rin_h)
@@ -2065,7 +2195,9 @@ static int md_render_bar(uint16_t *cv, const md_stats_view &v)
         else
             row_w[nrows - 1] += sep_span + cells[i].w;
     row_first[nrows] = nc;
-    /* 4. the band behind the rows: black at 180/255 (overlay_mod.cpp kBgAlpha), as wide as the longest row */
+    /* 4. the band behind the rows, as wide as the longest row: black at MB_BG_A (F5e, owner 2026-12-11: lighter than
+     * overlay_mod.cpp's kBgAlpha 180/255, so the game shows through; the text gets md_stext's shadow in step 5 to stay
+     * readable over a bright picture) */
     float wmax = 0.f;
     for (int r = 0; r < nrows; r++)
         wmax = md_max(wmax, row_w[r]);
@@ -2077,7 +2209,7 @@ static int md_render_bar(uint16_t *cv, const md_stats_view &v)
         int y0 = (int)top, y1 = (int)(top + (float)nrows * row_h);
         md_box(x0, y0, x1, y1);
         uint16_t bg[4] = {0, 0, 0, 0};
-        md_over(bg, md_rgb{0, 0, 0}, 180.f / 255.f);
+        md_over(bg, md_rgb{0, 0, 0}, MB_BG_A);
         for (int y = y0; y < y1; y++)
             for (int x = x0; x < x1; x++)
                 memcpy(md_px(cv, x, y), bg, 8);
@@ -2095,13 +2227,13 @@ static int md_render_bar(uint16_t *cv, const md_stats_view &v)
             if (i > row_first[r])
             {
                 x += sep_gap;
-                md_text(cv, MF_STAT, x, y, "|", md_rgb{191, 191, 191}, 0.f);
+                mb_text(cv, x, y, "|", md_rgb{191, 191, 191});
                 x += sep_w + after_sep;
             }
             const cell &c = cells[i];
             for (int k = 0; k < c.n; k++)
             {
-                md_text(cv, MF_STAT, x, y, c.p[k].text, c.p[k].k, 0.f);
+                mb_text(cv, x, y, c.p[k].text, c.p[k].k);
                 x += c.p[k].w + c.gap[k];
             }
         }

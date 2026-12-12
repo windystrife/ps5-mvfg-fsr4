@@ -11,7 +11,28 @@
  * this round holds a timestamp 64 frames old, which fails the order.
  * GPU bound (3.3): the label still short of N-1 at the flip hook's entry of frame N, or the worker waited >= 2 ms
  * after the hook returned before frame N's label landed (only when it had to wait at all); never a frame the module's
- * own limiter held. */
+ * own limiter held.
+ *
+ * GPU BUSY % (F5f, the stats bar's GPU NN%): busy / wall over the second's frames that have both a span and a latency.
+ *   wall_N = span_N + gfg_N                       = end_N - end_(N-1) on the GPU clock (the frame's whole period)
+ *   lat_N  = t_label_seen_N - t_submit_N          (CPU clock) t_submit = the first SubmitDcb after the flip hook's
+ *            return (rs_submit_tsc), else the hook's return; t_label_seen = when the worker saw label N land
+ *   busy_N = min(span_N, lat_N) + gfg_N
+ * Why it is the GPU's work: the game puts a frame's commands into the GPU with one kick after its flip call (E_N is
+ * written into that DCB inside the hook, so the GPU cannot start it earlier). The GPU starts frame N at
+ * max(submit_N, X_(N-1)) and ends it at E_N (the label right behind), so its true time on frame N is
+ *   E_N - max(submit_N, X_(N-1)) = min(E_N - submit_N, span_N).
+ * The CPU times only move the bound one way: t_label_seen >= the landing, t_submit <= the real submit - so lat_N >=
+ * E_N - submit_N and busy_N is an UPPER bound of the GPU's time in every regime:
+ *   GPU-bound: the next frame is in before the GPU is free (submit_N <= X_(N-1)): lat_N >= span_N, busy = wall: 100 %,
+ *              exact.
+ *   CPU-bound / limiter-held / Anti-Lag: the GPU idles from X_(N-1) to the submit; the hold sits inside the flip hook,
+ *              before t_submit, so lat_N leaves it out. Error = the label's observation lag (small when the worker had
+ *              to wait for it, up to its look when the label had already landed) + hook return -> kick when no kick
+ *              time was kept.
+ * Not counted (so not a bound on the whole GPU): work on other queues (async compute, the system), and a frame split
+ * into kicks before its flip call (the console's log: one kick a frame). Idle time inside a frame's own commands
+ * (waits) counts as busy. */
 #pragma once
 #include <stdint.h>
 #include <stdio.h>
@@ -33,6 +54,8 @@ struct rs_frame
     uint8_t looked;     /* the worker had to wait for its label */
     uint8_t have_wait;  /* wait_ns known */
     uint64_t wait_ns;   /* label landed - hook returned */
+    uint8_t have_lat;   /* F5f: lat_ns known */
+    uint64_t lat_ns;    /* F5f: label seen - the frame's submit (rs_submit_tsc), CPU clock */
 };
 struct rs_gpu_out
 {
@@ -40,7 +63,22 @@ struct rs_gpu_out
     uint32_t n_span, n_fg, n_cls, n_bound;
     uint32_t n_bad_order, n_too_long; /* spans refused */
     bool gpu_ok, gfg_ok, gb_ok;
+    /* F5f: GPU busy % (header comment): valid when n_busy >= RS_GPU_MIN */
+    uint32_t busy_pct, n_busy;
+    uint64_t busy_ticks, wall_ticks;
+    bool busy_ok;
 };
+/* F5f: the frame's submit time for lat_N - the first kick after the hook's return when it is a possible one (after the
+ * return, before the label was seen: the label lands after its DCB went in), else the hook's return. Both are <= the
+ * real submit, so lat_N only errs long */
+static inline uint64_t rs_submit_tsc(uint64_t t_ret, uint64_t t_kick, uint64_t t_lbl)
+{
+    return (t_kick >= t_ret && t_kick < t_lbl) ? t_kick : t_ret;
+}
+static inline uint64_t rs_ns_ticks(uint64_t ns) /* CPU ns -> GPU ticks (100 MHz) */
+{
+    return ns / (1000000000ull / RS_TS_HZ);
+}
 
 static inline uint32_t rs_median_u32(uint32_t *v, uint32_t n)
 {
@@ -94,7 +132,19 @@ static void rs_gpu_second(const rs_frame *f, uint32_t nf, rs_gpu_out *o)
                 else if (c->e - start >= RS_SPAN_MAX)
                     o->n_too_long++;
                 else
-                    span[o->n_span++] = rs_ticks_x100(c->e - start);
+                {
+                    const uint64_t sp = c->e - start;
+                    span[o->n_span++] = rs_ticks_x100(sp);
+                    /* F5f: the busy share - only with the latency, and the frame's FG block read right (or none) */
+                    if (c->have_lat && (rs_x_ok(c) || !c->has_x))
+                    {
+                        const uint64_t g = rs_x_ok(c) ? c->x - c->e : 0u;
+                        const uint64_t lat = c->lat_ns < RS_SPAN_MAX * 10u ? rs_ns_ticks(c->lat_ns) : RS_SPAN_MAX;
+                        o->busy_ticks += (lat < sp ? lat : sp) + g;
+                        o->wall_ticks += sp + g;
+                        o->n_busy++;
+                    }
+                }
             }
         }
         if (rs_x_ok(c))
@@ -109,6 +159,12 @@ static void rs_gpu_second(const rs_frame *f, uint32_t nf, rs_gpu_out *o)
     o->gpu_x100 = o->gpu_ok ? rs_median_u32(span, o->n_span) : 0u;
     o->gfg_x100 = o->gfg_ok ? rs_median_u32(fg, o->n_fg) : 0u;
     o->gb_pct = o->gb_ok ? (o->n_bound * 100u + o->n_cls / 2u) / o->n_cls : 0u;
+    o->busy_ok = o->n_busy >= RS_GPU_MIN && o->wall_ticks != 0u;
+    if (o->busy_ok)
+    {
+        const uint64_t p = (o->busy_ticks * 100u + o->wall_ticks / 2u) / o->wall_ticks;
+        o->busy_pct = p > 100u ? 100u : (uint32_t)p;
+    }
 }
 
 /* the status line's keys (design 6.1), with a leading space: "-" for every number not known. prims / papx: "-" when

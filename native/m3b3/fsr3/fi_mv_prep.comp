@@ -7,8 +7,16 @@
 // Storing BOTH nearness_near (nearest occluder in the 2x2 1440p / 3x3 4K cell) AND nearness_far (farthest background
 // in the cell) as 17.0 - log2(1.0 + z_metres) gives <0.5% depth precision from 5 cm to 100 km in FP16, preserves
 // 1-texel thin poles/wires, keeps foliage sky gaps open, and eliminates uncoalesced linear SSBO gathers in fi_resolve.
+//
+// F5d (THIET-KE-F5D-X4.md S4): built again with -DFSR3_X4=1 (pass 21; with -DFROM_SNAP=1 too, pass 24) for a block with
+// three generated frames: the third key slot and lvl1c (binding 7: the third pyramid's level 1) cleared as well when
+// dir > 2. Without FSR3_X4 the source below is the pass as it was (the same SPIR-V).
 #extension GL_EXT_samplerless_texture_functions : require
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#ifndef FSR3_X4
+#define FSR3_X4 0
+#endif
 
 /* the vector field (F4s): 1280x720 by default (half a 1440p render); FSR3_MW=960 FSR3_MH=540 for fsr3_spv_f4s.h
  * (gen_fsr3_spv_h.sh: MOTION's pyramid level 1 at its 1920x1080 ring in an FSR4 build, 1080p / 720p renders - a
@@ -35,7 +43,7 @@ layout(push_constant) uniform PC
     uint flags;      // bit 3 = cut/stale, bit 9 (512u) = clear scatter buffers, bit 10 (1024u) = cut (else stale when bit 3)
     uint level;
     uint num_levels;
-    uint dir;        // gens (1 or 2)
+    uint dir;        // gens (1 or 2; 3 in the FSR3_X4 build)
     float t;
     uint w;          // 1280
     uint h;          // 720
@@ -75,6 +83,9 @@ layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D lvl1a;  // 1280x
 layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D lvl1b;  // 1280x720 g_fg_lvl[1][1]
 layout(std430, set = 0, binding = 5) writeonly buffer Keys { uint k[]; } keys;
 layout(std430, set = 0, binding = 6) buffer Tags { uint tag[256]; } tags;
+#if FSR3_X4
+layout(set = 0, binding = 7, rgba16f) uniform writeonly image2D lvl1c;  // 1280x720 g_fg_lvl[2][1]
+#endif
 
 /* as mvfg.comp pass 0 does for MOTION: NaN / Inf become the game's own no-motion value (-10000, -10000), counted in
  * tags.tag[10]; finite vectors stay as the game wrote them (as on main), the ones longer than the render is wide only
@@ -200,6 +211,13 @@ void prep(uvec2 o)
             keys.k[MN + idx] = 0u;
             imageStore(lvl1b, ivec2(o), vec4(0.0));
         }
+#if FSR3_X4
+        if (pc.dir > 2u)
+        {
+            keys.k[2u * MN + idx] = 0u;
+            imageStore(lvl1c, ivec2(o), vec4(0.0));
+        }
+#endif
     }
 
     if (o.x == 0u && o.y == 0u)

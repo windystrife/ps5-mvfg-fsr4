@@ -35,4 +35,5 @@ check FSR3 fsr3_spv.h fsr3/gen_fsr3_spv_h.sh "${FSR3_SRCS[@]}"
 check FSR3 fsr3_spv_f4s.h "fsr3/gen_fsr3_spv_h.sh with FSR3_MW=960 FSR3_MH=540 FSR3_SRW=1920 FSR3_SRH=1080 FSR3_OUT=fsr3_spv_f4s.h" \
     "${FSR3_SRCS[@]}"
 check POST post_spv.h gen_post_spv_h.sh post_rcas.comp
+check FG_COPY fg_copy_spv.h gen_fg_copy_spv_h.sh fg_copy.comp # F6g: the copy into P in its own pipeline
 exit $fail

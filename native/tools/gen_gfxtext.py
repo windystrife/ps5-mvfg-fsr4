@@ -48,7 +48,7 @@ def add(h, text, why):
 
 
 TAB = joaat("ps5fg_gfx_tab")
-add(TAB, "MVFG", "the tab's title (ours: GX_TAB_TITLE; owner, 2026-12-09: \"name the menu MVFG instead of graphics\")")
+add(TAB, "Graphics Settings", "the tab's title (ours: GX_TAB_TITLE; owner, 2026-12-11: \"Graphics Settings\", not MVFG as on 12-09)")
 # the page's three sections, as the Pro showed them top to bottom (2026-12-09): the video settings' struct (order 3),
 # the advanced graphics settings' struct (order 2), the graphics settings' rows (order 1)
 add(0x28a43c76, "Video", "the section of the video settings' rows (their struct's own attribute, getter 0x8b19230)")

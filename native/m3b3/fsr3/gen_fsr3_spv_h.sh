@@ -24,6 +24,8 @@ trap 'exit 143' TERM
 
 # Pass 15 = fi_resolve.comp (-DHW_HDR=1: lean HW 2_10_10_10 / SDR), Pass 16 = fi_resolve.comp (-DHW_HDR=0: SW HDR fallback)
 # Pass 17 = fi_mv_prep.comp (-DFROM_SNAP=1: motion + depth from MOTION's early snapshot, with PSSR)
+# Passes 18..24 (F5d, THIET-KE-F5D-X4.md S4) = passes 8..13 and 17 again with -DFSR3_X4=1: a block with three generated
+# frames (the x4 store, fsr3.inc FSR3_P_*_X4). Passes 0..17 compile from the same preprocessed source as before them.
 PASSES=(
   of_luma.comp
   of_downsample.comp
@@ -43,6 +45,13 @@ PASSES=(
   fi_resolve.comp
   fi_resolve.comp
   fi_mv_prep.comp
+  fi_of_clear.comp
+  fi_of_scatter.comp
+  fi_of_resolve.comp
+  fi_mv_prep.comp
+  fi_mv_scatter_keys.comp
+  fi_mv_scatter_write.comp
+  fi_mv_prep.comp
 )
 
 # the field / ring sizes go to every pass (the optical-flow passes do not read them); at the defaults the SPIR-V is
@@ -56,6 +65,8 @@ for i in "${!PASSES[@]}"; do
   if [ "$i" = 15 ]; then extra=(-DHW_HDR=1); fi
   if [ "$i" = 16 ]; then extra=(-DHW_HDR=0); fi
   if [ "$i" = 17 ]; then extra=(-DFROM_SNAP=1); fi
+  if [ "$i" -ge 18 ]; then extra=(-DFSR3_X4=1); fi
+  if [ "$i" = 24 ]; then extra=(-DFSR3_X4=1 -DFROM_SNAP=1); fi
   glslangValidator -V --target-env vulkan1.1 "${sizes[@]}" "${extra[@]}" -o "$out.raw" "$src" > "$log" || { cat "$log"; exit 1; }
   spirv-opt -Os --strip-debug --target-env=vulkan1.1 "$out.raw" -o "$out"
   spirv-val --target-env vulkan1.1 "$out"
@@ -99,6 +110,8 @@ with out_path.open("w") as f:
         w = struct.unpack("<%dI" % (len(b) // 4), b)
         sizes.append(len(w))
         tag = " (HW_HDR=1)" if i == 15 else (" (HW_HDR=0)" if i == 16 else "")
+        if i >= 18:
+            tag = " (FSR3_X4=1, FROM_SNAP=1)" if i == 24 else " (FSR3_X4=1)"
         f.write(f"/* pass {i}: {name}{tag} ({len(w)} words) */\n")
         f.write(f"static const uint32_t g_fsr3_spv{i}[] = {{\n")
         for j in range(0, len(w), 8):

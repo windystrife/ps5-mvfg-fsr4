@@ -16,7 +16,8 @@
  *    only the copy-in and the submit stand between the game's frame and our chain.
  *  - presentation: our 4 registered buffers in rotation; before writing one, wait until VideoOut shows
  *    neither it nor a queued flip of it (the per-buffer guard: its last flip must be older than the one on
- *    screen). 3 flips per frame need that; the paced loop's two fixed pairs only fit 2.
+ *    screen). 3 flips per frame need that (4 at x4, F5d: the same 4 buffers, one on screen); the paced loop's two
+ *    fixed pairs only fit 2.
  *  - even pacing (2026-12-04, automatic): when the game runs slower than the display needs, each block's frames are
  *    spread evenly over its real-frame interval (30 -> 90 shows 90 Hz on a VRR TV, 33 -> 99 shows 99); see "even
  *    pacing" at pace_gap_ticks. A game that fills the display (40 -> 120) keeps the vblank spacing.
@@ -60,7 +61,7 @@ extern "C" uint64_t sceKernelGetTscFrequency(void);
 static uint64_t g_tsc_hz = 1596300119ull;       /* replaced by the kernel's figure */
 static uint64_t g_period_ticks = 53210004ull;   /* the base frame period; measure_refresh sets it */
 static uint64_t g_vblank_ticks = 26605002ull;   /* one vblank, measured */
-static volatile uint32_t g_gens = 1;            /* generated frames per real frame: 1 or 2 */
+static volatile uint32_t g_gens = 1;            /* generated frames per real frame: 0..2 (F5d S6: 3, x4) */
 static int32_t g_refresh_rc = -99;              /* sceVideoOutWaitVblank's rc during the measurement */
 static uint64_t g_bp_waits = 0, g_bp_wait_ns = 0;        /* hook back-pressure */
 static uint64_t g_guard_waits = 0, g_guard_timeouts = 0; /* worker per-buffer guard */
@@ -135,10 +136,12 @@ struct f4v_ctx
 static f4v_ctx g_f4v_ctx = {};
 static uint8_t g_f4v_rsrc = 0;        /* 0 the ring image, 1 P (the diet store), 2 the game's buffer, 3 the post_rcas image */
 static uint64_t g_f4v_pres_max = 0;   /* the longest present_now since the worker last read it (ns) */
-static void f4v_on_show(uint32_t b);
+/* layers: what menu_frame_copy blended into b (F5d S5: the copier fills buffers ahead, so the flip passes b's own) */
+static void f4v_on_show(uint32_t b, uint32_t layers);
 static bool f4v_busy(void);
 static bool f4v_staged(void);
 #include "f4v_pick.h"
+#include "f5_pick.h" /* F5: Frame gen's memory tier and the generated frames a block may carry (host-tested) */
 #define F4V_BUSY() f4v_busy()
 #else
 #define F4V_BUSY() false
@@ -151,7 +154,7 @@ static uint64_t g_gate_off_until = 0, g_gate_rearms = 0;
 static uint64_t g_vo_flips = 0;                              /* flips we submitted (ok) while armed */
 static int64_t g_buf_last[4] = {-1000, -1000, -1000, -1000}; /* the flip number that last showed each buffer */
 static uint32_t g_rr = 0;
-static uint64_t g_gen_made[3] = {0, 0, 0}; /* frames by how many generated frames they showed */
+static uint64_t g_gen_made[4] = {0, 0, 0, 0}; /* frames by how many generated frames they showed (F5d S6: 3, x4) */
 
 /* item 50: ONE COMMAND BUFFER PER BLOCK IN FLIGHT. ps5vk writes each dispatch's descriptor tables into the command
  * buffer's table chunks, and a reset starts the next recording at the first chunk again ("submission is
@@ -338,6 +341,21 @@ static int64_t vo_pending(int32_t handle)
         g_pending_max = p;
     return p;
 }
+/* F6e (upstream 4c177c9, Swordpdf): present_now's one-off drop of a pair left queued behind the screen; live opt-out
+ * /data/ps5-fg-nolatedrop (poll_live_switches); counted in ps5-lsfg-run.txt (late_drops) */
+static uint64_t g_late_drops = 0;
+static volatile bool g_late_drop_on = true;
+/* #153's drain in the flip hook (flip_hook's back-pressure): FSR3 at one generated frame has its own way out of a queued
+ * pair there, so the drop leaves it alone. In an FSR4 build g_fsr3_on stays false (fsr3_poll returns at once; the diet
+ * store runs FSR3 from fsr4_f4s.inc), so there the drop covers every generator, FSR3's x2 / x3 / x4 included */
+static inline bool late_hook_drains(void)
+{
+#if G6_FSR3
+    return g_fsr3_on && g_gens == 1;
+#else
+    return false;
+#endif
+}
 
 /* a flip, retried a vblank at a time while VideoOut's queue is full */
 static int32_t flip_retry(int32_t handle, int32_t index, int32_t mode, int64_t arg, int tries)
@@ -453,6 +471,32 @@ static uint64_t g_pace_waits = 0, g_pace_wait_ns = 0;
  * fixed-refresh output shows one flip per vblank whatever the spacing, so a rate its refresh does not divide (90 on
  * 120 Hz) is 3 frames in 4 vblanks either way. /data/ps5-fg-noevenpace turns the even spacing off (live). */
 static volatile bool g_even_off = false;       /* the opt-out switch (poll_live_switches) */
+/* F5c (eb_try, by worker_frame): the next frame's block built while this frame waits for the present thread */
+static volatile bool g_eb_off = false;              /* /data/ps5-fg-f5-noearly (live): the A/B, and the way back */
+static uint64_t g_eb_built = 0, g_eb_passed = 0;    /* early blocks; frames that came to their turn without one */
+static uint64_t g_eb_pwaits = 0, g_eb_pwait_ns = 0; /* a frame's waits for the present thread before its copy flag */
+#if G6_FSR4_F4
+/* F5d S5 (THIET-KE-F5D-X4.md 6, f5_pick.h f5p_*): copy first, flip after - the x4 layout by default, elsewhere with
+ * /data/ps5-fg-f5-copyfirst, nowhere with /data/ps5-fg-f5-copyfirst-off (poll_live_switches, live). Off, every path is
+ * F5c's: the present thread copies and flips one image at a time, the copy flag waits for g_present_done */
+static volatile bool g_cf_on = false;
+static int g_cf_why = 0; /* 0 off, 1 the x4 layout, 2 /data/ps5-fg-f5-copyfirst, 3 /data/ps5-fg-f5-copyfirst-off */
+static volatile bool g_cf_ok = false; /* the copier thread runs */
+static void cf_start(void); /* the copier thread, once, the first time copy first is on */
+/* the counters (the run file's "early blocks:" line): copy-first jobs, copies handed over while the image before them
+ * was not flipped yet, the time from the job's start to g_present_copied, jobs with generated frames that took the
+ * old path while copy first was on (a capture, no copier) */
+static uint64_t g_cf_jobs = 0, g_cf_ahead = 0, g_cf_copied_ns = 0, g_cf_copied_max_ns = 0, g_cf_old = 0;
+/* F5d review: the present thread's waits for the copier are bounded (f5_pick.h f5p_copy_wait, cf_wait_poll): the late
+ * ones (counted; the worker logs the first), the longest, and a copier taken as not running - copy first off for the
+ * rest of the session (g_cf_dead; the worker logs it, with the wait that decided it) */
+static volatile uint32_t g_cf_late = 0;
+static volatile uint64_t g_cf_wait_max_ns = 0;
+static volatile bool g_cf_dead = false;
+static volatile uint64_t g_cf_dead_ns = 0;
+static volatile uint32_t g_cf_dead_polls = 0;
+static bool g_cf_late_logged = false, g_cf_dead_logged = false; /* the worker (poll_live_switches) */
+#endif
 /* test aid (2026-12-05): /data/ps5-fg-noflipspace (live) turns ALL spacing off - a block's flips go out back to back
  * as before this change - for an A/B on one build, and a way back if a fixed-refresh TV ever shows repeated frames */
 static volatile bool g_space_off = false;
@@ -653,7 +697,7 @@ static bool show(int32_t handle, uint32_t b, const void *src, bool gpu_src, int3
     g_vo_flips++;
     g_pace_prev = tsc();
 #if G6_FSR4_F4
-    f4v_on_show(b); /* F4v: an armed screenshot takes this buffer (pins it; nothing is copied here) */
+    f4v_on_show(b, g_menu_last_layers); /* F4v: an armed screenshot takes this buffer (pins it; nothing is copied here) */
 #endif
     return true;
 }
@@ -926,10 +970,174 @@ static const char *fg_off_reason(void)
 #if G6_FSR4_F4
 static void f4_poll(void); /* fsr4/fsr4_f4.inc (included below, after the inline block's declarations) */
 static void f4_tick(void);
+static uint32_t f5_gens_cap(void); /* fsr4/fsr4_f4s.inc (F5): the generated frames a real one may carry, 0..2 (3: x4) */
 static void f4k_poll(void); /* fsr4/fsr4_f4k.inc: the comparison capture (F4k) */
 static void f4k_tick(void);
 static void f4v_poll(void); /* fsr4/fsr4_f4v.inc: the remote screenshot (F4v) */
 static void f4v_tick(void);
+#endif
+#if G6_FSR4_F4
+/* F5c: dynamic frame generation's poll (the worker, twice a second). A window = the frames since the last poll: the
+ * game's own interval is the window less what held the game in it - the limiter's waits in the hook and Anti-Lag's
+ * sleeps for the limiter's deadline (not its sleeps for the GPU) - a frame, in vblanks. f5_pick.h's f5_dyn_step turns
+ * the windows into 2 or 3 frames shown a real one; this returns the generated ones (n - 1). ok false: not this mode -
+ * want as the switches have it. A window of under 8 frames or over 1.5 s (a pause, a menu, a load) is no sample.
+ * F5d S6: n_max - 4 on the x4 layout once FSR3 has its third generation (f5_dyn_nmax of f5_gens_cap): x2 / x3 / x4,
+ * the limiter following (60 / 40 / 30 fps); else 3 as F5c. It comes down live with /data/ps5-fg-x3cap (g_f5_x3cap):
+ * the count is held to it at once (f5_dyn_cap), not stepped */
+static f5_dyn g_f5d = {};
+static bool g_f5d_on = false;
+static uint64_t g_f5d_t0 = 0, g_f5d_seq0 = 0, g_f5d_held0 = 0, g_f5d_polls[3] = {0, 0, 0}, g_f5d_nosample = 0;
+static uint32_t g_f5d_w_last = 0;
+static uint64_t g_f5d_held_polls = 0; /* F5e: windows the limiter / Anti-Lag held the game in (the x4 layout) */
+static uint32_t g_f5d_nmax = 3; /* the n_max of the last poll that ran (F5d: 4 on the x4 layout) */
+static volatile bool g_f5_x3cap = false; /* F5d S6: /data/ps5-fg-x3cap (poll_live_switches): x3 at the most, live */
+static uint32_t g_f5_pin = 0; /* F5g: the count the Multiplier row holds now (3 / 4; 0: none - f5_pick.h f5_pin_n) */
+/* F5h (run-f6b-1211a: x4 at 34.06 ms, 29.4 fps): x4's fallback below the dynamic count - 30 real + 1 generated, each
+ * frame 2 vblanks (poll_live_switches holds 30 -> 60 at 120 Hz, g_hold2), the limiter still at 30. f5_pick.h
+ * f5_h30_step: on after ~8 s of x4 missing 30, back by a try (60 s, then 2 .. 16 min after a failed one) */
+static f5_h30 g_f5h = {};
+static uint64_t g_f5h_polls = 0; /* windows with the fallback on */
+static void f5h_log_off(const char *why)
+{
+    flog("/data/ps5-framegen-logs/ps5-worker.txt",
+         "F5h: dynamic: x2 at 30 -> off (%s; entered %u, tries back to x4 %u, failed %u)\n", why, g_f5h.enters,
+         g_f5h.tries, g_f5h.fails);
+}
+static uint32_t f5d_poll(bool ok, uint32_t want, uint32_t n_max)
+{
+    if (!ok)
+    {
+        if (g_f5h.on)
+            f5h_log_off("the dynamic count went off");
+        f5_h30_restart(&g_f5h);
+        if (g_f5d_on)
+        {
+            g_f5d_on = false;
+            flog("/data/ps5-framegen-logs/ps5-worker.txt",
+                 "F5c: dynamic frame generation off (not UNLOCK 120HZ on the x3 layout with FSR3 at 120 Hz, or "
+                 "/data/ps5-fg-f5-nodyn)\n");
+        }
+        return want;
+    }
+    const uint64_t now = tsc(), seq = __atomic_load_n(&g_flip_seq, __ATOMIC_ACQUIRE);
+    const uint64_t held = g_limit_wait_ns + g_al_fps_sleep_ns;
+    uint32_t w = 0;
+    bool held_win = false; /* F5e: the limiter / Anti-Lag held the game for much of this window (the x4 layout only) */
+    uint64_t h_ns = 0, h_frames = 0, h_vb = 0; /* F5h: the window's length and real frames (0: no sample), a vblank */
+    if (!g_f5d_on)
+    {
+        g_f5d_on = true;
+        f5_dyn_reset(&g_f5d, 2u);
+        f5_h30_restart(&g_f5h);
+        g_f5d_nmax = n_max;
+        if (n_max >= 4u)
+            flog("/data/ps5-framegen-logs/ps5-worker.txt",
+                 "F5c: dynamic frame generation ON (UNLOCK 120HZ, the x4 layout, FSR3): x2 above 50 fps, x3 below 46, "
+                 "x4 below 33.3 (back to x3 above 35.3), by the game's own frame interval; the limiter follows (60 / 40 "
+                 "/ 30 fps)\n");
+        else
+            flog("/data/ps5-framegen-logs/ps5-worker.txt",
+                 "F5c: dynamic frame generation ON (UNLOCK 120HZ, %s, FSR3): x2 above 50 fps, x3 below 46, "
+                 "by the game's own frame interval; the limiter follows (60 / 40 fps)\n",
+                 /* F5d review: on the x4 layout with x3 at the most at the first poll (/data/ps5-fg-x3cap, or FSR3's
+                  * third generated frame not built) - not "the x3 layout"; elsewhere F5c's own words */
+                 g_f5_x4 ? "the x4 layout, x3 at the most now" : "the x3 layout");
+    }
+    else
+    {
+        const uint64_t dt_ns = TSC_NS(g_f5d_t0, now), frames = seq - g_f5d_seq0, dheld = held - g_f5d_held0;
+        const uint64_t vb_ns = g_tsc_hz ? g_vblank_ticks * 1000000000ull / g_tsc_hz : 0;
+        if (frames >= 8u && dt_ns <= 1500000000ull && vb_ns != 0)
+        {
+            const uint64_t own = (dt_ns > dheld ? dt_ns - dheld : 0) / frames;
+            const uint64_t x100 = own * 100u / vb_ns;
+            w = x100 == 0 ? 1u : x100 > 2000u ? 2000u : (uint32_t)x100;
+            /* F5e (run-f5d-1211a): held by the 30 fps limiter at x4, a GPU-bound game's sample is its CPU side alone
+             * (0.45 .. 1.22 vblanks read there) and x4 fell to x3 and came back again and again. With x4 in reach such
+             * a window may only try a step down after a wait (f5_pick.h f5_dyn_step_h); elsewhere F5c's rule */
+            held_win = n_max >= 4u && f5_dyn_held(dt_ns, dheld);
+            h_ns = dt_ns, h_frames = frames, h_vb = vb_ns;
+        }
+        else
+            g_f5d_nosample++;
+    }
+    g_f5d_t0 = now;
+    g_f5d_seq0 = seq;
+    g_f5d_held0 = held;
+    if (w != 0)
+        g_f5d_w_last = w;
+    uint32_t was = g_f5d.n;
+    if (n_max != g_f5d_nmax)
+    {
+        /* F5d S6: the top moved - /data/ps5-fg-x3cap, or FSR3's third generation came or went (never on the x3
+         * layout: n_max is 3 there from the first poll on) */
+        const bool moved = f5_dyn_cap(&g_f5d, n_max);
+        flog("/data/ps5-framegen-logs/ps5-worker.txt", "F5c: dynamic: up to x%u now (%s)%s\n", n_max,
+             n_max >= 4u                                    ? "the x4 layout with FSR3's third generated frame"
+             : __atomic_load_n(&g_f5_x3cap, __ATOMIC_ACQUIRE) ? "/data/ps5-fg-x3cap"
+                                                             : "FSR3's third generated frame is not there",
+             moved ? "; x4 -> x3 at once, not a step down" : "");
+        g_f5d_nmax = n_max;
+        was = g_f5d.n;
+    }
+    const uint64_t now_ms = g_tsc_hz >= 1000u ? now / (g_tsc_hz / 1000u) : 0;
+    const uint32_t n = f5_dyn_step_h(&g_f5d, w, held_win, 2u, n_max, now_ms);
+    if (held_win)
+        g_f5d_held_polls++;
+    g_f5d_polls[n >= 4u ? 2 : n == 3u ? 1 : 0]++;
+    if (n != was)
+    {
+        const double hz = g_vblank_ticks ? (double)g_tsc_hz / (double)g_vblank_ticks : 0.0;
+        flog("/data/ps5-framegen-logs/ps5-worker.txt",
+             "F5c: dynamic: x%u -> x%u (the game's own frame %.2f vblanks = %.1f fps%s%s; steps up %u, down %u, taken "
+             "back %u)\n",
+             was, n, (double)w / 100.0, w ? 100.0 * hz / (double)w : 0.0,
+             g_f5d.backoff_ms || g_f5d.held_backoff_ms ? ", the last step down did not hold" : "",
+             held_win && n < was ? ", a try: the limiter held the game, so that is its CPU side only" : "", g_f5d.ups,
+             g_f5d.downs, g_f5d.fails);
+    }
+    /* F5h: x4's fallback - judged on the real frames (the limiter's waits in: does 30 hold?), at x4 only */
+    {
+        const f5_h30 b = g_f5h;
+        const bool on = f5_h30_step(&g_f5h, n_max >= 4u && n >= 4u, h_ns, h_frames, h_vb, now_ms);
+        const double vbl = (double)g_f5h.last_x100 / 100.0;
+        const double fps = g_f5h.last_x100 && h_vb ? 1e11 / ((double)g_f5h.last_x100 * (double)h_vb) : 0.0;
+        if (on && !b.on && g_f5h.resumes != b.resumes)
+            flog("/data/ps5-framegen-logs/ps5-worker.txt",
+                 "F5h: dynamic: x4 -> x2 at 30 again at once (the count came back to x4 within %llu s of leaving the "
+                 "fallback: x4 had missed 30 there; resumed %u)\n",
+                 (unsigned long long)(F5H_FAIL_MS / 1000u), g_f5h.resumes);
+        else if (on && !b.on)
+            flog("/data/ps5-framegen-logs/ps5-worker.txt",
+                 "F5h: dynamic: x4 -> x2 at 30 (the real frames %.2f vblanks = %.1f fps over the last ~%u s, %u spans in "
+                 "a row at %.2f or more: x4 misses 30; now 30 real + 1 generated, each frame 2 vblanks, the limiter at "
+                 "30%s; entered %u, tries %u, failed %u)\n",
+                 vbl, fps, F5H_SPAN_WINDOWS / 2u, F5H_LATE_SPANS, (double)F5H_LATE_X100 / 100.0,
+                 g_f5h.fails != b.fails ? "; the try back to x4 failed" : "", g_f5h.enters, g_f5h.tries, g_f5h.fails);
+        if (on && g_f5h.fails != b.fails)
+            flog("/data/ps5-framegen-logs/ps5-worker.txt",
+                 "F5h: dynamic: the next try back to x4 after %llu s at 30 (failed %u)\n",
+                 (unsigned long long)(g_f5h.backoff_ms / 1000u), g_f5h.fails);
+        if (!on && b.on && g_f5h.tries != b.tries)
+            flog("/data/ps5-framegen-logs/ps5-worker.txt",
+                 "F5h: dynamic: x2 at 30 -> x4, a try (the real frames %.2f vblanks = %.1f fps over the last ~%u s: 30 "
+                 "held at x2; it fails if x4 misses 30 within %llu s; try %u)\n",
+                 vbl, fps, F5H_SPAN_WINDOWS / 2u, (unsigned long long)(F5H_FAIL_MS / 1000u), g_f5h.tries);
+        else if (!on && b.on)
+            flog("/data/ps5-framegen-logs/ps5-worker.txt",
+                 "F5h: dynamic: x2 at 30 -> x%u (the count's own step: the fallback ends; back to x4 within %llu s "
+                 "resumes it)\n",
+                 n, (unsigned long long)(F5H_FAIL_MS / 1000u));
+        if (b.t_try_ms != 0 && g_f5h.t_try_ms == 0 && g_f5h.tries == b.tries && !on && n >= 4u)
+            flog("/data/ps5-framegen-logs/ps5-worker.txt",
+                 "F5h: dynamic: the try back to x4 held %llu s (the wait after a failed try cleared)\n",
+                 (unsigned long long)(F5H_FAIL_MS / 1000u));
+        if (on)
+            g_f5h_polls++;
+        return f5_h30_gens(on, n);
+    }
+}
 #endif
 static void poll_live_switches(void)
 {
@@ -955,11 +1163,28 @@ static void poll_live_switches(void)
 #if G6_FSR4_F4
     /* F4b: the owner's rule - no generated frames in FSR4 builds. F4i: unless MOTION was built beside FSR4 at launch
      * (g_f4fg_on: the menu's Frame gen row, memory permitting), and then one at the most - the store holds outputs for
-     * x2 only - and none in 40 -> 120 (two generated frames do not fit beside FSR4) */
-    if (!g_f4fg_on || g_ival[IT_MODE] == MODE_40_120)
-        want = 0;
-    else if (want > 1)
-        want = 1;
+     * x2 only - and none in 40 -> 120 (two generated frames do not fit beside FSR4).
+     * F5: unless the launch took the x3 layout (Frame gen ON X3) and FSR3 runs: 40 -> 120 then carries two, as the
+     * mode does upstream - f5_gens_cap is 0 without Frame gen, 0 / 2 in 40 -> 120, 1 elsewhere (f5_pick.h).
+     * F5c: and UNLOCK 120HZ on that layout one or two, picked below by the frame rate (f5d_poll).
+     * F5d S6: one, two or three there on the x4 layout (Frame gen ON X4) with FSR3's third generation;
+     * /data/ps5-fg-x3cap holds it to two, live, without a relaunch (read on the x4 layout only: elsewhere nothing
+     * carries three, and the switch is not looked at) */
+    {
+        const bool c = g_f5_x4 && sw_on("/data/ps5-fg-x3cap");
+        if (c != __atomic_load_n(&g_f5_x3cap, __ATOMIC_ACQUIRE))
+        {
+            __atomic_store_n(&g_f5_x3cap, c, __ATOMIC_RELEASE);
+            flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: F5d x3 cap %s\n",
+                 c ? "ON (/data/ps5-fg-x3cap): x3 at the most, the x4 layout's third generated frame unused"
+                   : "off: x4 again where the x4 layout runs (UNLOCK 120HZ, FSR3)");
+        }
+    }
+    {
+        const uint32_t cap = f5_gens_cap();
+        if (want > cap)
+            want = cap;
+    }
 #endif
     /* the frame-rate lock at once, and the game's frame rate read again (a change retimes the limiter) */
     live_step();
@@ -983,6 +1208,67 @@ static void poll_live_switches(void)
             flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: even pacing %s\n", off ? "OFF (the vblank spacing)" : "on (automatic)");
         }
     }
+    {
+        const bool off = sw_on("/data/ps5-fg-f5-noearly");
+        if (off != g_eb_off)
+        {
+            g_eb_off = off;
+            flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: early blocks %s\n",
+                 off ? "OFF (/data/ps5-fg-f5-noearly: a frame's block only once the frame before it is handed on)"
+                     : "on (F5c: the next frame's block while this one waits for the present thread)");
+        }
+    }
+#if G6_FSR4_F4
+    {
+        /* F5d S5: copy first - on the x4 layout (Frame gen built on the x4 store) by default; on any other layout only
+         * with /data/ps5-fg-f5-copyfirst (the owner's A/B on x3); /data/ps5-fg-f5-copyfirst-off wins over both */
+        const bool x4 = g_f5_x4 && g_f4fg_on, sw = sw_on("/data/ps5-fg-f5-copyfirst"),
+                   off = sw_on("/data/ps5-fg-f5-copyfirst-off");
+        const bool on = f5p_on(x4, sw, off);
+        const int why = off ? 3 : x4 ? 1 : sw ? 2 : 0;
+        if (on != g_cf_on || why != g_cf_why)
+        {
+            if (on)
+                cf_start();
+            g_cf_why = why;
+            __atomic_store_n(&g_cf_on, on, __ATOMIC_RELEASE);
+            flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: F5d copy first %s\n",
+                 on ? (why == 1 ? "ON (the x4 layout): a block's images are copied into free display buffers as early as "
+                                  "VideoOut lets them go (the copier thread), its copy flag waits for those copies only, the "
+                                  "flips keep their gaps; /data/ps5-fg-f5-copyfirst-off turns it off"
+                                : "ON (/data/ps5-fg-f5-copyfirst): a block's images are copied into free display buffers as "
+                                  "early as VideoOut lets them go (the copier thread), its copy flag waits for those copies "
+                                  "only, the flips keep their gaps")
+                    : (why == 3 ? "off (/data/ps5-fg-f5-copyfirst-off): one image copied and flipped at a time, the copy "
+                                  "flag waits for the whole present (F5c)"
+                                : "off: one image copied and flipped at a time, the copy flag waits for the whole present "
+                                  "(F5c)"));
+        }
+        /* F5d review: the present thread's bounded waits for the copier (cf_wait_poll) - the first late one, and the
+         * copier taken as not running; both only ever with copy first on (a copy-first job) */
+        const uint32_t late = __atomic_load_n(&g_cf_late, __ATOMIC_ACQUIRE);
+        if (late != 0 && !g_cf_late_logged)
+        {
+            g_cf_late_logged = true;
+            flog("/data/ps5-framegen-logs/ps5-worker.txt",
+                 "F5d: copy first: the present thread waited over %llu ms for a copy (%u time%s so far, the longest %.1f "
+                 "ms; a copy is ~5 ms) - the copier thread did not get a core; the run file's 'early blocks:' line counts "
+                 "them\n",
+                 (unsigned long long)(F5P_LATE_US / 1000ull), late, late == 1u ? "" : "s",
+                 (double)__atomic_load_n(&g_cf_wait_max_ns, __ATOMIC_RELAXED) / 1e6);
+        }
+        if (__atomic_load_n(&g_cf_dead, __ATOMIC_ACQUIRE) && !g_cf_dead_logged)
+        {
+            g_cf_dead_logged = true;
+            flog("/data/ps5-framegen-logs/ps5-worker.txt",
+                 "F5d: copy first OFF for this session: the copier thread did not copy for %.1f s while the present thread "
+                 "waited (%u polls) - that job's images not flipped yet were dropped; every job takes the old path now "
+                 "(one image copied and flipped at a time)\n",
+                 (double)__atomic_load_n(&g_cf_dead_ns, __ATOMIC_RELAXED) / 1e9,
+                 __atomic_load_n(&g_cf_dead_polls, __ATOMIC_RELAXED));
+        }
+    }
+#endif
     {
         const bool off = sw_on("/data/ps5-fg-noflipspace");
         if (off != g_space_off)
@@ -1016,19 +1302,45 @@ static void poll_live_switches(void)
     const bool launch_patched = g_launch_mode == MODE_40_120 || g_launch_mode == MODE_60_120 || g_launch_mode == MODE_UNLOCKED;
     const bool step_known = g_game_step == GT_STEP_STOCK ||
                             (g_game_step == GT_STEP_PATCHED && (g_step_ours || launch_patched));
-    const bool hold = out120 && step_known && g_ival[IT_MODE] == MODE_30_60;
-    if (hold)
+    const bool hold_mode = out120 && step_known && g_ival[IT_MODE] == MODE_30_60;
+    if (hold_mode)
         want = (G6_FSR4_F4 && !g_f4fg_on) ? 0u : 1u; /* F4: no generated frame, whatever the mode (F4i: one with MOTION) */
-    if (hold != g_hold2)
-    {
-        g_hold2 = hold;
-        g_hold2_changes++;
-        g_period_ticks = live_period(want, g_vblank_ticks);
-        flog("/data/ps5-framegen-logs/ps5-worker.txt",
-             "live: 30 -> 60 at 120 Hz %s (each frame %u vblank%s, limiter %.2f fps base)\n", hold ? "ON" : "off",
-             hold ? 2u : 1u, hold ? "s" : "", g_period_ticks ? (double)g_tsc_hz / (double)g_period_ticks : 0.0);
-    }
+    /* F5h: the same hold for x4's fallback (the dynamic count, below); g_hold2 is set after it */
+    bool hold = hold_mode;
+    bool hold_f5h = false;
 #if G6_FSR4_F4
+    /* F5c: dynamic frame generation - UNLOCK 120HZ on the x3 layout with FSR3 picks x2 or x3 by the game's frame rate
+     * (f5_pick.h f5_dyn_step); /data/ps5-fg-f5-nodyn or /data/ps5-fg-x2 keeps x2. F5d S6: on the x4 layout with FSR3's
+     * third generation x2, x3 or x4 (n_max 4), x3 at the most with /data/ps5-fg-x3cap */
+    {
+        const uint32_t cap = f5_gens_cap();
+        const bool dyn = want == 1u && !hold_mode && out120 && g_ival[IT_MODE] == MODE_60_120 && cap >= 2u &&
+                         !sw_on("/data/ps5-fg-f5-nodyn") && !sw_on("/data/ps5-fg-x2");
+        /* F5g: the Multiplier row's X3 / X4 - a fixed count where the dynamic one would run (the two switches are
+         * read there only: elsewhere nothing changes). It stands in for the dynamic count, which goes off meanwhile */
+        const uint32_t pin =
+            dyn ? f5_pin_n(sw_on("/data/ps5-fg-f5-pin3"), sw_on("/data/ps5-fg-f5-pin4"), f5_dyn_nmax(cap)) : 0u;
+        want = f5d_poll(dyn && pin == 0u, want, f5_dyn_nmax(cap));
+        if (pin != g_f5_pin)
+        {
+            if (pin != 0u)
+                flog("/data/ps5-framegen-logs/ps5-worker.txt",
+                     "F5g: frame generation fixed at x%u (the Multiplier row: /data/ps5-fg-f5-pin%s): %u generated after "
+                     "each real frame whatever the frame rate, the limiter holds %u fps; the dynamic count is off\n",
+                     pin, sw_on("/data/ps5-fg-f5-pin4") ? "4" : "3", pin - 1u, 120u / pin);
+            else
+                flog("/data/ps5-framegen-logs/ps5-worker.txt",
+                     "F5g: frame generation no longer fixed (was x%u): the Mode's own count, or the dynamic one\n",
+                     g_f5_pin);
+            g_f5_pin = pin;
+        }
+        if (pin != 0u)
+            want = pin - 1u;
+        /* F5h: x4's fallback runs (f5d_poll gave one generated frame): 30 -> 60 at 120 Hz held for it, the limiter at
+         * 30 as at x4 - only here, the dynamic count on the x4 layout; a fixed X4 (pin) never */
+        if (dyn && pin == 0u && g_f5h.on)
+            hold = hold_f5h = true;
+    }
     /* F4j: UNLOCK FG 120HZ - Mode 60 -> 120 with MOTION beside FSR4 (the base stays below the 60 cap): the generated
      * frame's phase follows the real frame rate (f4j_sample); /data/ps5-fg-f4j-fixed-t keeps F4i's 0.5 */
     {
@@ -1045,6 +1357,19 @@ static void poll_live_switches(void)
         }
     }
 #endif
+    if (hold != g_hold2)
+    {
+        static bool f5h_was = false; /* F5h: the hold that ends was the fallback's */
+        const bool f5h = hold ? hold_f5h && !hold_mode : f5h_was;
+        f5h_was = hold && f5h;
+        g_hold2 = hold;
+        g_hold2_changes++;
+        g_period_ticks = live_period(want, g_vblank_ticks);
+        flog("/data/ps5-framegen-logs/ps5-worker.txt",
+             "live: 30 -> 60 at 120 Hz %s (each frame %u vblank%s, limiter %.2f fps base)%s\n", hold ? "ON" : "off",
+             hold ? 2u : 1u, hold ? "s" : "", g_period_ticks ? (double)g_tsc_hz / (double)g_period_ticks : 0.0,
+             f5h ? " - F5h: x4's fallback, not the Mode" : "");
+    }
     if (want != g_gens)
     {
         const uint32_t was = g_gens;
@@ -1108,6 +1433,16 @@ static void poll_live_switches(void)
             flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: %s\n",
                  ring ? "command buffer ring ON (each block keeps its own tables)"
                       : "ONE command buffer (the old way: a block runs with the next block's tables)");
+        }
+    }
+    {
+        const bool ld = !sw_on("/data/ps5-fg-nolatedrop"); /* F6e (upstream 4c177c9): present_now's queued-pair drop */
+        if (ld != g_late_drop_on)
+        {
+            g_late_drop_on = ld;
+            flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: a pair queued behind the screen %s\n",
+                 ld ? "dropped once (two jobs in a row over their own flips: that job shows its real frame only)"
+                    : "left queued (/data/ps5-fg-nolatedrop)");
         }
     }
     {
@@ -1212,9 +1547,9 @@ static void label_counters_append(void)
          (unsigned long long)g_off_waits_present, g_off_direct ? "on" : "off: /data/ps5-fg-off-copy");
     flog("/data/ps5-framegen-logs/ps5-lsfg-run.txt",
          "multi: gens %u vblank_us %llu period_ticks %llu refresh_rc 0x%08x restore_rate %d | made by gens: 0:%llu 1:%llu "
-         "2:%llu | gate %s waits %llu wait_ms %llu timeouts %llu rearms %llu | gens changes %llu | 30->60 at 120 Hz %s "
-         "(changes %llu, flip rate rc 0x%08x)\n"
-         "pacing: tsc_hz %llu pending_now %lld pending_max %lld bp_waits %llu bp_wait_ms %llu guard_waits %llu "
+         "2:%llu 3:%llu | gate %s waits %llu wait_ms %llu timeouts %llu rearms %llu | gens changes %llu | 30->60 at "
+         "120 Hz %s (changes %llu, flip rate rc 0x%08x)\n"
+         "pacing: tsc_hz %llu pending_now %lld pending_max %lld bp_waits %llu bp_wait_ms %llu late_drops %llu (%s) guard_waits %llu "
          "guard_timeouts %llu flip_retries %llu vo_flips %llu\n"
          "label loop: state %s arms %llu pauses %llu real_fallback_flips %llu | compute_barrier %u published %llu "
          "worker_done %llu real_flips %llu (last rc %d) real_only %llu label_wait_ms %llu label_timeouts %llu "
@@ -1222,12 +1557,14 @@ static void label_counters_append(void)
          (unsigned)g_gens, (unsigned long long)(g_vblank_ticks * 1000000ull / (g_tsc_hz ? g_tsc_hz : 1)),
          (unsigned long long)g_period_ticks, (unsigned)g_refresh_rc, (int)g_game_flip_rate,
          (unsigned long long)g_gen_made[0], (unsigned long long)g_gen_made[1], (unsigned long long)g_gen_made[2],
-         g_gens < 2 ? "n/a" : (g_gate_on ? "on" : "off (cooling down)"), (unsigned long long)g_gate_waits,
-         (unsigned long long)(g_gate_wait_ns / 1000000ull), (unsigned long long)g_gate_timeouts,
-         (unsigned long long)g_gate_rearms, (unsigned long long)g_gens_changes, g_hold2 ? "ON" : "off",
+         (unsigned long long)g_gen_made[3], g_gens < 2 ? "n/a" : (g_gate_on ? "on" : "off (cooling down)"),
+         (unsigned long long)g_gate_waits, (unsigned long long)(g_gate_wait_ns / 1000000ull),
+         (unsigned long long)g_gate_timeouts, (unsigned long long)g_gate_rearms, (unsigned long long)g_gens_changes, g_hold2 ? "ON" : "off",
          (unsigned long long)g_hold2_changes, (unsigned)g_rate_rc,
          (unsigned long long)g_tsc_hz, (long long)(g_handle >= 0 ? vo_pending((int32_t)g_handle) : -9),
          (long long)g_pending_max, (unsigned long long)g_bp_waits, (unsigned long long)(g_bp_wait_ns / 1000000ull),
+         (unsigned long long)g_late_drops,
+         g_late_drop_on ? (late_hook_drains() ? "on; FSR3 x2 drains in the hook" : "on") : "OFF: /data/ps5-fg-nolatedrop",
          (unsigned long long)g_guard_waits, (unsigned long long)g_guard_timeouts, (unsigned long long)g_flip_retries,
          (unsigned long long)g_vo_flips, g_fatal ? "STOPPED (error)" : g_stopped ? "off" : "ON",
          (unsigned long long)g_arms, (unsigned long long)g_pauses, (unsigned long long)g_real_fallback_flips,
@@ -1248,6 +1585,48 @@ static void label_counters_append(void)
              (unsigned long long)g_vrr_grid_waits, (unsigned long long)(g_vrr_grid_wait_ns / 1000000ull),
              (unsigned long long)g_vrr_resyncs);
     }
+    /* F5c: the blocks built early (eb_try), and what the worker's frames waited for the present thread. F5d S5: copy
+     * first's jobs, the copies handed over before the image ahead of them was flipped, the time from a job's start to
+     * its images all copied (g_present_copied; F5c's equivalent is the whole job, last_present_us), and the jobs with
+     * generated frames that took the old path while it was on */
+    char cfs[360] = "";
+#if G6_FSR4_F4
+    snprintf(cfs, sizeof(cfs),
+             " | copy first %s: jobs %llu, copies ahead %llu, job start -> copied avg %.2f max %.2f ms, old path while on "
+             "%llu, waits for a copy over %llu ms %u (the longest %.1f ms)",
+             g_cf_on ? (!g_cf_ok        ? "ON but no copier thread"
+                        : g_cf_dead     ? "ON but the copier did not run (old path)"
+                        : g_cf_why == 1 ? "on (the x4 layout)"
+                                        : "on (switch)")
+                     : g_cf_why == 3 ? "OFF (switch)" : "off",
+             (unsigned long long)g_cf_jobs, (unsigned long long)g_cf_ahead,
+             g_cf_jobs ? (double)g_cf_copied_ns / (double)g_cf_jobs / 1e6 : 0.0, (double)g_cf_copied_max_ns / 1e6,
+             (unsigned long long)g_cf_old, (unsigned long long)(F5P_LATE_US / 1000ull), (unsigned)g_cf_late,
+             (double)g_cf_wait_max_ns / 1e6);
+#endif
+    flog("/data/ps5-framegen-logs/ps5-lsfg-run.txt",
+         "early blocks: %s built %llu, at their own turn %llu | waits for the present thread %llu (%llu ms)%s\n",
+         g_eb_off ? "OFF (switch)" : "on", (unsigned long long)g_eb_built, (unsigned long long)g_eb_passed,
+         (unsigned long long)g_eb_pwaits, (unsigned long long)(g_eb_pwait_ns / 1000000ull), cfs);
+#if G6_FSR4_F4
+    char dyh[288] = ""; /* F5e: the x4 layout's held windows (nothing on the other layouts: F5c's line); F5h: x4's fallback */
+    if (g_f5_x4)
+        snprintf(dyh, sizeof dyh,
+                 " | windows the limiter held the game %llu, the wait after a failed try %llu s | F5h x2 at 30 below x4: "
+                 "%s, polls %llu, entered %u, tries back to x4 %u, failed %u, resumed %u, the wait after a failed try "
+                 "%llu s, the real frames %.2f vblanks (the last span)",
+                 (unsigned long long)g_f5d_held_polls, (unsigned long long)(g_f5d.held_backoff_ms / 1000ull),
+                 g_f5h.on ? "ON" : "off", (unsigned long long)g_f5h_polls, g_f5h.enters, g_f5h.tries, g_f5h.fails,
+                 g_f5h.resumes, (unsigned long long)(g_f5h.backoff_ms / 1000ull), (double)g_f5h.last_x100 / 100.0);
+    flog("/data/ps5-framegen-logs/ps5-lsfg-run.txt",
+         "dynamic: %s now x%u%s | polls at x2 %llu, at x3 %llu, at x4 %llu, without a sample %llu | steps up %u down %u "
+         "taken back %u | the game's own frame %.2f vblanks (the last window) | up to x%u%s%s\n",
+         g_f5d_on ? "on" : "off", g_f5d_on ? g_f5d.n : (unsigned)g_gens + 1u,
+         g_f5d_on && g_f5h.on ? " (F5h: shown as x2 at 30)" : "", (unsigned long long)g_f5d_polls[0],
+         (unsigned long long)g_f5d_polls[1], (unsigned long long)g_f5d_polls[2], (unsigned long long)g_f5d_nosample,
+         g_f5d.ups, g_f5d.downs, g_f5d.fails, (double)g_f5d_w_last / 100.0, g_f5d_nmax,
+         __atomic_load_n(&g_f5_x3cap, __ATOMIC_ACQUIRE) ? " (/data/ps5-fg-x3cap)" : "", dyh);
+#endif
 }
 
 extern "C" uint32_t *sceAgcCbReleaseMem(void *buffer, uint8_t event, int16_t control, uint64_t a, int8_t b,
@@ -1544,6 +1923,338 @@ struct present_job
 };
 static volatile uint64_t g_present_done = 0;    /* the last seq fully shown */
 static volatile uint64_t g_present_started = 0; /* the last seq whose chain is over (it ran, or was missed) */
+/* F5d S5: the last seq whose images (its generated frames' outputs, its real frame's source) the present side reads no
+ * more - all of them copied into our display buffers. Copy first publishes it after a job's last copy (the copier
+ * thread), well before the job's last flip; every other path publishes it with g_present_done, just before it. So
+ * g_present_copied >= g_present_done at every moment, and only ever moves up (present_copied_publish) */
+static volatile uint64_t g_present_copied = 0;
+static void present_copied_publish(uint64_t seq)
+{
+    uint64_t cur = __atomic_load_n(&g_present_copied, __ATOMIC_RELAXED);
+    while ((int64_t)(seq - cur) > 0 &&
+           !__atomic_compare_exchange_n(&g_present_copied, &cur, seq, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+    {
+    }
+}
+/* the worker: the last seq whose images may be written over (the copy flag's wait in wf_finish, eb_try). While copy
+ * first is on, g_present_copied; else g_present_done, as F5c - the same variable, read the same way */
+static inline uint64_t present_released(void)
+{
+#if G6_FSR4_F4
+    if (__atomic_load_n(&g_cf_on, __ATOMIC_ACQUIRE))
+        return __atomic_load_n(&g_present_copied, __ATOMIC_ACQUIRE);
+#endif
+    return __atomic_load_n(&g_present_done, __ATOMIC_ACQUIRE);
+}
+
+#if G6_FSR4_F4
+/* ---- F5d S5 (THIET-KE-F5D-X4.md 6): copy first, flip after ----
+ * F5c's present job copies an image into one of our display buffers (4.9 ms for a 4K frame) and flips it, then the
+ * next, each flip one gap after the one before; only after the LAST flip (g_present_done) may the next block write the
+ * outputs and P again. An x4 job is then ~28.4 ms, the game's GPU ~24.4 ms: the GPU waits for the present thread.
+ * Copy first: the copier thread copies the job's images, one at a time in flip order, into free display buffers as soon
+ * as VideoOut lets each go, and publishes g_present_copied after the last copy; the present thread hands it the images
+ * (f5_pick.h f5p_take: take_buffer's round robin, a buffer only once it is free and not reserved by this job) and flips
+ * each one once it is copied and its time has come - the same gaps (pace_before_flip) as before.
+ * Ordering:
+ *  - which buffer can be on screen when: only our flips show our buffers, and only the present thread flips (the
+ *    worker shows frames itself - direct_frame - only after drain_presents, when no job runs and the copier is idle).
+ *    A buffer is handed to the copier only when its last flip is older than the one on screen (neither shown nor
+ *    queued: take_buffer's test, on VideoOut's own pending count) and no image of this job is in it; it is flipped
+ *    only after its copy is done. So from the hand-over to its flip a buffer is never scanned out, never queued, never
+ *    pinned (F4v pins only the buffer just flipped, and f4v_next_buf never hands a pinned one out).
+ *  - the copy before the flip: the copier's stores are streaming stores ended by SFENCE (frame_copy / md_copy_frame),
+ *    then g_cf_done is stored with RELEASE; the present thread loads g_cf_done with ACQUIRE before it submits the
+ *    flip, as show() flips after its own SFENCE.
+ *  - g_present_copied: the copier's loads of the job's images all precede its RELEASE CAS of g_present_copied (x86 keeps
+ *    loads before later stores; the locked CAS is a full barrier); the worker loads it with ACQUIRE (present_released)
+ *    and only then raises the copy flag the GPU waits on, so the block that writes those images runs after the last
+ *    read of them. g_present_copied is never behind g_present_done (every path publishes it first), so whichever of
+ *    the two the worker reads, a block never writes images still being read.
+ *  - the copier and the present thread never run menu_frame_copy at the same time: a copy-first job waits for every
+ *    copy it posted before its last flip, so between jobs the copier is idle and the old path (show()) can copy. */
+#define CF_RING 8 /* requests in flight at the most: a job's images, 4 */
+struct cf_req
+{
+    void *dst;
+    const void *src;
+    uint32_t b;
+    bool gpu_src;
+    bool publish;     /* the job's last image: g_present_copied = seq after it */
+    uint64_t seq;
+};
+static cf_req g_cf_q[CF_RING];
+static volatile uint64_t g_cf_posted = 0, g_cf_done = 0; /* present thread / copier: requests handed over, copied */
+static uint32_t g_cf_layers[F5P_BUFS];       /* the copier: menu_frame_copy's layers in each buffer it filled */
+static uint64_t g_cf_pub_tsc = 0;            /* the copier: when it last published g_present_copied */
+static bool g_cf_tried = false;
+
+static void *cf_thread(void *arg)
+{
+    (void)arg;
+    uint64_t d = __atomic_load_n(&g_cf_done, __ATOMIC_ACQUIRE);
+    uint32_t idle = 0; /* polls since the last copy: a job switched off half way still gets its copies at once */
+    for (;;)
+    {
+        if (d == __atomic_load_n(&g_cf_posted, __ATOMIC_ACQUIRE))
+        {
+            usleep(__atomic_load_n(&g_cf_on, __ATOMIC_ACQUIRE) || idle < 2000u ? 100u : 20000u);
+            if (idle < 2000u)
+                idle++;
+            continue;
+        }
+        idle = 0;
+        const cf_req r = g_cf_q[d % CF_RING];
+        menu_frame_copy(r.dst, r.src, (size_t)g_buf_bytes, r.gpu_src); /* as show(): frame_copy, + the menu's layers */
+        g_cf_layers[r.b & 3u] = g_menu_last_layers;
+        if (r.publish)
+        {
+            present_copied_publish(r.seq); /* every image of the job is copied: none of them is read any more */
+            g_cf_pub_tsc = tsc();
+        }
+        __atomic_store_n(&g_cf_done, ++d, __ATOMIC_RELEASE);
+    }
+    return nullptr;
+}
+alignas(0x4000) static uint8_t g_cf_stack[64u * 1024u];
+static void cf_start(void)
+{
+    if (g_cf_tried)
+        return;
+    g_cf_tried = true;
+    pthread_attr_t attr;
+    pthread_t th = {};
+    int rc = -99;
+    if (pthread_attr_init(&attr) == 0)
+    {
+        if (pthread_attr_setstack(&attr, g_cf_stack, sizeof(g_cf_stack)) == 0)
+            rc = pthread_create(&th, &attr, cf_thread, nullptr);
+        pthread_attr_destroy(&attr);
+    }
+    __atomic_store_n(&g_cf_ok, rc == 0, __ATOMIC_RELEASE);
+    flog("/data/ps5-framegen-logs/ps5-worker.txt", "F5d: copy first: the copier thread %s (create %d)\n",
+         rc == 0 ? "runs" : "did NOT start - every job takes the old path (one image copied and flipped at a time)", rc);
+}
+
+/* an image to the copier (the present thread: the only writer of g_cf_posted) */
+static void cf_post(void *dst, const void *src, bool gpu_src, uint32_t b, bool publish, uint64_t seq)
+{
+    const uint64_t p = g_cf_posted;
+    while (p - __atomic_load_n(&g_cf_done, __ATOMIC_ACQUIRE) >= CF_RING) /* never: a job has 4 images at the most */
+        usleep(50);
+    g_cf_q[p % CF_RING] = cf_req{dst, src, b, gpu_src, publish, seq};
+    __atomic_store_n(&g_cf_posted, p + 1u, __ATOMIC_RELEASE);
+}
+
+/* F5P_FLIP's wait, as show()'s pace_before_flip (the first flip of a block: the even-pacing grid; a later one one gap
+ * after the one before) - but while an image of the job still waits for a buffer (poll), in slices (f5p_slice_us), so
+ * the buffer goes to the copier soon after VideoOut lets it go. true: flip now */
+static bool cf_pace(bool poll)
+{
+    const uint64_t prev = g_pace_prev, gap = pace_gap_ticks();
+    if (poll && prev != 0 && gap != 0 && !g_stopped && g_tsc_hz != 0)
+    {
+        const uint64_t due = prev + gap, w0 = tsc();
+        const uint64_t left_us = (int64_t)(due - w0) > 0 ? TSC_NS(w0, due) / 1000ull : 0ull;
+        const uint64_t us = f5p_slice_us(true, false, left_us, TSC_NS(0, gap) / 1000ull);
+        if (us != 0)
+        {
+            usleep((unsigned)us);
+            g_pace_wait_ns += TSC_NS(w0, tsc());
+            return false;
+        }
+    }
+    pace_before_flip();
+    return true;
+}
+
+/* one of the job's images, copied already, to the screen: show()'s flip and its bookkeeping */
+static bool cf_flip(int32_t handle, uint32_t b, const present_job &j, int tries, int32_t *rc_out)
+{
+    const int32_t rc = flip_retry(handle, (int32_t)(g_our_start + b), (int32_t)j.f.mode, (int64_t)j.f.arg, tries);
+    if (rc_out)
+        *rc_out = rc;
+    if (rc != 0)
+        return false;
+    g_buf_last[b] = (int64_t)g_vo_flips;
+    g_vo_flips++;
+    g_pace_prev = tsc();
+    f4v_on_show(b, g_cf_layers[b & 3u]); /* F4v: as show() - the layers the copier blended into b */
+    return true;
+}
+
+/* one poll of the present thread's wait for the copier (F5d review: bounded - f5_pick.h f5p_copy_wait). w0: when this
+ * wait for one copy began; *polls / *late: this wait's. false: DEAD - the copier is taken as not running, copy first is
+ * off for the rest of the session (g_cf_dead) and the caller stops waiting */
+static bool cf_wait_poll(uint64_t w0, uint32_t *polls, bool *late)
+{
+    usleep(50);
+    (*polls)++;
+    const uint64_t ns = TSC_NS(w0, tsc());
+    if (ns > g_cf_wait_max_ns)
+        __atomic_store_n(&g_cf_wait_max_ns, ns, __ATOMIC_RELAXED);
+    const int st = f5p_copy_wait(ns / 1000ull, *polls);
+    if (st != F5P_COPY_WAIT && !*late)
+    {
+        *late = true;
+        __atomic_add_fetch(&g_cf_late, 1u, __ATOMIC_RELEASE);
+    }
+    if (st != F5P_COPY_DEAD)
+        return true;
+    __atomic_store_n(&g_cf_dead_ns, ns, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_cf_dead_polls, *polls, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_cf_dead, true, __ATOMIC_RELEASE);
+    return false;
+}
+
+/* present_now's job copied first and flipped after. false: not this job (f5p_job_ok) - nothing was touched and the
+ * old path shows it. true: every image went out as the old path sends it (the generated frames counted in *shown, a
+ * failed real flip followed by the game's own flip and a stop, as there) - or, the copier taken as not running
+ * (cf_wait_poll, DEAD), the images not flipped yet are dropped, the real frame with them: the screen keeps the last
+ * image one frame longer. The copies the copier was handed and did not do stay with it: if it ever runs again it
+ * writes them into buffers the old path may be using by then - one wrong frame at the most, after a copier that did
+ * not copy for 2 s (F5d review, the price of not waiting for ever) */
+static bool cf_present(const present_job &j, uint64_t t0, bool capture, uint32_t *shown_out)
+{
+    const bool busy = capture || __atomic_load_n(&g_ui_real_left, __ATOMIC_ACQUIRE) > 0;
+    const bool on = __atomic_load_n(&g_cf_on, __ATOMIC_ACQUIRE);
+    const bool copier = __atomic_load_n(&g_cf_ok, __ATOMIC_ACQUIRE) && !__atomic_load_n(&g_cf_dead, __ATOMIC_ACQUIRE);
+    if (!f5p_job_ok(on, copier, g_present_thread_ok, j.gens, busy))
+    {
+        if (on && j.gens != 0)
+            g_cf_old++;
+        return false;
+    }
+    /* the images in flip order: the generated frames that have an output, then the real frame */
+    const void *src[F5P_IMAGES];
+    bool gsrc[F5P_IMAGES];
+    uint32_t n = 0;
+    for (uint32_t g = 0; g < j.gens; g++)
+    {
+        void *const out = g_backend->OutputMapped(g, j.target);
+        if (!out)
+            break;
+        src[n] = out;
+        gsrc[n] = true; /* GPU-written */
+        n++;
+    }
+    const uint32_t ngen = n;
+    if (ngen == 0)
+    {
+        g_cf_old++;
+        return false; /* no output: the old path shows the real frame alone */
+    }
+    if (j.real)
+    {
+        src[n] = j.real;
+        gsrc[n] = j.real_gpu;
+        n++;
+    }
+    const uint64_t base = g_cf_posted;
+    {
+        /* never: the job before waited for its copies (bounded all the same: DEAD - nothing touched, the old path) */
+        const uint64_t w0 = tsc();
+        uint32_t polls = 0;
+        bool late = false;
+        while (__atomic_load_n(&g_cf_done, __ATOMIC_ACQUIRE) != base)
+            if (!cf_wait_poll(w0, &polls, &late))
+            {
+                g_cf_old++;
+                return false;
+            }
+    }
+    const int32_t h = (int32_t)j.f.handle;
+    uint32_t bufs[F5P_IMAGES] = {};
+    uint32_t reserved = 0, posted = 0, flipped = 0, shown = 0;
+    uint64_t wc0 = 0;   /* F5d review: when the wait for the next image's copy began (0: not waiting) */
+    uint32_t wc_polls = 0;
+    bool wc_late = false, dead = false;
+    g_cf_jobs++;
+    for (;;)
+    {
+        int b = -1;
+        if (posted < n)
+            b = f5p_take(&g_rr, __atomic_load_n(&g_f4v_pin, __ATOMIC_ACQUIRE), &g_f4v_skips, reserved, g_buf_last,
+                         (int64_t)g_vo_flips, vo_pending(h));
+        const uint32_t copied = (uint32_t)(__atomic_load_n(&g_cf_done, __ATOMIC_ACQUIRE) - base);
+        const int act = f5p_next(n, posted, flipped, copied, b >= 0);
+        if (act != F5P_WAIT_COPY)
+            wc0 = 0;
+        if (act == F5P_DONE)
+            break;
+        if (act == F5P_WAIT_BUF)
+            b = (int)take_buffer(h); /* nothing of the job in flight: the old path's own wait (no buffer reserved now) */
+        if (act == F5P_POST || act == F5P_WAIT_BUF)
+        {
+            if (posted > flipped)
+                g_cf_ahead++; /* the old path would copy it only after the image before it is flipped */
+            cf_post((void *)(uintptr_t)g_our_bufs[b], src[posted], gsrc[posted], (uint32_t)b, posted + 1u == n, j.seq);
+            bufs[posted++] = (uint32_t)b;
+            reserved |= 1u << b;
+            continue;
+        }
+        if (act == F5P_WAIT_COPY)
+        {
+            if (wc0 == 0)
+            {
+                wc0 = tsc();
+                wc_polls = 0;
+                wc_late = false;
+            }
+            if (!cf_wait_poll(wc0, &wc_polls, &wc_late))
+            {
+                dead = true; /* the copier is not running: the images not flipped yet are dropped (cf_present's note) */
+                break;
+            }
+            continue;
+        }
+        /* F5P_FLIP: image `flipped` is copied; its time */
+        if (!cf_pace(posted < n))
+            continue;
+        const uint32_t k = flipped++;
+        const uint32_t fb = bufs[k];
+        reserved &= ~(1u << fb);
+        if (k < ngen)
+        {
+            /* a generated frame is worth 2 vblanks of retrying, no more (as the old path) */
+            g_submitted++;
+            g_f4v_ctx = f4v_ctx{j.seq, 1, (uint8_t)(k + 1u), (uint8_t)j.gens, 0};
+            if (cf_flip(h, fb, j, 2, nullptr))
+            {
+                g_submit_ok++;
+                shown++;
+            }
+            else
+                g_last_rc = -1;
+            continue;
+        }
+        int32_t rc = 0;
+        g_f4v_ctx = f4v_ctx{j.seq, 0, 0, (uint8_t)j.gens, g_f4v_rsrc};
+        (void)cf_flip(h, fb, j, 30, &rc);
+        g_last_real_rc = rc;
+        g_real_flips++;
+        if (rc != 0)
+        {
+            if (flip_retry(h, (int32_t)j.f.buf, (int32_t)j.f.mode, (int64_t)j.f.arg, 30) == 0)
+                g_vo_flips++;
+            g_real_fallback_flips++;
+            stop_loop("a real flip into our buffers failed");
+        }
+    }
+    /* every image flipped, so every copy is done and the copier has published (its time before its g_cf_done) - unless
+     * the job left on a copier taken as not running (then nothing was published for it, and no time is counted) */
+    if (!dead)
+    {
+        const uint64_t pub = g_cf_pub_tsc;
+        const uint64_t ns = (int64_t)(pub - t0) > 0 ? TSC_NS(t0, pub) : 0ull;
+        g_cf_copied_ns += ns;
+        if (ns > g_cf_copied_max_ns)
+            g_cf_copied_max_ns = ns;
+    }
+    *shown_out = shown;
+    return true;
+}
+#endif
 
 /* one shown image to /data (the frame capture): its bytes as shown, tiled; and a line in the index */
 static void capture_image(const void *image, uint64_t seq, const char *kind, uint32_t gens, uint32_t target)
@@ -1585,14 +2296,41 @@ static void capture_image(const void *image, uint64_t seq, const char *kind, uin
     g_capture_index++;
 }
 
-static void present_now(const present_job &j)
+static void present_now(const present_job &job)
 {
     const uint64_t t0 = tsc();
     g_pace_prev = 0; /* the first flip of a block is not held */
+    present_job j = job; /* F6e: the drop below may take its generated frames */
     const int32_t h = (int32_t)j.f.handle;
+    /* F6e (upstream 4c177c9, Swordpdf, V0.10 TEST 3): the same pair can stay queued behind the screen after a hitch or a
+     * menu close - a frame of lag for the rest of the session - and only FSR3 at one generated frame had a way out (#153's
+     * drain in the hook, kept as it is). A job arrives a frame after its own there, so one reading over is not yet stuck:
+     * two jobs in a row finding more than this job's generated frames queued (the earlier job's whole pair - x3 / x4:
+     * all its flips - still there) are; then this job shows its real frame only, once. Read before any flip of this
+     * job, so the copy-first path (cf_present) is judged the same way and, with no generated frame, not taken
+     * (f5p_job_ok: gens >= 1). /data/ps5-fg-nolatedrop = off, live */
+    if (g_late_drop_on && j.gens && !late_hook_drains())
+    {
+        static int s_late_over = 0;
+        if (vo_pending(h) > (int64_t)j.gens)
+        {
+            if (++s_late_over >= 2)
+            {
+                s_late_over = 0;
+                j.gens = 0;
+                g_late_drops++;
+            }
+        }
+        else
+            s_late_over = 0;
+    }
     uint32_t shown = 0;
     const bool capture = __atomic_load_n(&g_capture_left, __ATOMIC_ACQUIRE) > 0;
-    for (uint32_t g = 0; g < j.gens; g++)
+    bool cf = false; /* F5d S5: the job went out copied first (cf_present) - the loop and the real frame's show below are skipped */
+#if G6_FSR4_F4
+    cf = cf_present(j, t0, capture, &shown);
+#endif
+    for (uint32_t g = 0; !cf && g < j.gens; g++)
     {
         void *out = g_backend->OutputMapped(g, j.target);
         if (!out)
@@ -1617,12 +2355,12 @@ static void present_now(const present_job &j)
             g_cap_have = 2 + (int)g;
         }
     }
-    g_gen_made[shown < 3 ? shown : 2]++;
+    g_gen_made[shown < 4 ? shown : 3]++;
     if (shown)
         g_generated++;
     else
         g_real_only++;
-    if (j.real)
+    if (j.real && !cf)
     {
         const uint32_t b = take_buffer(h);
         int32_t rc = 0;
@@ -1693,6 +2431,7 @@ static void present_now(const present_job &j)
         flog("/data/ps5-framegen-logs/ps5-worker.txt", "live: capture gave up (no complete real / generated / real set in %d blocks)\n", CAPTURE_TRIES);
     }
     g_pace_prev = 0;
+    present_copied_publish(j.seq); /* F5d S5: the old path's images are read no more either (copy first: done already) */
     __atomic_store_n(&g_present_done, j.seq, __ATOMIC_RELEASE);
 }
 
@@ -1975,6 +2714,7 @@ static void gpu_flip_frame(const label_slot &f, uint64_t seq)
     if (g_buf_bytes == MENU_FRAME_BYTES)
         g_menu_last_show = tsc(); /* our loop is on screen: the menu shortcut works (menu.inc's pad hook) */
     __atomic_store_n(&g_present_started, seq, __ATOMIC_RELEASE);
+    present_copied_publish(seq); /* F5d S5: kept >= g_present_done */
     __atomic_store_n(&g_present_done, seq, __ATOMIC_RELEASE);
     if (f.label)
         (void)wait_label(f.label);
@@ -1998,9 +2738,9 @@ static void queue_frame_job(const frame_job &j)
 }
 
 /* every 120 real frames: the counters file (flips=, gen=, ...), off the frame path where a thread can take it */
-static void request_counters(void)
+static void request_counters(uint64_t flips)
 {
-    if ((g_flips % 120) != 0)
+    if ((flips % 120) != 0)
         return;
     if (g_hk_ok)
         g_hk_counters = true; /* written by the housekeeping thread: file I/O off the frame path (#93) */
@@ -2012,9 +2752,56 @@ static void request_counters(void)
 #endif
         write_counters("running");
 }
-static void worker_frame(const label_slot &f, uint64_t seq, bool first)
+/* F5c: a frame's work in two halves. wf_begin: its block (the chain's commands, built into the frame's slot for the hook
+ * of seq + 1) - it touches no pixels. wf_finish: the label, the copy, the copy flag, the present job. The first half of
+ * frame seq + 1 can run while the second half of frame seq still waits for the present thread (eb_try below): the block
+ * is then ready as soon as the GPU is done with frame seq, not two flips' spacing later. */
+struct wf_state
 {
-    g_flips++;
+    bool valid;
+    uint64_t seq;
+    uint64_t flips; /* g_flips at this frame's begin: the second half's "every N frames" lines */
+    uint32_t gens;
+    const void *src;
+    bool diet;
+    void *frame;
+    uint32_t target;
+    bool built;
+    int post_slot;
+};
+/* F4q: generated frames coming back after a stretch without them (a hold, Frame gen turned on) - that frame goes out
+ * real-only, straight, and MOTION starts its history over, as on the first frame (else it would blend a frame from
+ * before the stretch with this one) */
+static uint32_t g_wfr_prev_gens = 0;
+static wf_state g_eb = {}; /* the next frame's first half, done early (worker thread only) */
+
+/* 1: st holds the frame's block, wf_finish next. 0: the frame went out whole (the GPU's own flip, a real-only frame
+ * shown straight). -1, early only: not a frame for an early block (it would go out whole) - nothing was touched */
+static int wf_begin(const label_slot &f, uint64_t seq, bool first, bool early, wf_state &st)
+{
+    /* F4: real frames only; F4i: one generated frame at the most, with MOTION built beside FSR4 */
+    /* F4q: and none while g_f4q_fg_hold has a bit (8: the game's upscaler runs an odd shape - its Focus) */
+    /* F5: two at the most once the x3 layout runs with FSR3 (f5_gens_cap; g_gens is the live switches').
+     * F5d S6: three on the x4 layout with FSR3's third generation (UNLOCK 120HZ; /data/ps5-fg-x3cap holds two) */
+#if G6_FSR4_F4
+    const uint32_t f5_capv = f5_gens_cap();
+    const uint32_t f5_cap = f5_capv > 1u ? f5_capv : 1u;
+    const uint32_t gens = g_f4fg_on && __atomic_load_n(&g_f4q_fg_hold, __ATOMIC_ACQUIRE) == 0u
+                              ? (g_gens > f5_cap ? f5_cap : (uint32_t)g_gens)
+                              : 0u;
+#else
+    const uint32_t gens = (uint32_t)g_gens;
+#endif
+    const bool restart = G6_FSR4_F4 && !first && gens != 0u && g_wfr_prev_gens == 0u;
+    const void *src = (const void *)(uintptr_t)game_buf(f.buf);
+    /* run 230716: the first frame after arming goes out real-only, straight; LSFG starts its history over */
+    const bool whole = !f.gpu_flip && (first || restart || gens == 0 || !g_inline_on || !sceAgcCbNop || !src ||
+                                       !g_backend->FrameMapped() || !g_copy_flag);
+    if (early && (f.gpu_flip || whole))
+        return -1;
+    st = wf_state{};
+    st.seq = seq;
+    st.flips = ++g_flips;
     const int32_t h = (int32_t)f.handle;
     if (!g_stopped)
     {
@@ -2023,37 +2810,23 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
         g_rate_rc = sceVideoOutSetFlipRate(h, g_hold2 ? 1 : 0); /* 2 vblanks a flip while 30 -> 60 is held */
         g_rate_calls++;
     }
-    /* F4q: generated frames coming back after a stretch without them (a hold, Frame gen turned on) - that frame goes out
-     * real-only, straight, and MOTION starts its history over, as on the first frame (else it would blend a frame from
-     * before the stretch with this one) */
-    static uint32_t s_prev_gens = 0;
     if (f.gpu_flip)
     {
-        s_prev_gens = 0; /* merge of v0.9: the game's own flip is a stretch without generated frames too */
+        g_wfr_prev_gens = 0; /* merge of v0.9: the game's own flip is a stretch without generated frames too */
 #if G6_FSR4_F4 && G6_FSR4_FG
         f4s_frame_begin(seq, 0u); /* F4s: the timestamps read, the measure's schedule (fsr4_f4s.inc) */
 #endif
         gpu_flip_frame(f, seq);
         if (first && g_backend)
             g_backend->Reset();
-        request_counters();
-        return;
+        request_counters(st.flips);
+        return 0;
     }
-    /* F4: real frames only; F4i: one generated frame at the most, with MOTION built beside FSR4 */
-    /* F4q: and none while g_f4q_fg_hold has a bit (8: the game's upscaler runs an odd shape - its Focus) */
-    const uint32_t gens = G6_FSR4_F4 ? (g_f4fg_on && __atomic_load_n(&g_f4q_fg_hold, __ATOMIC_ACQUIRE) == 0u
-                                            ? (g_gens > 1u ? 1u : (uint32_t)g_gens)
-                                            : 0u)
-                                     : (uint32_t)g_gens;
-    const bool restart = G6_FSR4_F4 && !first && gens != 0u && s_prev_gens == 0u;
-    s_prev_gens = gens;
+    g_wfr_prev_gens = gens;
 #if G6_FSR4_F4 && G6_FSR4_FG
     f4s_frame_begin(seq, gens); /* F4s: the timestamps read, the measure's schedule (fsr4_f4s.inc) */
 #endif
-    const void *src = (const void *)(uintptr_t)game_buf(f.buf);
-    /* run 230716: the first frame after arming goes out real-only, straight; LSFG starts its history over */
-    if (first || restart || gens == 0 || !g_inline_on || !sceAgcCbNop || !src || !g_backend->FrameMapped() ||
-        !g_copy_flag)
+    if (whole)
     {
         g_slots[seq % 3].state = SLOT_NONE;
         if (gens == 0)
@@ -2063,8 +2836,8 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
             g_backend->Reset();
         /* frame generation OFF (gens 0) runs every frame through here: its real frames still reach the counters
          * file, which the auto-launcher judges an OFF session by (#71) - it used to stop updating with OFF */
-        request_counters();
-        return;
+        request_counters(st.flips);
+        return 0;
     }
 
     /* 1. the chain, recorded and built into this frame's slot AT ONCE: it touches no pixels, so it waits for
@@ -2106,9 +2879,15 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
     VkCommandBuffer const cmd = g_cmd_ring_ok && g_cmd_ring_on ? g_cmds[seq % CMD_RING] : g_cmd;
     if (vkResetCommandBuffer(cmd, 0) == VK_SUCCESS && vkBeginCommandBuffer(cmd, &bi) == VK_SUCCESS)
     {
+        uint32_t bgens = gens; /* this block's own count of generated frames */
 #if G6_FSR4_F4 && G6_FSR4_FG
         /* F4s: the block's generator (the Generator row; the measure's window while it runs) and its timestamps */
         const int f4s_gen = f4s_block_gen(gens);
+        /* F5: two only in a block FSR3 records live on the x3 store; MOTION's (the real frame written through, the
+         * measure's windows) carries one - it has no second generation's sets on the diet store. F5d S6: three only
+         * with FSR3's third generation (g_f5_x4_ready) - f4s_fsr3_block writes three outputs exactly then */
+        bgens = f5_block_gens(gens, f4s_gen == F4S_GEN_FSR3_LIVE && __atomic_load_n(&g_f5_x3_ready, __ATOMIC_ACQUIRE),
+                              __atomic_load_n(&g_f5_x4_ready, __ATOMIC_ACQUIRE));
         f4s_rec_begin(s.buf, f4s_gen);
 #endif
 #if G6_MVFG
@@ -2130,11 +2909,11 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
                                   ? (fsr3_record(cmd, seq, gens, target) && (g_fg_copy || lh_ok))
 #if G6_FSR4_F4 && G6_FSR4_FG
                               : f4s_gen != F4S_GEN_MOTION
-                                  ? f4s_fsr3_block(cmd, seq, gens, f4s_gen) /* F4s: FSR3, shown or dry (the measure) */
+                                  ? f4s_fsr3_block(cmd, seq, bgens, f4s_gen) /* F4s: FSR3, shown or dry (the measure) */
 #endif
                                   : (g_fg_ready && g_fg_copy
-                                         ? mvfg_record(cmd, seq, gens, target)
-                                         : (g_fg_on ? mvfg_record(cmd, seq, gens, target)
+                                         ? mvfg_record(cmd, seq, bgens, target)
+                                         : (g_fg_on ? mvfg_record(cmd, seq, bgens, target)
                                                     : (g_backend->Record(cmd, gens, target) && lh_ok)));
         /* LSFG generated (or tried): the game's motion snapshot, and the Guard on its frames (mvfg.inc) */
         if (!(g_fsr3_on && g_fsr3_ready) && !(g_fg_ready && g_fg_copy) && !g_fg_on)
@@ -2157,7 +2936,7 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
         g_fsr3_post_pre = false;
 #endif
         if (post_slot < 0)
-            post_slot = post_rcas_record(cmd, seq, ring_idx, has_gens ? gens : 0u, target);
+            post_slot = post_rcas_record(cmd, seq, ring_idx, has_gens ? bgens : 0u, target);
 #else
         const bool has_gens = g_backend->Record(cmd, gens, target);
 #endif
@@ -2180,7 +2959,7 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
             {
                 s.seq = seq;
                 s.words = n;
-                s.gens = has_gens ? gens : 0;
+                s.gens = has_gens ? bgens : 0;
                 __atomic_store_n(&s.state, SLOT_READY, __ATOMIC_RELEASE);
                 built = true;
                 if (g_flips < 8)
@@ -2194,7 +2973,63 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
 #if G6_MVFG
     es_build(seq + 2); /* after this frame's chain: recorded in the order they run (chain seq, then frame seq+2's snapshot) */
 #endif
+    st.gens = gens;
+    st.src = src;
+    st.diet = diet;
+    st.frame = frame;
+    st.target = target;
+    st.built = built;
+    st.post_slot = post_slot;
+    st.valid = true;
+    return 1;
+}
 
+/* F5c: the next frame's block, built while this frame's second half waits for the present thread. Before: the worker
+ * began frame seq + 1 only once frame seq was handed to the present thread, which on the diet store (one output set)
+ * waits for present seq - 1 - the marker of block seq - 1 (the GPU done with frame seq and that block) and then that
+ * block's flips, one spacing apart (two spacings with two generated frames: ~19 ms at 34 fps). With the GPU as the
+ * limit the hook of seq + 2 came just then: console, 12-11 (F5b, FSR4 + FSR3 x3, 34 fps): 2 blocks in every 5 not
+ * ready in the hook, 38-40 % of the real frames shown without their generated frames, minute after minute; the same
+ * at x2 (45 real, 69 shown).
+ * Only what the worker's own order already allowed: block seq - 1 over on the GPU (its marker, or it never went in),
+ * so one block at the most is recorded but not run, as before; present seq - 2 done (block seq + 1 takes its slot);
+ * the hook of seq + 1 returned (its frame's inputs are in, and it has decided block seq). Diet store with the command
+ * buffer ring only. /data/ps5-fg-f5-noearly turns it off, live. */
+static void eb_try(uint64_t seq)
+{
+#if G6_FSR4_F4
+    const uint64_t next = seq + 1;
+    if (g_eb.valid || g_eb_off || g_stopped || !g_f4q_diet || !(g_cmd_ring_ok && g_cmd_ring_on) || seq < 4)
+        return;
+    if ((int64_t)(__atomic_load_n(&g_flip_seq, __ATOMIC_ACQUIRE) - next) < 0)
+        return; /* the game has not flipped it yet */
+    /* present seq - 2 reads its slot before it shows anything (present_frame_job), its images until they are copied
+     * (F5d S5: present_released - g_present_copied with copy first, else g_present_done) */
+    if ((int64_t)(present_released() - (seq - 2)) < 0)
+        return;
+    const chain_slot &ps = g_slots[(seq - 1) % 3];
+    if (ps.seq == seq - 1 && __atomic_load_n(&ps.state, __ATOMIC_ACQUIRE) == SLOT_CALLED && !marker_reached(seq - 1))
+        return; /* block seq - 1 still runs (or waits) on the GPU */
+    wf_state st = {};
+    if (wf_begin(g_lslots[next % FLIP_RING], next, false, true, st) == 1)
+    {
+        g_eb = st;
+        g_eb_built++;
+    }
+#else
+    (void)seq;
+#endif
+}
+
+static void wf_finish(const label_slot &f, uint64_t seq, const wf_state &st)
+{
+    const uint32_t gens = st.gens;
+    const void *const src = st.src;
+    const bool diet = st.diet;
+    void *const frame = st.frame;
+    const uint32_t target = st.target;
+    const bool built = st.built;
+    const int post_slot = st.post_slot;
     /* 2. the game rendered it: into the ring - this frame's ring image was frame seq-3's, so chain seq-2 (which
      *    samples it) must be over and present seq-3 (which shows it) done (normally long since) */
     if (f.label)
@@ -2241,44 +3076,75 @@ static void worker_frame(const label_slot &f, uint64_t seq, bool first)
 
     /* 3. the flag the GPU waits for. This frame's chain writes LSFG's output set seq & 1, which present seq-2 reads:
      *    normally shown long ago; if the presentation lags, hold the GPU (at most 30 ms) rather than let the chain
-     *    write over a frame being shown. F4q diet store: one output and P, which present seq-1 reads - it must be done */
+     *    write over a frame being shown. F4q diet store: one output and P, which present seq-1 reads - it must be done.
+     *    F5d S5: "done" = its images read no more (present_released): with copy first, copied (g_present_copied), not
+     *    yet flipped; without it g_present_done, as F5c */
     {
         const uint64_t o0 = tsc();
         const uint64_t need_done = seq - (diet ? 1u : 2u);
-        while ((int64_t)(__atomic_load_n(&g_present_done, __ATOMIC_ACQUIRE) - need_done) < 0 &&
+        bool pwaited = false;
+        while ((int64_t)(present_released() - need_done) < 0 &&
                TSC_NS(o0, tsc()) < (__atomic_load_n(&g_capture_left, __ATOMIC_ACQUIRE) > 0 ? 4000000000ull : 30000000ull))
+        {
+            pwaited = true;
+            eb_try(seq); /* F5c: the next frame's block meanwhile, once the game has flipped it */
             usleep(100);
+        }
+        if (pwaited)
+        {
+            g_eb_pwaits++;
+            g_eb_pwait_ns += TSC_NS(o0, tsc());
+        }
     }
 #if G6_MVFG
-    lsfg_hdr_check(g_flips, seq, target, frame); /* every 600 frames: the generated frame's top bytes vs the real's */
+    lsfg_hdr_check(st.flips, seq, target, frame); /* every 600 frames: the generated frame's top bytes vs the real's */
 #endif
     raise_copy_flag(seq);
 
     /* 4. to the present thread */
     queue_frame_job(frame_job{f, seq, target, frame, built, post_slot});
 
-    if (g_flips <= 60 || (g_flips % 6000) == 0) /* build 12: rarely - a file write on the frame worker */
+    if (st.flips <= 60 || (st.flips % 6000) == 0) /* build 12: rarely - a file write on the frame worker */
         flog("/data/ps5-framegen-logs/ps5-timing.txt",
              "frame %llu gens %u built %d: ring-wait %llu us, copyin %llu us | inline calls %llu misses %llu bad %llu "
              "build fails %llu avg words %llu | marker wait %llu ms timeouts %llu | queue max %llu shown %llu real-only "
              "%llu\n",
-             (unsigned long long)g_flips, gens, built ? 1 : 0, (unsigned long long)(waited ? TSC_NS(w0, w1) / 1000 : 0),
+             (unsigned long long)st.flips, gens, built ? 1 : 0, (unsigned long long)(waited ? TSC_NS(w0, w1) / 1000 : 0),
              (unsigned long long)(TSC_NS(t0, t1) / 1000), (unsigned long long)g_inline_calls,
              (unsigned long long)g_inline_misses, (unsigned long long)g_inline_bad, (unsigned long long)g_build_fails,
              (unsigned long long)(g_inline_calls ? g_inline_words / g_inline_calls : 0),
              (unsigned long long)(g_marker_wait_ns / 1000000ull), (unsigned long long)g_marker_timeouts,
              (unsigned long long)g_queue_max, (unsigned long long)g_present_done, (unsigned long long)g_real_only);
 #if G6_FSR4_F4 && G6_MVFG
-    if (diet && (g_flips == 120 || (g_flips % 6000) == 0))
+    if (diet && (st.flips == 120 || (st.flips % 6000) == 0))
         flog("/data/ps5-framegen-logs/ps5-timing.txt",
              "frame %llu F4q diet store: copies into P %llu, blocks without the previous frame %llu, real frames from the "
              "game's buffer %llu\n",
-             (unsigned long long)g_flips, (unsigned long long)g_f4q_copies, (unsigned long long)g_f4q_noprev,
+             (unsigned long long)st.flips, (unsigned long long)g_f4q_copies, (unsigned long long)g_f4q_noprev,
              (unsigned long long)g_f4q_real_game);
 #endif
-    request_counters();
+    request_counters(st.flips);
     if (!g_stopped && g_burst_left > 0 && --g_burst_left == 0)
         stop_loop("burst complete");
+}
+
+/* a frame: its first half unless eb_try did it already, then its second */
+static void worker_frame(const label_slot &f, uint64_t seq, bool first)
+{
+    wf_state st = {};
+    if (g_eb.valid && g_eb.seq == seq)
+    {
+        st = g_eb; /* built early: the hook of seq + 1 may have taken the block already - never shown straight now */
+        g_eb.valid = false;
+    }
+    else
+    {
+        g_eb.valid = false;
+        g_eb_passed++;
+        if (wf_begin(f, seq, first, false, st) != 1)
+            return;
+    }
+    wf_finish(f, seq, st);
 }
 
 /* F4j: one interval between two of the game's flips (the render thread only writes these): its EMA (1/8), its count
@@ -2645,6 +3511,7 @@ static void *frame_worker(void *arg)
     uint64_t done = __atomic_load_n(&g_flip_seq, __ATOMIC_ACQUIRE);
     g_worker_done = done;
     __atomic_store_n(&g_chain_gate, done, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_present_copied, done, __ATOMIC_RELEASE); /* F5d S5: before g_present_done (copied >= done) */
     __atomic_store_n(&g_present_done, done, __ATOMIC_RELEASE);
     __atomic_store_n(&g_present_started, done, __ATOMIC_RELEASE);
     /* run 230716: the first frame after arming goes real-only (the game's own buffer leaves the screen) */

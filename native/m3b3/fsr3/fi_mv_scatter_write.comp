@@ -1,8 +1,15 @@
 #version 450
 // Phase 2 Pass 13: Scatter winning 1280x720 motion + nearness into lvl1a/lvl1b with w = 2.0 (marks direct non-hole hit
 // so fi_resolve detects holes directly from gv.w < 1.5 without reading the Keys SSBO at 4K!).
+// F5d (THIET-KE-F5D-X4.md S4): built a second time with -DFSR3_X4=1 (pass 23): with gens == 3 slots 1 and 2 at t 2/4
+// and 3/4 into lvl1b / lvl1c (binding 4: the third pyramid's level 1). gens <= 2 run the same code as without it, and
+// without FSR3_X4 the source below is the pass as it was (the same SPIR-V).
 #extension GL_EXT_samplerless_texture_functions : require
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#ifndef FSR3_X4
+#define FSR3_X4 0
+#endif
 
 /* the vector field (F4s): the same block as fi_mv_prep.comp's - keep the four equal */
 #ifndef FSR3_MW
@@ -22,8 +29,8 @@ layout(push_constant) uniform PC
     uint flags;
     uint level;
     uint num_levels;
-    uint dir;        // gens (1 or 2)
-    float t;         // t0 (0.5 or 1/3)
+    uint dir;        // gens (1 or 2; 3 in the FSR3_X4 build)
+    float t;         // t0 (0.5 or 1/3; 1/4 with three)
     uint w;          // 1280
     uint h;          // 720
     uint seq;
@@ -33,6 +40,9 @@ layout(set = 0, binding = 0) uniform texture2D dmCurr; // 1280x720 g_fsr3_dm[seq
 layout(std430, set = 0, binding = 1) readonly buffer Keys { uint k[]; } keys;
 layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D lvl1a;
 layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D lvl1b;
+#if FSR3_X4
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D lvl1c; // g_fg_lvl[2][1]
+#endif
 
 void splat_val(uint which, vec2 pos, uint key, vec4 val)
 {
@@ -46,6 +56,10 @@ void splat_val(uint which, vec2 pos, uint key, vec4 val)
         {
             if (which == 0u)
                 imageStore(lvl1a, q, val);
+#if FSR3_X4
+            else if (which == 2u)
+                imageStore(lvl1c, q, val);
+#endif
             else
                 imageStore(lvl1b, q, val);
         }
@@ -64,6 +78,14 @@ void main()
     vec4 val = vec4(dm.xy, dm.z, 2.0);
 
     splat_val(0u, vec2(o) + (1.0 - pc.t) * mv720, key, val);
+#if FSR3_X4
+    if (pc.dir > 2u)
+    {
+        splat_val(1u, vec2(o) + (1.0 - (2.0 / 4.0)) * mv720, key, val);
+        splat_val(2u, vec2(o) + (1.0 - (3.0 / 4.0)) * mv720, key, val);
+    }
+    else /* gens 2: the splat below, as without FSR3_X4 */
+#endif
     if (pc.dir > 1u)
         splat_val(1u, vec2(o) + (1.0 - (2.0 / 3.0)) * mv720, key, val);
 }
