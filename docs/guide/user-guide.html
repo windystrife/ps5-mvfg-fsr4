@@ -39,7 +39,7 @@
   <h1>User guide</h1>
   <div class="sub">FSR4-SOLIZ upscaling and frame generation for GTA VI on PS5 and PS5 Pro</div>
   <img src="../readme/fsr4/in-game-shot.jpg" alt="GTA VI on a base PS5 with the in-game menu open">
-  <div class="meta">Build F6g (branch <code>windy/multiframegen-ps5</code>, commit <code>801df11</code>) · 12 December 2026 ·
+  <div class="meta">Build F7 (release <code>fsr4-f7-20261212</code>) · 12 December 2026 ·
     numbers measured on a base PS5, firmware 10.40, GTA VI 01.002.001</div>
 </section>
 
@@ -55,7 +55,7 @@
 
 <h2>2. Install and update</h2>
 <ol>
-  <li>Download <code>ps5-fg-f4x.elf</code> from this fork's releases
+  <li>Download <code>ps5-fg-f7.elf</code> from this fork's releases
     (<code>github.com/windystrife/ps5-mvfg-fsr4/releases</code>).</li>
   <li>Close the game. Send the <code>.elf</code> to port 9021, or add it as one entry in your payload manager. It stays in the
     background and catches every launch until the console restarts.</li>
@@ -113,13 +113,17 @@
   <figcaption>Same still frame: the game's own TAA (1080p → 1440p) and FSR4-SOLIZ LITE.</figcaption>
 </figure>
 
-<h3>Measured on our base PS5 (12 Dec 2026, standing still, fan on)</h3>
+<h3>Measured on our base PS5 with F7 (12 Dec 2026)</h3>
 <table>
-  <tr><th>Setup</th><th>FSR4-SOLIZ chain</th><th>FSR3 x3 block (avg)</th><th>Copy</th></tr>
-  <tr><td>Build F6g, FSR3 x3 + FSR4-SOLIZ</td><td>2.21–2.31 ms (mean 2.26)</td><td>5.65–6.09 ms</td><td>0.19 ms</td></tr>
-  <tr><td>Build F6h, same scene type</td><td>2.25–2.35 ms (mean 2.30)</td><td>5.45–6.43 ms</td><td>0.19 ms</td></tr>
+  <tr><th>Multiplier</th><th>Real fps</th><th>On screen</th><th>FSR3 frame gen, each real frame</th><th>Field + optical flow (once)</th><th>Each generated frame</th><th>FSR4-SOLIZ</th></tr>
+  <tr><td>X2</td><td>36.3</td><td>72.8</td><td>4.3 ms</td><td>1.6 ms</td><td>2.5 ms</td><td>2.27 ms</td></tr>
+  <tr><td>X3</td><td>31.6</td><td>94.2</td><td>6.9 ms</td><td>1.9 ms</td><td>2.4 ms</td><td>2.30 ms</td></tr>
+  <tr><td>X4</td><td>29.6</td><td>118.4</td><td>10.1 ms</td><td>2.3 ms</td><td>2.5 ms</td><td>2.26 ms</td></tr>
 </table>
-<p>The two builds share the FSR3 and FSR4 code; the spread is the scene. GPU times are from the payload's own timestamps.</p>
+<p>GTA VI 01.002.003, HDR, FSR4-SOLIZ 1080p → 1440p, UNLOCK FG 120HZ, Generator FSR3, Multiplier fixed; the same spot
+  in the world, 270 s each, fan on. GPU times are the payload's own timestamps: wall time on a GPU the game is using too,
+  so they grow in busier scenes (X3 measured 5.6 ms at a quieter spot). X2 keeps the most real frames; X4 fills the
+  120 Hz screen evenly (30 real × 4). FSR4 at the same spot: FSR4-SOLIZ 2.3 ms, FSR 4.1.2 4.2 ms a frame.</p>
 
 <h2>5. Frame generation</h2>
 <h3>Frame gen and Multiplier</h3>
@@ -129,14 +133,17 @@
     The frame limiter follows (60 / 40 / 30 real fps).</li>
   <li><b>Output 4K is x2 only.</b> X3 and X4 hold Output at 1440P for the session.</li>
 </ul>
+<figure>
+  <img src="../readme/fsr4/in-game-x3.jpg" alt="A frame FSR3 generated at x3 beside FSR4-SOLIZ, with the stats bar" style="width:96%">
+  <figcaption>ON X3 beside FSR4-SOLIZ 1080p → 1440p on a base PS5: 34.5 real + 67.2 generated = 101.7 fps. A generated frame,
+    grabbed remotely with the stats bar as shown.</figcaption>
+</figure>
 <h3>Generators</h3>
 <table>
   <tr><th style="width:17%">Generator</th><th>What it is</th></tr>
   <tr><td><code>MOTION</code></td><td>Built in, uses the game's motion vectors; one generated frame.</td></tr>
   <tr><td><code>LSFG</code></td><td>Lossless Scaling's frame generation; needs your own <code>Lossless.dll</code>.</td></tr>
   <tr><td><code>FSR3</code></td><td>AMD FSR 3.1 optical flow and interpolation (MIT); makes the extra frames for X3 / X4.</td></tr>
-  <tr><td><code>MLFG</code></td><td>Optional machine-learning x2 at 60 (30 real + 1 generated). Shown only when its owner-installed pack is
-    present and checks out; not part of any release.</td></tr>
 </table>
 
 <h2>6. Game graphics settings</h2>
@@ -171,7 +178,6 @@
   <tr><td>No banner, no logs after launch</td><td>Start ShadowMount+ first so the game can reach <code>/data</code>; check that the payload
     was sent before the game started.</td></tr>
   <tr><td>A row says it applies next launch</td><td>Close the game completely and start it again.</td></tr>
-  <tr><td>MLFG is not offered</td><td>The pack is missing or failed its check: <code>ps5-worker.txt</code>, lines starting <code>F6d:</code>.</td></tr>
   <tr><td>Game starts without frame generation</td><td>Another patch took the launch hook's room; the loader log names the entries to switch off
     in PS Patch System.</td></tr>
   <tr><td>Anything else</td><td>Close the game and send <code>/data/ps5-fg/report.zip</code> with your console, firmware and mode. It holds the

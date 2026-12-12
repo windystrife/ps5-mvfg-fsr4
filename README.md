@@ -42,12 +42,16 @@ The fork adds one thing, **FSR4 upscaling**, in place of the game's own TAA pass
 while it runs). Everything else ps5-mvfg has stays, and was fitted to run with it. Measured on a **base PS5** (GTA VI
 01.002.003, HDR, render 1920x1080 → output 2560x1440 unless noted), December 2026.
 
+<p align="center"><img src="docs/readme/fsr4/f7-x3-pickup.jpg" alt="Grabbed on a base PS5 with F7: an orange and yellow pickup with a side stripe parked on a road under palm trees and a blue sky with clouds. The payload's stats bar on top reads FRAME 99.9, REAL 33.3, GEN 66.6, GPU 100 %, UPS FSR4-SOLIZ 1080p to 1440p, OUT HDR 10-BIT. The picture is a frame FSR3 generated, the second of two after a real one" width="100%"></p>
+<p align="center"><sub>F7 on a base PS5: FSR4-SOLIZ 1080p → 1440p with FSR3 x3 frame generation, 33.3 real fps + 66.6 generated
+= 99.9 on screen. A generated frame, grabbed remotely with the payload's stats bar as shown.</sub></p>
+
 <p align="center"><img src="docs/readme/fsr4/fsr4-vs-taa.jpg" alt="GTA VI on a base PS5, same still frame of a house among trees: the game's own TAA 1080p to 1440p on the left, FSR4-SOLIZ LITE 1080p to 1440p on the right, Sharpness off on both" width="100%"></p>
 
 | Upscaler (Upscaling > Upscaler) | What it is | Cost on the GPU (base PS5) |
 |---|---|---|
-| ✦ **FSR4-SOLIZ LITE** | A lighter FSR4 model **trained by windystrife** for the base PS5's GPU time and memory: 1080p → 1440p (Quality), 720p → 1440p (Performance), or native AA at 1440p. | ~2.1–2.5 ms a frame |
-| ✦ **FSR 4.1.2** | The full-size FSR4 model, for the sharpest picture when there is GPU time to spare. Built when picked, inside the same memory. | ~4.0–4.5 ms a frame |
+| ✦ **FSR4-SOLIZ LITE** | A lighter FSR4 model **trained by windystrife** for the base PS5's GPU time and memory: 1080p → 1440p (Quality), 720p → 1440p (Performance), or native AA at 1440p. | ~2.3 ms a frame (1080p → 1440p, F7) |
+| ✦ **FSR 4.1.2** | The full-size FSR4 model, for the sharpest picture when there is GPU time to spare. Built when picked, inside the same memory. | ~4.2 ms a frame (1080p → 1440p, F7) |
 
 **Sharper than the game's TAA, foliage most of all.** Same still frame, both 1080p → 1440p, Sharpness off on every shot:
 FSR4-SOLIZ LITE keeps up to **1.31x** the edge detail of GAME TAA in the leaves, about 1.1x over the whole picture, and
@@ -111,6 +115,10 @@ The main page's **Frame gen** row is **OFF / ON / ON X3 / ON X4**, read at the n
 frame after each real one); **ON X3** allows up to two, **ON X4** up to three. FSR3 makes the extra frames (Generator
 FSR3); MOTION keeps one.
 
+<p align="center"><img src="docs/readme/fsr4/in-game-x3.jpg" alt="Grabbed on a base PS5 with F7: a yellow muscle car and a dark coupe on a causeway over the sea, power lines and clouds. The payload's stats bar on top reads FRAME 101.7, REAL 34.5, GEN 67.2, GPU 100 %, UPS FSR4-SOLIZ 1080p to 1440p, OUT HDR 10-BIT. The picture is a frame FSR3 generated, the second of two after a real one" width="88%"></p>
+<p align="center"><sub>ON X3, Multiplier X3, UNLOCK FG 120HZ, FSR3 beside FSR4-SOLIZ 1080p → 1440p on a base PS5: 34.5 real fps
++ 67.2 generated = 101.7 on screen. This is one of the generated frames, grabbed remotely with the stats bar as shown.</sub></p>
+
 - **Output 1440P only.** ON X3 and ON X4 hold Output at 1440P for the whole session: FSR4 leaves its 4K pairs out,
   and that memory carries the extra generated frames. The Output row is greyed at 1440P and says so. **Output 4K is
   x2 only:** pick Frame gen ON and restart the game for 4K with frame generation.
@@ -130,8 +138,23 @@ FSR3); MOTION keeps one.
   without the layout X4 runs as x3 and both as x2. Picking X3 / X4 with Frame gen ON sets the Frame gen row to
   ON X3 / ON X4 itself (the layout then comes at the next launch). With the Generator row on MOTION (picked,
   even before the relaunch) the row reads X2, greyed: MOTION is x2 only. The generated frames are not free on the GPU (measured on a base
-  console at 1440p: about 4.3 ms for x3's two, 7.2 ms for x4's three, each real frame), so a fixed X3 can be the faster
-  choice where DYNAMIC keeps falling to x4.
+  console at 1440p: about 4.3 ms for x2's one, 6.9 ms for x3's two, 10.1 ms for x4's three, each real frame; table
+  below), so a fixed X3 can be the faster choice where DYNAMIC keeps falling to x4.
+**Measured on a base PS5 with F7** (12 December 2026; GTA VI 01.002.003, HDR, FSR4-SOLIZ LITE 1080p → 1440p,
+UNLOCK FG 120HZ, Generator FSR3, Multiplier fixed; the same spot in the world, the game's idle camera drifting, 270 s
+each). GPU times are the payload's own timestamps: wall time on a GPU the game is using too, so they grow in busier
+scenes (x3 measured 5.6 ms at a quieter spot).
+
+| Multiplier | Real fps | On screen | FSR3 frame generation, each real frame | Field + optical flow (once) | Each generated frame | FSR4-SOLIZ LITE |
+|---|---|---|---|---|---|---|
+| X2 | 36.3 | 72.8 | 4.3 ms | 1.6 ms | 2.5 ms | 2.27 ms |
+| X3 | 31.6 | 94.2 | 6.9 ms | 1.9 ms | 2.4 ms | 2.30 ms |
+| X4 | 29.6 | 118.4 | 10.1 ms | 2.3 ms | 2.5 ms | 2.26 ms |
+
+X2 keeps the most real frames (the game answers the pad fastest); X4 fills the 120 Hz screen evenly (30 real × 4) for
+about 10 ms of GPU time each real frame; X3 sits between them, its real frames short of the 40 its limiter allows here.
+FSR4 itself at the same spot, 1080p → 1440p: **FSR4-SOLIZ LITE 2.3 ms**, **FSR 4.1.2 4.2 ms** a frame (150 s with X4).
+
 - **Memory:** FSR4's 1440p pairs take 168 MiB and the x3 pool 232 MiB; the game keeps ~148 MiB (measured). The x4 pool
   is ~254 MiB (three outputs, three motion pyramids sharing their full-size level), so the game would keep ~126 MiB
   (estimated from the console's own allocation sizes). Both are checked at launch against the 80 MiB the game must keep.
@@ -190,7 +213,7 @@ Every change is saved at once and kept for the next launch.
 
 | Page | Rows |
 |---|---|
-| **Main** | Preset (`AUTO` / `QUALITY` / `PERFORMANCE` / yours), Mode (`40 LOCK 120HZ`, `UNLOCK 120HZ` - `UNLOCK FG 120HZ` while frame generation runs -, `30 LOCK`, `UNLOCK 60HZ`, `OFF (30)`), Frame gen, Multiplier (`DYNAMIC (BETA)` / `X2` / `X3` / `X4`), Generator (`MOTION` / `LSFG` / `FSR3`; `MLFG` in builds with it), Sharpness, Color & contrast |
+| **Main** | Preset (`AUTO` / `QUALITY` / `PERFORMANCE` / yours), Mode (`40 LOCK 120HZ`, `UNLOCK 120HZ` - `UNLOCK FG 120HZ` while frame generation runs -, `30 LOCK`, `UNLOCK 60HZ`, `OFF (30)`), Frame gen, Multiplier (`DYNAMIC (BETA)` / `X2` / `X3` / `X4`), Generator (`MOTION` / `LSFG` / `FSR3`), Sharpness, Color & contrast |
 | **Tuning** | HUD, UI masks, Scene changes, Character guard, LSFG flow scale, LSFG in HDR, Anti-Lag, Fan, Save as preset (a generator's own rows show only while it is picked) |
 | **Upscaling** | Upscaler (`OFF` / `GAME TAA` / `FSR4-SOLIZ` / `FSR4`), Output (1440p / 4K), Render resolution, Texture detail, Keep after restart, Graphics menu, Game graphics, Game TAA under FSR4, Capture comparison, Capture frame gen set |
 | **Game patches** | Launch resolution, Launch upscale, Overlay, Motion blur, Skip intro logos, Dynamic weather, Story Mode Weather Fix, Field of view, Auto-launch, Your XML patches |
