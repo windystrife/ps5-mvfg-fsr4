@@ -46,6 +46,10 @@ while it runs). Everything else ps5-mvfg has stays, and was fitted to run with i
 <p align="center"><sub>F7 on a base PS5: FSR4-SOLIZ 1080p → 1440p with FSR3 x3 frame generation, 33.3 real fps + 66.6 generated
 = 99.9 on screen. A generated frame, grabbed remotely with the payload's stats bar as shown.</sub></p>
 
+<p align="center"><img src="docs/readme/fsr4/x3-sunset-soliz.jpg" alt="Grabbed on a base PS5: the same orange and yellow pickup at sunset, palm trees and big trees against a pink and orange sky, the sea behind a concrete barrier, the game's minimap bottom left. The payload's stats bar on top reads FRAME 115.6, REAL 39.2, GEN 76.4, GPU 89 %, UPS FSR4-SOLIZ 1080p to 1440p, OUT HDR 10-BIT. The picture is a frame FSR3 generated, the first of two after a real one" width="100%"></p>
+<p align="center"><sub>The same spot at sunset: FSR4-SOLIZ 1080p → 1440p with FSR3 x3, 39.2 real fps + 76.4 generated = 115.6 on
+screen. A generated frame, grabbed remotely with the game's minimap and the payload's stats bar as shown.</sub></p>
+
 <p align="center"><img src="docs/readme/fsr4/fsr4-vs-taa.jpg" alt="GTA VI on a base PS5, same still frame of a house among trees: the game's own TAA 1080p to 1440p on the left, FSR4-SOLIZ LITE 1080p to 1440p on the right, Sharpness off on both" width="100%"></p>
 
 | Upscaler (Upscaling > Upscaler) | What it is | Cost on the GPU (base PS5) |
